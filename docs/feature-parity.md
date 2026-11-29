@@ -46,12 +46,13 @@ Ranked by how much a typical user would notice:
    hot-reload), `--new-process`, `--quick`, `--profile`, `--workspace`, and
    `--attach`. Invalid paths, unknown config sections, and type mismatches fail
    with exit status `2` before opening a window.
-5. **Scrollback search is plain substring only.** *Fixed.* Search joins
-   soft-wrapped rows, uses smart case, has an optional regex mode
-   (`[search] regex`, or Ctrl+R in the prompt), highlights every match, counts
-   them, and scans in 2 ms slices. It is still limited to copy mode: there is no
-   Ghostty-style search bar, and matching is per scrollback snapshot (see
-   `docs/configuration.md`).
+5. **Scrollback search is plain substring only.** *Fixed.* `Ctrl+Shift+F` opens
+   a floating top-right overlay search bar without entering copy mode (with live
+   incremental search, `[.*]` regex toggle, `[Aa]` case-sensitivity toggle,
+   `N/M` match count, Enter / Shift+Enter wrap-around navigation, and inline
+   regex error reporting), and copy mode keeps `/` and `?`. Search joins
+   soft-wrapped rows, uses smart case by default, highlights every match, and
+   scans in 2 ms slices (see `docs/configuration.md`).
 6. **No jump-to-prompt.** *Fixed.* Ctrl+Shift+PageUp and PageDown scroll to
    the previous and next prompt, and Ctrl+Shift+O selects the last command's
    output when it fits on screen. Longer output cannot be selected, because
@@ -213,7 +214,7 @@ Status key: **yes**, **partial** (says what is missing), **no**, **unknown**.
 | Multiple windows | partial: in-process windows sharing GPU device, font database, and ref-counted glyph atlases with per-window zoom (ADR 0027 slices 1–2; opt-in `behavior.window_per_process = true`); `ulttyctl --window`, session v2, moving tabs and single-instance pending | yes | yes; `CreateNewWindow`, `msg create-window` | `app/mod.rs` `App::open_new_window`; `app/gpu.rs` `SharedGpu`; `renderer/text.rs` `FontGridSet`; `scripts/e2e/multi-window.sh` |
 | Native vs self-drawn UI | self-drawn; no decorations, own tab bar | native GTK4/libadwaita and AppKit | native decorations, no chrome | `app/mod.rs` `with_decorations(false)`; `renderer/tabbar.rs` |
 | Quick terminal | yes; X11, Wayland (`wlr-layer-shell` + `xdg_toplevel` fallback + `GlobalShortcuts` portal), and macOS (`NSFloatingWindowLevel`, all Spaces, Carbon global hotkey) | yes; macOS and Wayland | no | `app/mod.rs` `toggle_quick_window`; `platform/{x11_hotkey,wayland_layer_shell,wayland_portal_hotkey,macos_quick}.rs`; `scripts/e2e/quick-terminal.sh` |
-| Search in scrollback | partial: in copy mode; smart case, optional regex, matches across wrapped lines, all matches highlighted with a count; no search bar | yes since 1.3 | yes; regex | `vim/search.rs`; `app/mod.rs` `perform_search` |
+| Search in scrollback | yes; floating overlay search bar (`Ctrl+Shift+F`) with live incremental search, regex/case toggles, `N/M` count, Enter/Shift+Enter navigation, plus copy-mode `/` and `?` | yes since 1.3 | yes; regex | `search_bar.rs`; `renderer/search_bar.rs`; `app/search_bar.rs`; `vim/search.rs` |
 | URL detection | yes; regex, Ctrl+click | yes; `link-url`, previews | yes; configurable regex hints | `url.rs` |
 | Vi or copy mode | yes; motions, search, char/line/block selection | no | yes | `vim/mod.rs` (tests in module) |
 | Selection: word, line, block | yes; double-click word, triple-click line, Alt for block | yes; plus select command output | yes; plus `semantic_escape_chars` | `app/input.rs` selection; `grid/terminal.rs` `SelectionMode`; `tests/selection.rs` |

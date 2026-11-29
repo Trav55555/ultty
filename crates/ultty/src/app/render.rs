@@ -17,7 +17,9 @@ impl WindowCtx<'_> {
             self.render_cpu_frame();
             return;
         };
-        let palette_caret = renderer.command_palette_caret_cell(&self.win.command_palette);
+        let overlay_caret = renderer
+            .command_palette_caret_cell(&self.win.command_palette)
+            .or_else(|| renderer.search_bar_caret_cell(&self.win.search_bar));
         self.update_window_corner_radius();
         if self.win.frames_drawn == 0 {
             tracing::debug!(
@@ -39,7 +41,7 @@ impl WindowCtx<'_> {
         let trace_start = pipeline_trace_enabled().then(Instant::now);
         let pane_count = self.app.runtime.manager.window_pane_count(self.win.key);
         let cursor_cell = self.cursor_cell_rect();
-        self.update_ime_cursor_area(super::command_palette::ime_cell(palette_caret, cursor_cell));
+        self.update_ime_cursor_area(super::command_palette::ime_cell(overlay_caret, cursor_cell));
 
         let RendererState::Ready(gpu) = &self.win.renderer else {
             return;
@@ -251,6 +253,11 @@ impl WindowCtx<'_> {
                 .command_palette
                 .is_open()
                 .then_some(&self.win.command_palette),
+            search_bar: self
+                .win
+                .search_bar
+                .is_open()
+                .then_some(&self.win.search_bar),
         };
 
         if let Some(ref server) = self.app.runtime.protocol {
@@ -373,6 +380,11 @@ impl WindowCtx<'_> {
                 .command_palette
                 .is_open()
                 .then_some(&self.win.command_palette),
+            search_bar: self
+                .win
+                .search_bar
+                .is_open()
+                .then_some(&self.win.search_bar),
         };
 
         let Some(renderer) = self.win.renderer.ready_mut() else {

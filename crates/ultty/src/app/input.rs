@@ -10,6 +10,7 @@ use ultty::grid::{
     MouseButton as TerminalMouseButton, MouseModifiers, SelectionMode, SelectionPoint,
 };
 use ultty::keys::{self, KeyAction, KeyInput, KeyModes, Mods};
+use ultty::search_bar::SearchBarKey;
 use ultty::terminal_manager::SplitDirection;
 use ultty::url::UrlDetector;
 use ultty::vim::CopyModeResult;
@@ -118,6 +119,10 @@ impl WindowCtx<'_> {
                 self.set_ime_preedit(String::new());
                 if self.win.command_palette.is_open() {
                     self.palette_input(PaletteKey::Text(&text));
+                    return false;
+                }
+                if self.win.search_bar.is_open() {
+                    self.search_bar_input(SearchBarKey::Text(&text));
                     return false;
                 }
                 if self.forward_text_to_native_session(&text) {
@@ -1276,7 +1281,7 @@ impl WindowCtx<'_> {
             return;
         }
         if event.state == ElementState::Released {
-            if self.win.command_palette.is_open() {
+            if self.win.command_palette.is_open() || self.win.search_bar.is_open() {
                 return;
             }
             if !self.forward_key_up_to_native_sessions(&event) {
@@ -1312,6 +1317,11 @@ impl WindowCtx<'_> {
                 self.win.needs_redraw = true;
                 return;
             }
+            return;
+        }
+
+        if self.win.search_bar.is_open() {
+            self.handle_search_bar_key(&event);
             return;
         }
 
@@ -1391,14 +1401,7 @@ impl WindowCtx<'_> {
                 }
             }
             Action::Find => {
-                if self.has_native_sessions() {
-                    self.win.native_search_active = true;
-                    self.win.native_search_query.clear();
-                    self.win.native_search_matches.clear();
-                    self.win.native_search_index = 0;
-                }
-                self.enter_search_mode();
-                self.win.needs_redraw = true;
+                self.toggle_search_bar();
             }
             Action::NewTab => match self.create_tab() {
                 Ok(tab_id) => {
@@ -1702,6 +1705,9 @@ impl WindowCtx<'_> {
     }
 
     fn enter_copy_mode(&mut self) {
+        if self.win.search_bar.is_open() {
+            self.close_search_bar();
+        }
         let Some(terminal) = self.terminal() else {
             return;
         };
@@ -1726,33 +1732,6 @@ impl WindowCtx<'_> {
             .copy_mode
             .enter(total_rows, viewport_rows, viewport_cols);
         tracing::debug!("Entered copy mode");
-    }
-
-    fn enter_search_mode(&mut self) {
-        let Some(terminal) = self.terminal() else {
-            return;
-        };
-        let buffer = terminal.buffer();
-        let dims = terminal.dimensions();
-
-        let total_rows = buffer.total_lines();
-        let viewport_rows = dims.rows as usize;
-        let viewport_cols = dims.cols as usize;
-        drop(terminal);
-
-        self.win.search_job = None;
-        self.win.copy_mode_pane = self
-            .app
-            .runtime
-            .manager
-            .window_focused_terminal_id(self.win.key);
-        self.win
-            .copy_mode
-            .set_search_regex(self.app.config.search.regex);
-        self.win
-            .copy_mode
-            .enter_search(total_rows, viewport_rows, viewport_cols);
-        tracing::debug!("Entered search mode");
     }
 
     fn handle_copy_mode_key(&mut self, event: &InputKeyEvent) {

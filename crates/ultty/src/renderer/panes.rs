@@ -318,6 +318,66 @@ impl Renderer {
                     cursor_blink_visible,
                     &self.uniform_bind_group,
                 );
+                if info.is_focused {
+                    if let Some(search_bar) = overlay.search_bar {
+                        let (matches, current_match) = search_bar.matches();
+                        if search_bar.is_open() && !matches.is_empty() {
+                            let dims = terminal.grid().dimensions();
+                            let mut hl_v = Vec::new();
+                            let mut hl_i = Vec::new();
+                            self.emit_search_matches(
+                                &mut hl_v,
+                                &mut hl_i,
+                                matches,
+                                current_match,
+                                terminal.buffer().top_row(),
+                                dims.rows as usize,
+                                dims.cols,
+                                true,
+                            );
+                            if !hl_v.is_empty() {
+                                let vb = self.device.create_buffer_init(
+                                    &wgpu::util::BufferInitDescriptor {
+                                        label: Some("pane_search_hl_vb"),
+                                        contents: bytemuck::cast_slice(&hl_v),
+                                        usage: wgpu::BufferUsages::VERTEX,
+                                    },
+                                );
+                                let ib = self.device.create_buffer_init(
+                                    &wgpu::util::BufferInitDescriptor {
+                                        label: Some("pane_search_hl_ib"),
+                                        contents: bytemuck::cast_slice(&hl_i),
+                                        usage: wgpu::BufferUsages::INDEX,
+                                    },
+                                );
+                                let mut rp =
+                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                        label: Some("pane_search_hl_pass"),
+                                        color_attachments: &[Some(
+                                            wgpu::RenderPassColorAttachment {
+                                                view,
+                                                resolve_target: None,
+                                                depth_slice: None,
+                                                ops: wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                },
+                                            },
+                                        )],
+                                        depth_stencil_attachment: None,
+                                        timestamp_writes: None,
+                                        occlusion_query_set: None,
+                                        multiview_mask: None,
+                                    });
+                                rp.set_pipeline(self.bg_pipeline.pipeline());
+                                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+                                rp.set_vertex_buffer(0, vb.slice(..));
+                                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                                rp.draw_indexed(0..hl_i.len() as u32, 0, 0..1);
+                            }
+                        }
+                    }
+                }
                 if let Some(scissor) = scissor_for(pane_bounds(info), surface) {
                     self.render_images(
                         encoder,

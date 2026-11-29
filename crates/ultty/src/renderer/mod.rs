@@ -22,6 +22,7 @@ mod panes;
 mod pipeline;
 mod powerline;
 mod screenshot;
+mod search_bar;
 mod tabbar;
 mod text;
 mod text_cache;
@@ -100,6 +101,8 @@ pub struct OverlayState<'a> {
     pub ime_preedit: Option<ImePreedit<'a>>,
     /// The command palette, when it is open
     pub command_palette: Option<&'a crate::command_palette::CommandPalette>,
+    /// The floating overlay search bar, when it is open
+    pub search_bar: Option<&'a crate::search_bar::SearchBar>,
 }
 
 /// Uncommitted input method text and where it goes: the top-left corner of
@@ -125,6 +128,7 @@ impl<'a> Default for OverlayState<'a> {
             cursor_blink_visible: true, // Default visible
             ime_preedit: None,
             command_palette: None,
+            search_bar: None,
         }
     }
 }

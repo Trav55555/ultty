@@ -16,6 +16,7 @@ mod native_selection;
 mod pacing;
 mod platform_window;
 mod render;
+mod search_bar;
 mod update;
 mod wakeup;
 use anyhow::Result;
@@ -286,6 +287,9 @@ struct WindowState {
     copy_mode: CopyMode,
     search_job: Option<ultty::vim::search::SearchJob>,
     copy_mode_pane: Option<TerminalId>,
+    search_bar: ultty::search_bar::SearchBar,
+    search_bar_job: Option<ultty::vim::search::SearchJob>,
+    search_bar_pane: Option<TerminalId>,
     url_detector: UrlDetector,
     bell_active_until: Option<Instant>,
     divider_dragging: Option<(ultty::pane_layout::Divider, f32)>,
@@ -631,6 +635,9 @@ impl WindowState {
             copy_mode: CopyMode::new(),
             search_job: None,
             copy_mode_pane: None,
+            search_bar: ultty::search_bar::SearchBar::default(),
+            search_bar_job: None,
+            search_bar_pane: None,
             url_detector: UrlDetector::new(config.behavior.url_detection),
             bell_active_until: None,
             divider_dragging: None,
@@ -2419,6 +2426,7 @@ impl WindowCtx<'_> {
     pub(super) fn advance_search(&mut self) {
         use ultty::vim::SearchStatus;
 
+        self.advance_search_bar();
         self.reconcile_copy_mode_pane();
         if !self.win.copy_mode.is_active() {
             self.win.search_job = None;

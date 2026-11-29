@@ -454,10 +454,14 @@ smart_case = true
 find = "ctrl+shift+f"
 ```
 
-`find` enters copy mode with a query prompt. You can also press `/` (search
-forward) or `?` (search backward) in copy mode. Type the query and press Enter;
-`n` and `N` move to the next and previous match, and the first jump goes to the
-match nearest the cursor in the search direction. Esc leaves the prompt.
+`find` (`Ctrl+Shift+F` by default) opens a floating overlay search bar in the
+top-right corner without entering copy mode. Type to search incrementally;
+press `Enter` / `Down` / `F3` / `Ctrl+N` for the next match, `Shift+Enter` /
+`Up` / `Shift+F3` / `Ctrl+P` for the previous match, `Ctrl+R` or `Alt+R` to
+toggle regex mode (`[.*]`), `Alt+C` to toggle strict case sensitivity (`[Aa]`),
+`Ctrl+U` to clear the query, `Ctrl+Shift+V` to paste into the query, and `Esc`
+(or `Ctrl+Shift+F`) to close. You can also search inside Vim copy mode with `/`
+(forward) or `?` (backward), where `n` and `N` move between matches.
 
 - Matching reads a soft-wrapped line as one line, so a match can run across
   the wrap. A hard line break (a newline from the program) still ends it.
