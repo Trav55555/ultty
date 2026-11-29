@@ -6,7 +6,6 @@
 
 use crate::grid::buffer::Buffer;
 use crate::grid::cell::Color;
-use crate::grid::graphics::store::VirtualPlacement;
 use crate::grid::ImageId;
 
 /// Private-use character marking a Kitty Unicode placeholder cell.
@@ -385,11 +384,12 @@ fn color_to_id(color: Color) -> Option<u32> {
     }
 }
 
-/// Resolve all visible `U+10EEEE` Unicode placeholder cells in `buffer` whose
-/// virtual placement satisfies `include` into coalesced textured quads.
+/// Resolve all visible `U+10EEEE` Unicode placeholder cells in `buffer` (and any
+/// relative placements anchored to visible virtual placements) whose `z`-index
+/// satisfies `include_z` into coalesced textured quads.
 pub fn resolve_visible_placeholders(
     buffer: &Buffer,
-    mut include: impl FnMut(&VirtualPlacement) -> bool,
+    mut include_z: impl FnMut(i32) -> bool,
 ) -> Vec<ResolvedPlaceholder> {
     let kitty = buffer.kitty_images();
     if !kitty.has_virtual_placements() {
@@ -398,6 +398,8 @@ pub fn resolve_visible_placeholders(
 
     let dims = buffer.grid().dimensions();
     let mut row_runs: Vec<RowRun> = Vec::new();
+    let mut visible_anchors: std::collections::HashMap<(ImageId, u32), (i32, i32)> =
+        std::collections::HashMap::new();
 
     for screen_row in 0..dims.rows {
         let Some(row) = buffer.visible_row(screen_row) else {
@@ -467,7 +469,19 @@ pub fn resolve_visible_placeholders(
             let Some((image, vp)) = kitty.virtual_placement_for(client_id, requested_pid) else {
                 continue;
             };
-            if !include(vp) || img_col >= vp.cols || img_row >= vp.rows {
+            if img_col >= vp.cols || img_row >= vp.rows {
+                continue;
+            }
+            let origin_col = i32::from(screen_col) - i32::from(img_col);
+            let origin_row = i32::from(screen_row) - i32::from(img_row);
+            visible_anchors
+                .entry((image.id, vp.placement_id))
+                .and_modify(|(col, row)| {
+                    *col = (*col).min(origin_col);
+                    *row = (*row).min(origin_row);
+                })
+                .or_insert((origin_col, origin_row));
+            if !include_z(vp.z) {
                 continue;
             }
 
@@ -574,6 +588,62 @@ pub fn resolve_visible_placeholders(
             screen: [draw_col0, draw_row0, draw_col1, draw_row1],
             uv: [u0, v0, u1, v1],
         });
+    }
+
+    if kitty.relative_virtual_placements_len() > 0 && !visible_anchors.is_empty() {
+        for rvp in kitty.relative_virtual_placements() {
+            if !include_z(rvp.z) {
+                continue;
+            }
+            let Some(image) = kitty.get(rvp.image) else {
+                continue;
+            };
+            if image.width == 0 || image.height == 0 {
+                continue;
+            }
+            let mut dx_cells: i64 = i64::from(rvp.parent.offset_x);
+            let mut dy_cells: i64 = i64::from(rvp.parent.offset_y);
+            let mut cur = (rvp.parent.image, rvp.parent.placement_id);
+            let mut anchor = None;
+            for _ in 0..=crate::grid::MAX_RELATIVE_DEPTH {
+                if let Some(&origin) = visible_anchors.get(&cur) {
+                    anchor = Some(origin);
+                    break;
+                }
+                if let Some(parent_rvp) = kitty.relative_virtual_placement(cur.0, cur.1) {
+                    dx_cells += i64::from(parent_rvp.parent.offset_x);
+                    dy_cells += i64::from(parent_rvp.parent.offset_y);
+                    cur = (parent_rvp.parent.image, parent_rvp.parent.placement_id);
+                } else {
+                    break;
+                }
+            }
+            let Some((anchor_col, anchor_row)) = anchor else {
+                continue;
+            };
+            let [dx, dy, dw, dh] = rvp.dest;
+            if !(dw > 0.0 && dh > 0.0) {
+                continue;
+            }
+            let base_col = (i64::from(anchor_col) + dx_cells) as f32;
+            let base_row = (i64::from(anchor_row) + dy_cells) as f32;
+            let [sx, sy, sw, sh] = rvp.source.map(|v| v as f32);
+            let tex_w = image.width as f32;
+            let tex_h = image.height as f32;
+            quads.push(ResolvedPlaceholder {
+                image: rvp.image,
+                client_id: rvp.client_id,
+                placement_id: rvp.placement_id,
+                z: rvp.z,
+                screen: [
+                    base_col + dx,
+                    base_row + dy,
+                    base_col + dx + dw,
+                    base_row + dy + dh,
+                ],
+                uv: [sx / tex_w, sy / tex_h, (sx + sw) / tex_w, (sy + sh) / tex_h],
+            });
+        }
     }
 
     quads

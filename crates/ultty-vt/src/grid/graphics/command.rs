@@ -106,9 +106,14 @@ pub struct Command {
     pub delete: u8,
     /// `U` is non-zero: a virtual placement for Unicode placeholders (`U+10EEEE`).
     pub virtual_placement: bool,
-    /// `P`, `Q`, `H` or `V` is non-zero: a relative placement, refused in
-    /// slice 1.
-    pub relative: bool,
+    /// `P`: parent image id for a relative placement (0 for none).
+    pub parent_image_id: u32,
+    /// `Q`: parent placement id for a relative placement (0 for none).
+    pub parent_placement_id: u32,
+    /// `H`: horizontal cell offset relative to parent's top-left cell.
+    pub offset_x: i32,
+    /// `V`: vertical cell offset relative to parent's top-left cell.
+    pub offset_y: i32,
     /// Which keys the command set.
     pub keys: Keys,
     /// Whether a value did not parse.
@@ -143,7 +148,10 @@ impl Default for Command {
             hints: 0,
             delete: b'a',
             virtual_placement: false,
-            relative: false,
+            parent_image_id: 0,
+            parent_placement_id: 0,
+            offset_x: 0,
+            offset_y: 0,
             keys: Keys::default(),
             malformed: false,
         }
@@ -202,7 +210,8 @@ impl Command {
             b'q' => unsigned().map(|v| self.quiet = v.min(2) as u8),
             b'm' => unsigned().map(|v| self.more = v == 1),
             b'z' => parse_i32(value).map(|v| self.z = v),
-            b'H' | b'V' => parse_i32(value).map(|v| self.relative |= v != 0),
+            b'H' => parse_i32(value).map(|v| self.offset_x = v),
+            b'V' => parse_i32(value).map(|v| self.offset_y = v),
             b'i' | b'I' | b'p' | b'f' | b's' | b'v' | b'S' | b'x' | b'y' | b'w' | b'h' | b'X'
             | b'Y' | b'c' | b'r' | b'C' | b'N' | b'U' | b'P' | b'Q' | b'O' => {
                 let Some(v) = unsigned() else {
@@ -227,7 +236,8 @@ impl Command {
                     b'C' => self.cursor_policy = v,
                     b'N' => self.hints = v,
                     b'U' => self.virtual_placement = v != 0,
-                    b'P' | b'Q' => self.relative |= v != 0,
+                    b'P' => self.parent_image_id = v,
+                    b'Q' => self.parent_placement_id = v,
                     // `O` is for file media, which are refused.
                     _ => {}
                 }
@@ -239,9 +249,16 @@ impl Command {
         ok.is_some()
     }
 
-    /// The error for a command that slice 1 refuses or that is malformed,
-    /// checked before anything else is done with it. `None` for a command
-    /// to carry out.
+    /// Whether this command requests a relative placement (`P`, `Q`, `H`, or `V` non-zero).
+    pub fn is_relative(&self) -> bool {
+        self.parent_image_id != 0
+            || self.parent_placement_id != 0
+            || self.offset_x != 0
+            || self.offset_y != 0
+    }
+
+    /// The error for a command that is unsupported or malformed, checked
+    /// before anything else is done with it. `None` for a command to carry out.
     pub fn refusal(&self) -> Option<Error> {
         if self.malformed {
             return Some(Error::MALFORMED);
@@ -280,8 +297,8 @@ impl Command {
             }
         }
         let places = matches!(self.verb, Verb::TransmitAndPlace | Verb::Place);
-        if places && self.relative {
-            return Some(Error::RELATIVE);
+        if places && self.virtual_placement && self.is_relative() {
+            return Some(Error::RELATIVE_VIRTUAL);
         }
         None
     }
@@ -387,8 +404,8 @@ mod tests {
             (b"i=1,f=16", Error::INDEXED),
             (b"i=1,f=7", Error::UNKNOWN_FORMAT),
             (b"i=1,o=x", Error::UNKNOWN_COMPRESSION),
-            (b"i=1,a=T,P=2", Error::RELATIVE),
-            (b"i=1,a=p,H=-1", Error::RELATIVE),
+            (b"i=1,a=T,U=1,P=2", Error::RELATIVE_VIRTUAL),
+            (b"i=1,a=p,U=1,H=-1", Error::RELATIVE_VIRTUAL),
             (b"i=1,a=f", Error::ANIMATION),
             (b"i=1,a=a", Error::ANIMATION),
             (b"i=1,a=c", Error::ANIMATION),
@@ -410,6 +427,7 @@ mod tests {
             b"a=p,i=1,p=2,z=-1",
             b"a=d,d=Z,z=1",
             b"a=p,i=1,U=0,P=0,H=0",
+            b"a=p,i=1,P=2,Q=3,H=-4,V=5",
             b"a=p,i=1,U=1,c=4,r=2",
             b"a=T,i=1,U=1,f=32,s=1,v=1",
             b"m=1",

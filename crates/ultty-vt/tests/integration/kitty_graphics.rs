@@ -71,20 +71,12 @@ fn unsupported_features_are_refused_with_einval() {
             "EINVAL:Indexed color images are not supported",
         ),
         (
-            "i=1,a=p,P=2",
-            "EINVAL:Relative placements are not supported",
+            "i=1,a=p,U=1,P=2",
+            "EINVAL:Virtual placements cannot be relative",
         ),
         (
-            "i=1,a=p,Q=2",
-            "EINVAL:Relative placements are not supported",
-        ),
-        (
-            "i=1,a=p,H=1",
-            "EINVAL:Relative placements are not supported",
-        ),
-        (
-            "i=1,a=T,V=-1",
-            "EINVAL:Relative placements are not supported",
+            "i=1,a=T,U=1,V=-1",
+            "EINVAL:Virtual placements cannot be relative",
         ),
         ("i=1,a=f", "EINVAL:Animation is not supported"),
         ("i=1,a=a", "EINVAL:Animation is not supported"),
@@ -1081,5 +1073,182 @@ fn virtual_placement_deletion_follows_spec_rules() {
     );
     feed(&mut term, b"\x1bc");
     assert_eq!(term.buffer().kitty_images().virtual_placements_len(), 0);
+    term.check_integrity().unwrap();
+}
+
+#[test]
+fn relative_placement_on_regular_parent_positions_moves_and_cascades() {
+    let mut term = sized();
+    feed(&mut term, b"\x1b[4;5H");
+    assert_eq!(
+        replies(
+            &mut term,
+            &apc("a=T,i=1,p=1,C=1,c=2,r=2,s=10,v=20", &pixels(10, 20))
+        ),
+        "<i=1,p=1;OK>"
+    );
+    let cursor_before = term.grid().cursor().position;
+    assert_eq!((cursor_before.col, cursor_before.row), (4, 3));
+
+    assert_eq!(
+        replies(
+            &mut term,
+            &apc(
+                "a=T,i=2,p=2,P=1,Q=1,H=3,V=-1,c=2,r=1,s=10,v=10",
+                &pixels(10, 10)
+            )
+        ),
+        "<i=2,p=2;OK>"
+    );
+    assert_eq!(
+        term.grid().cursor().position,
+        cursor_before,
+        "relative placements must not move the cursor"
+    );
+
+    let child = term
+        .images()
+        .images()
+        .find(|img| img.kitty.as_ref().is_some_and(|k| k.client_id == 2))
+        .expect("child placement");
+    assert_eq!(child.start_col, 7);
+    assert_eq!(term.buffer().screen_row_of_line(child.line), 2);
+
+    feed(&mut term, b"\x1b[5;11H");
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,C=1,c=2,r=2", "")),
+        "<i=1,p=1;OK>"
+    );
+    let child_moved = term
+        .images()
+        .images()
+        .find(|img| img.kitty.as_ref().is_some_and(|k| k.client_id == 2))
+        .expect("child placement after parent move");
+    assert_eq!(child_moved.start_col, 13);
+    assert_eq!(term.buffer().screen_row_of_line(child_moved.line), 3);
+
+    feed(&mut term, &apc("a=d,d=i,i=1,p=1", ""));
+    assert_eq!(
+        term.images().len(),
+        0,
+        "deleting parent must cascade to relative child"
+    );
+    term.check_integrity().unwrap();
+}
+
+#[test]
+fn relative_placement_enforces_missing_parent_cycle_and_depth_limit() {
+    let mut term = sized();
+    assert_eq!(
+        replies(&mut term, &apc("a=t,i=1,s=10,v=10", &pixels(10, 10))),
+        "<i=1;OK>"
+    );
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,P=99", "")),
+        "<i=1,p=1;ENOPARENT:Parent placement does not exist>"
+    );
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,H=2", "")),
+        "<i=1,p=1;ENOPARENT:Parent placement does not exist>"
+    );
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,U=1,P=1", "")),
+        "<i=1,p=1;EINVAL:Virtual placements cannot be relative>"
+    );
+
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,C=1,c=1,r=1", "")),
+        "<i=1,p=1;OK>"
+    );
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,P=1,Q=1", "")),
+        "<i=1,p=1;ECYCLE:Relative placement creates a cycle>"
+    );
+
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=2,P=1,Q=1,H=1,c=1,r=1", "")),
+        "<i=1,p=2;OK>"
+    );
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=1,P=1,Q=2,H=1,c=1,r=1", "")),
+        "<i=1,p=1;ECYCLE:Relative placement creates a cycle>"
+    );
+
+    for pid in 3..=9 {
+        let parent_pid = pid - 1;
+        assert_eq!(
+            replies(
+                &mut term,
+                &apc(
+                    &format!("a=p,i=1,p={pid},P=1,Q={parent_pid},H=1,c=1,r=1"),
+                    ""
+                )
+            ),
+            format!("<i=1,p={pid};OK>"),
+            "chain depth {} should succeed",
+            pid - 1
+        );
+    }
+    assert_eq!(
+        replies(&mut term, &apc("a=p,i=1,p=10,P=1,Q=9,H=1,c=1,r=1", "")),
+        "<i=1,p=10;ETOODEEP:Relative placement chain is too deep>"
+    );
+    term.check_integrity().unwrap();
+}
+
+#[test]
+fn relative_placement_anchored_to_virtual_placement_resolves_and_cascades() {
+    use ultty_vt::grid::graphics::{
+        index_to_diacritic, resolve_visible_placeholders, PLACEHOLDER_CHAR,
+    };
+
+    let mut term = sized();
+    assert_eq!(
+        replies(
+            &mut term,
+            &apc("a=T,U=1,i=10,p=1,c=2,r=2,z=-1,s=20,v=40", &pixels(20, 40))
+        ),
+        "<i=10,p=1;OK>"
+    );
+    assert_eq!(
+        replies(
+            &mut term,
+            &apc(
+                "a=T,i=11,p=1,P=10,Q=1,H=4,V=1,c=2,r=1,z=1,s=20,v=20",
+                &pixels(20, 20)
+            )
+        ),
+        "<i=11,p=1;OK>"
+    );
+
+    let d0 = index_to_diacritic(0).unwrap();
+    let d1 = index_to_diacritic(1).unwrap();
+    let seq = format!(
+        "\x1b[3;4H\x1b[38;5;10;58;5;1m{PLACEHOLDER_CHAR}{d0}{d0}{PLACEHOLDER_CHAR}\x1b[39;59m\
+         \x1b[4;4H\x1b[38;5;10;58;5;1m{PLACEHOLDER_CHAR}{d1}{d0}{PLACEHOLDER_CHAR}\x1b[39;59m"
+    );
+    feed(&mut term, seq.as_bytes());
+
+    let all = resolve_visible_placeholders(term.buffer(), |_| true);
+    assert_eq!(all.len(), 2);
+    let parent_quad = all.iter().find(|q| q.client_id == 10).unwrap();
+    let child_quad = all.iter().find(|q| q.client_id == 11).unwrap();
+    assert_eq!(parent_quad.screen, [3.0, 2.0, 5.0, 4.0]);
+    assert_eq!(child_quad.screen, [7.0, 3.0, 9.0, 4.0]);
+    assert_eq!(child_quad.z, 1);
+
+    let above_only = resolve_visible_placeholders(term.buffer(), |z| z >= 0);
+    assert_eq!(above_only.len(), 1);
+    assert_eq!(above_only[0].client_id, 11);
+
+    feed(&mut term, &apc("a=d,d=I,i=10", ""));
+    assert_eq!(term.buffer().kitty_images().virtual_placements_len(), 0);
+    assert_eq!(
+        term.buffer()
+            .kitty_images()
+            .relative_virtual_placements_len(),
+        0
+    );
+    assert!(resolve_visible_placeholders(term.buffer(), |_| true).is_empty());
     term.check_integrity().unwrap();
 }

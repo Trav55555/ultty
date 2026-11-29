@@ -7,8 +7,15 @@ use super::Terminal;
 use crate::grid::graphics::command::{self, Command, Verb};
 use crate::grid::graphics::decode::{self, Encoding};
 use crate::grid::graphics::reply::{self, Addressee, Error};
-use crate::grid::graphics::store::{KittyImage, Upload, VirtualPlacement};
-use crate::grid::{ImageId, KittyPlacement, TerminalImage};
+use crate::grid::graphics::store::{
+    KittyImage, RelativeVirtualPlacement, Upload, VirtualPlacement,
+};
+use crate::grid::{ImageId, KittyPlacement, RelativeParent, TerminalImage, MAX_RELATIVE_DEPTH};
+
+enum RelativeAnchor {
+    Regular { start_col: u16, line: usize },
+    Virtual,
+}
 
 impl Terminal {
     /// Carry out one Kitty graphics command: the bytes of an
@@ -228,18 +235,115 @@ impl Terminal {
             }
             return Ok(());
         }
+        if command.is_relative() {
+            if command.parent_image_id == 0 {
+                return Err(Error::NO_PARENT);
+            }
+            let parent_image = self
+                .buffer()
+                .kitty_images()
+                .by_client(command.parent_image_id)
+                .ok_or(Error::NO_PARENT)?
+                .id;
+            let parent = RelativeParent {
+                image: parent_image,
+                placement_id: command.parent_placement_id,
+                offset_x: command.offset_x,
+                offset_y: command.offset_y,
+            };
+            let anchor = self.resolve_relative_anchor(image, placement_id, parent)?;
+            match anchor {
+                RelativeAnchor::Virtual => {
+                    let rvp = RelativeVirtualPlacement {
+                        image,
+                        client_id,
+                        placement_id,
+                        parent,
+                        cols: layout.cols,
+                        rows: layout.rows,
+                        source: layout.source,
+                        dest: layout.dest,
+                        z: command.z,
+                    };
+                    let buffer = self.buffer_mut();
+                    if placement_id != 0 {
+                        buffer.images_mut().retain_mut(|placed| {
+                            placed.kitty.as_ref().is_none_or(|kitty| {
+                                kitty.image != image || kitty.placement_id != placement_id
+                            })
+                        });
+                    }
+                    let previous = buffer
+                        .kitty_images_mut()
+                        .insert_relative_virtual_placement(rvp);
+                    if !buffer.enforce_image_limits(&[image]) {
+                        buffer
+                            .kitty_images_mut()
+                            .remove_relative_virtual_placement(image, placement_id);
+                        if let Some(prev) = previous {
+                            buffer
+                                .kitty_images_mut()
+                                .insert_relative_virtual_placement(prev);
+                        }
+                        return Err(Error::NO_SPACE);
+                    }
+                    return Ok(());
+                }
+                RelativeAnchor::Regular { start_col, line } => {
+                    let id = self.allocate_image_id();
+                    let buffer = self.buffer_mut();
+                    if placement_id != 0 {
+                        buffer.images_mut().retain_mut(|placed| {
+                            placed.kitty.as_ref().is_none_or(|kitty| {
+                                kitty.image != image || kitty.placement_id != placement_id
+                            })
+                        });
+                        buffer
+                            .kitty_images_mut()
+                            .remove_relative_virtual_placement(image, placement_id);
+                    }
+                    buffer.images_mut().add(TerminalImage {
+                        id,
+                        width,
+                        height,
+                        data: rgba,
+                        start_col,
+                        line,
+                        cell_width: layout.cols,
+                        cell_height: layout.rows,
+                        z: command.z,
+                        kitty: Some(KittyPlacement {
+                            image,
+                            client_id,
+                            placement_id,
+                            source: layout.source,
+                            dest: layout.dest,
+                            parent: Some(parent),
+                        }),
+                    });
+                    if !buffer.enforce_image_limits(&[id, image]) {
+                        buffer.images_mut().remove(id);
+                        return Err(Error::NO_SPACE);
+                    }
+                    self.reposition_regular_relative_children();
+                    return Ok(());
+                }
+            }
+        }
         let cursor = self.grid().cursor().position;
         let line = self.buffer().line_of_screen_row(cursor.row);
         let id = self.allocate_image_id();
         let buffer = self.buffer_mut();
         if placement_id != 0 {
-            // The same image and placement id replaces the old placement.
             buffer.images_mut().retain_mut(|placed| {
                 placed
                     .kitty
                     .as_ref()
                     .is_none_or(|kitty| kitty.image != image || kitty.placement_id != placement_id)
             });
+            buffer
+                .kitty_images_mut()
+                .remove_relative_virtual_placement(image, placement_id);
         }
         buffer.images_mut().add(TerminalImage {
             id,
@@ -257,16 +361,117 @@ impl Terminal {
                 placement_id,
                 source: layout.source,
                 dest: layout.dest,
+                parent: None,
             }),
         });
         if !buffer.enforce_image_limits(&[id, image]) {
             buffer.images_mut().remove(id);
             return Err(Error::NO_SPACE);
         }
+        if placement_id != 0 {
+            self.reposition_regular_relative_children();
+        }
         if command.cursor_policy != 1 {
             self.move_cursor_past_image(layout.cols, layout.rows);
         }
         Ok(())
+    }
+
+    fn resolve_relative_anchor(
+        &self,
+        child_image: ImageId,
+        child_pid: u32,
+        parent: RelativeParent,
+    ) -> Result<RelativeAnchor, Error> {
+        let buffer = self.buffer();
+        let mut visited: HashSet<(ImageId, u32)> = HashSet::new();
+        if child_pid != 0 {
+            visited.insert((child_image, child_pid));
+        }
+        let mut cur = (parent.image, parent.placement_id);
+        let mut depth = 1usize;
+        let mut total_dx = i64::from(parent.offset_x);
+        let mut total_dy = i64::from(parent.offset_y);
+        loop {
+            if !visited.insert(cur) {
+                return Err(Error::CYCLE);
+            }
+            if depth > MAX_RELATIVE_DEPTH {
+                return Err(Error::TOO_DEEP);
+            }
+            if let Some(placed) = buffer.images().images().find(|placed| {
+                placed
+                    .kitty
+                    .as_ref()
+                    .is_some_and(|k| k.image == cur.0 && k.placement_id == cur.1)
+            }) {
+                let kitty = placed.kitty.as_ref().expect("matched kitty placement");
+                if let Some(next) = kitty.parent {
+                    total_dx += i64::from(next.offset_x);
+                    total_dy += i64::from(next.offset_y);
+                    cur = (next.image, next.placement_id);
+                    depth += 1;
+                    continue;
+                }
+                let max_col = self.dimensions().cols.saturating_sub(1);
+                let start_col =
+                    (i64::from(placed.start_col) + total_dx).clamp(0, i64::from(max_col)) as u16;
+                let min_line = buffer.evicted_lines();
+                let max_line = buffer
+                    .evicted_lines()
+                    .saturating_add(buffer.total_lines().saturating_sub(1));
+                let line = (placed.line as i64 + total_dy).clamp(min_line as i64, max_line as i64)
+                    as usize;
+                return Ok(RelativeAnchor::Regular { start_col, line });
+            }
+            if buffer
+                .kitty_images()
+                .virtual_placement(cur.0, cur.1)
+                .is_some()
+            {
+                return Ok(RelativeAnchor::Virtual);
+            }
+            if let Some(rvp) = buffer
+                .kitty_images()
+                .relative_virtual_placement(cur.0, cur.1)
+            {
+                cur = (rvp.parent.image, rvp.parent.placement_id);
+                depth += 1;
+                continue;
+            }
+            return Err(Error::NO_PARENT);
+        }
+    }
+
+    fn reposition_regular_relative_children(&mut self) {
+        let updates: Vec<(ImageId, u16, usize)> = {
+            let buffer = self.buffer();
+            buffer
+                .images()
+                .images()
+                .filter_map(|placed| {
+                    let kitty = placed.kitty.as_ref()?;
+                    let parent = kitty.parent?;
+                    match self.resolve_relative_anchor(kitty.image, kitty.placement_id, parent) {
+                        Ok(RelativeAnchor::Regular { start_col, line }) => {
+                            Some((placed.id, start_col, line))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        if updates.is_empty() {
+            return;
+        }
+        self.buffer_mut().images_mut().retain_mut(|placed| {
+            if let Some(&(_, start_col, line)) = updates.iter().find(|(id, _, _)| *id == placed.id)
+            {
+                placed.start_col = start_col;
+                placed.line = line;
+            }
+            true
+        });
     }
 
     /// Move the cursor right by `cols` and down by `rows - 1`, as kitty
@@ -365,6 +570,28 @@ impl Terminal {
                 !delete
             });
         }
+        if matches!(what, b'a' | b'i' | b'n' | b'r' | b'z') {
+            buffer
+                .kitty_images_mut()
+                .retain_relative_virtual_placements(|rvp| {
+                    let delete = match what {
+                        b'a' => true,
+                        b'i' | b'n' => {
+                            named == Some(rvp.image)
+                                && (command.placement_id == 0
+                                    || rvp.placement_id == command.placement_id)
+                        }
+                        b'r' => in_range(rvp.client_id),
+                        b'z' => rvp.z == command.z,
+                        _ => false,
+                    };
+                    if delete {
+                        touched.insert(rvp.image);
+                    }
+                    !delete
+                });
+        }
+        touched.extend(buffer.cascade_delete_orphaned_relative_placements());
         if free {
             // Images named by id or number go even if never placed, as do
             // those in an id range (kitty's `handle_delete_command`).
@@ -387,6 +614,12 @@ impl Terminal {
                         .kitty_images()
                         .virtual_placements()
                         .map(|vp| vp.image),
+                )
+                .chain(
+                    buffer
+                        .kitty_images()
+                        .relative_virtual_placements()
+                        .map(|rvp| rvp.image),
                 )
                 .collect();
             for id in touched.difference(&placed) {

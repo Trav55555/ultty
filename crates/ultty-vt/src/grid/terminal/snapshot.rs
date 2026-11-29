@@ -5,6 +5,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::{ShellIntegration, Terminal, TerminalModes};
+use crate::grid::graphics::{KittyImage, RelativeVirtualPlacement, VirtualPlacement};
 use crate::grid::image::MAX_SIXEL_DIM;
 use crate::grid::{
     Anchor, AnchorTag, Buffer, Cell, CellFlags, Color, CursorShape, Dimensions, Row, RowMarks,
@@ -57,6 +58,12 @@ pub struct BufferSnapshot {
     pub evicted_lines: usize,
     /// This screen's decoded images, including partially evicted top edges.
     pub images: Vec<TerminalImage>,
+    /// Kitty virtual placements (`U=1`) and their backing pixels for `U+10EEEE` rendering.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_placements: Vec<VirtualPlacementSnapshot>,
+    /// Kitty relative placements anchored to virtual placements.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relative_virtual_placements: Vec<RelativeVirtualPlacementSnapshot>,
     /// Canonical viewport columns.
     pub cols: u16,
     /// Canonical viewport rows.
@@ -69,6 +76,33 @@ pub struct BufferSnapshot {
     pub scroll_offset: usize,
     /// Live inline anchors, independent of the native surface trees.
     pub anchors: Vec<AnchorSnapshot>,
+}
+
+/// A Kitty virtual placement (`U=1`) and its backing image pixels, preserved so
+/// `ultty-session` attach viewers render Unicode placeholders (`U+10EEEE`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VirtualPlacementSnapshot {
+    /// Virtual placement metadata (`i=`, `p=`, prototype cell span, source/dest, z).
+    pub placement: VirtualPlacement,
+    /// Backing image pixel width.
+    pub width: u32,
+    /// Backing image pixel height.
+    pub height: u32,
+    /// RGBA8 pixel data.
+    pub data: std::sync::Arc<[u8]>,
+}
+
+/// A Kitty relative placement anchored to a virtual placement, with backing pixels.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelativeVirtualPlacementSnapshot {
+    /// Relative placement metadata and parent linkage.
+    pub placement: RelativeVirtualPlacement,
+    /// Backing image pixel width.
+    pub width: u32,
+    /// Backing image pixel height.
+    pub height: u32,
+    /// RGBA8 pixel data.
+    pub data: std::sync::Arc<[u8]>,
 }
 
 /// Cursor appearance and position; saved parser cursor stacks remain owner-only.
@@ -203,8 +237,29 @@ fn validate_images<'a>(
 /// Whether a Kitty placement's source lies in its pixels and its
 /// destination in its cells.
 fn kitty_placement_ok(image: &TerminalImage, kitty: &crate::grid::KittyPlacement) -> bool {
-    let [x, y, w, h] = kitty.source;
-    let [dx, dy, dw, dh] = kitty.dest;
+    kitty.image != image.id
+        && kitty_rect_ok(
+            kitty.image,
+            image.width,
+            image.height,
+            image.cell_width,
+            image.cell_height,
+            kitty.source,
+            kitty.dest,
+        )
+}
+
+fn kitty_rect_ok(
+    image: crate::grid::ImageId,
+    width: u32,
+    height: u32,
+    cols: u16,
+    rows: u16,
+    source: [u32; 4],
+    dest: [f32; 4],
+) -> bool {
+    let [x, y, w, h] = source;
+    let [dx, dy, dw, dh] = dest;
     let within = |start: f32, size: f32, cells: u16| {
         start.is_finite()
             && size.is_finite()
@@ -212,15 +267,86 @@ fn kitty_placement_ok(image: &TerminalImage, kitty: &crate::grid::KittyPlacement
             && size > 0.0
             && start + size <= f32::from(cells) + 1.0
     };
-    kitty.image != image.id
-        && kitty.image.0 != u32::MAX
+    image.0 != u32::MAX
         && w > 0
         && h > 0
-        && x.checked_add(w).is_some_and(|right| right <= image.width)
-        && y.checked_add(h)
-            .is_some_and(|bottom| bottom <= image.height)
-        && within(dx, dw, image.cell_width)
-        && within(dy, dh, image.cell_height)
+        && x.checked_add(w).is_some_and(|right| right <= width)
+        && y.checked_add(h).is_some_and(|bottom| bottom <= height)
+        && within(dx, dw, cols)
+        && within(dy, dh, rows)
+}
+
+fn validate_virtual_placements(
+    virtuals: &[VirtualPlacementSnapshot],
+    relatives: &[RelativeVirtualPlacementSnapshot],
+    image_ids: &mut std::collections::HashSet<crate::grid::ImageId>,
+    counted_textures: &mut std::collections::HashSet<crate::grid::ImageId>,
+    budget: &mut usize,
+) -> Result<(), String> {
+    if virtuals.len().saturating_add(relatives.len()) > crate::grid::MAX_PLACEMENTS {
+        return Err("snapshot virtual placements exceed limit".into());
+    }
+    let mut validate_entry = |image_id: crate::grid::ImageId,
+                              width: u32,
+                              height: u32,
+                              cols: u16,
+                              rows: u16,
+                              source: [u32; 4],
+                              dest: [f32; 4],
+                              data: &[u8]|
+     -> Result<(), String> {
+        let bytes = u64::from(width)
+            .checked_mul(u64::from(height))
+            .and_then(|pixels| pixels.checked_mul(4))
+            .ok_or("snapshot virtual image size overflow")?;
+        if width == 0
+            || height == 0
+            || width > MAX_SIXEL_DIM
+            || height > MAX_SIXEL_DIM
+            || cols == 0
+            || rows == 0
+            || bytes != data.len() as u64
+            || !kitty_rect_ok(image_id, width, height, cols, rows, source, dest)
+        {
+            return Err("invalid snapshot virtual placement".into());
+        }
+        image_ids.insert(image_id);
+        if counted_textures.insert(image_id) {
+            if bytes > *budget as u64 {
+                return Err("snapshot virtual image exceeds byte budget".into());
+            }
+            *budget -= bytes as usize;
+        }
+        Ok(())
+    };
+    for vp in virtuals {
+        if vp.placement.client_id == 0 {
+            return Err("invalid snapshot virtual placement client id".into());
+        }
+        validate_entry(
+            vp.placement.image,
+            vp.width,
+            vp.height,
+            vp.placement.cols,
+            vp.placement.rows,
+            vp.placement.source,
+            vp.placement.dest,
+            &vp.data,
+        )?;
+    }
+    for rvp in relatives {
+        validate_entry(
+            rvp.placement.image,
+            rvp.width,
+            rvp.height,
+            rvp.placement.cols,
+            rvp.placement.rows,
+            rvp.placement.source,
+            rvp.placement.dest,
+            &rvp.data,
+        )?;
+    }
+    Ok(())
 }
 
 impl TerminalSnapshot {
@@ -271,6 +397,21 @@ impl TerminalSnapshot {
         )?;
         let main = BufferSnapshot::capture(&terminal.main, &mut budget)?;
         let alternate = BufferSnapshot::capture(&terminal.alternate, &mut budget)?;
+        let mut counted_textures = std::collections::HashSet::new();
+        validate_virtual_placements(
+            &main.virtual_placements,
+            &main.relative_virtual_placements,
+            &mut image_ids,
+            &mut counted_textures,
+            &mut budget,
+        )?;
+        validate_virtual_placements(
+            &alternate.virtual_placements,
+            &alternate.relative_virtual_placements,
+            &mut image_ids,
+            &mut counted_textures,
+            &mut budget,
+        )?;
         Ok(Self {
             version: VIEW_VERSION,
             main,
@@ -363,6 +504,21 @@ impl TerminalSnapshot {
             self.alternate.rows.len(),
             self.alternate.cols,
             &mut image_ids,
+            &mut budget,
+        )?;
+        let mut counted_textures = std::collections::HashSet::new();
+        validate_virtual_placements(
+            &self.main.virtual_placements,
+            &self.main.relative_virtual_placements,
+            &mut image_ids,
+            &mut counted_textures,
+            &mut budget,
+        )?;
+        validate_virtual_placements(
+            &self.alternate.virtual_placements,
+            &self.alternate.relative_virtual_placements,
+            &mut image_ids,
+            &mut counted_textures,
             &mut budget,
         )?;
         let mut terminal = Terminal::new(Dimensions::new(1, 1));
@@ -468,9 +624,37 @@ impl BufferSnapshot {
                 })
             })
             .collect();
+        let virtual_placements = buffer
+            .kitty_images()
+            .virtual_placements()
+            .filter_map(|vp| {
+                let image = buffer.kitty_images().get(vp.image)?;
+                Some(VirtualPlacementSnapshot {
+                    placement: vp.clone(),
+                    width: image.width,
+                    height: image.height,
+                    data: std::sync::Arc::clone(&image.rgba),
+                })
+            })
+            .collect();
+        let relative_virtual_placements = buffer
+            .kitty_images()
+            .relative_virtual_placements()
+            .filter_map(|rvp| {
+                let image = buffer.kitty_images().get(rvp.image)?;
+                Some(RelativeVirtualPlacementSnapshot {
+                    placement: rvp.clone(),
+                    width: image.width,
+                    height: image.height,
+                    data: std::sync::Arc::clone(&image.rgba),
+                })
+            })
+            .collect();
         Ok(Self {
             evicted_lines: buffer.evicted_lines(),
             images: buffer.images().images().cloned().collect(),
+            virtual_placements,
+            relative_virtual_placements,
             cols: dims.cols,
             screen_rows: dims.rows,
             rows,
@@ -596,23 +780,53 @@ impl BufferSnapshot {
             ));
         }
         buffer.restore_view_anchors(&anchors);
+        for vp in &self.virtual_placements {
+            if buffer.kitty_images().get(vp.placement.image).is_none() {
+                buffer.kitty_images_mut().insert(KittyImage {
+                    id: vp.placement.image,
+                    client_id: vp.placement.client_id,
+                    number: 0,
+                    width: vp.width,
+                    height: vp.height,
+                    rgba: vp.data.clone(),
+                    transient: false,
+                });
+            }
+            buffer
+                .kitty_images_mut()
+                .insert_virtual_placement(vp.placement.clone());
+        }
+        for rvp in &self.relative_virtual_placements {
+            if buffer.kitty_images().get(rvp.placement.image).is_none() {
+                buffer.kitty_images_mut().insert(KittyImage {
+                    id: rvp.placement.image,
+                    client_id: rvp.placement.client_id,
+                    number: 0,
+                    width: rvp.width,
+                    height: rvp.height,
+                    rgba: rvp.data.clone(),
+                    transient: false,
+                });
+            }
+            buffer
+                .kitty_images_mut()
+                .insert_relative_virtual_placement(rvp.placement.clone());
+        }
         for image in &self.images {
             // A viewer keeps the Kitty images its placements show, so the
             // screen's invariants hold; they are anonymous, as a viewer
             // never takes graphics commands.
             if let Some(kitty) = &image.kitty {
                 if buffer.kitty_images().get(kitty.image).is_none() {
-                    buffer
-                        .kitty_images_mut()
-                        .insert(crate::grid::graphics::KittyImage {
-                            id: kitty.image,
-                            client_id: 0,
-                            number: 0,
-                            width: image.width,
-                            height: image.height,
-                            rgba: image.data.clone(),
-                            transient: false,
-                        });
+                    buffer.kitty_images_mut().insert(KittyImage {
+                        id: kitty.image,
+                        client_id: 0,
+                        number: 0,
+                        width: image.width,
+                        height: image.height,
+                        rgba: image.data.clone(),
+                        transient: false,
+                    });
                 }
             }
             buffer.images_mut().add(image.clone());
@@ -1001,5 +1215,45 @@ mod tests {
         let mut duplicate_palette = baseline;
         duplicate_palette.palette = vec![(1, [10, 20, 30]), (1, [40, 50, 60])];
         assert!(duplicate_palette.to_view().is_err());
+    }
+
+    #[test]
+    fn test_view_snapshot_preserves_virtual_and_relative_virtual_placements() {
+        use crate::grid::graphics::{
+            index_to_diacritic, resolve_visible_placeholders, PLACEHOLDER_CHAR,
+        };
+
+        let mut terminal = Terminal::new(Dimensions::new(20, 8));
+        terminal.set_cell_pixel_size(10, 20);
+        let mut parser = AnsiParser::new();
+        let pixel_b64 = "/////w==";
+        let apc_parent = format!("\x1b_Ga=T,U=1,i=10,p=1,c=2,r=2,s=1,v=1;{pixel_b64}\x1b\\");
+        let apc_child =
+            format!("\x1b_Ga=T,i=11,p=1,P=10,Q=1,H=3,V=1,c=2,r=1,z=1,s=1,v=1;{pixel_b64}\x1b\\");
+        feed(&mut terminal, &mut parser, apc_parent.as_bytes());
+        feed(&mut terminal, &mut parser, apc_child.as_bytes());
+
+        let d0 = index_to_diacritic(0).unwrap();
+        let d1 = index_to_diacritic(1).unwrap();
+        let cells = format!(
+            "\x1b[2;3H\x1b[38;5;10;58;5;1m{PLACEHOLDER_CHAR}{d0}{d0}{PLACEHOLDER_CHAR}\x1b[39;59m\
+             \x1b[3;3H\x1b[38;5;10;58;5;1m{PLACEHOLDER_CHAR}{d1}{d0}{PLACEHOLDER_CHAR}\x1b[39;59m"
+        );
+        feed(&mut terminal, &mut parser, cells.as_bytes());
+
+        let live_quads = resolve_visible_placeholders(terminal.buffer(), |_| true);
+        assert_eq!(live_quads.len(), 2);
+
+        let snapshot = TerminalSnapshot::capture(&terminal).unwrap();
+        assert_eq!(snapshot.main.virtual_placements.len(), 1);
+        assert_eq!(snapshot.main.relative_virtual_placements.len(), 1);
+
+        let hydrated = snapshot.to_view().unwrap();
+        let view_quads = resolve_visible_placeholders(hydrated.buffer(), |_| true);
+        assert_eq!(view_quads, live_quads);
+
+        let mut bad = snapshot;
+        bad.main.virtual_placements[0].width = MAX_SIXEL_DIM + 1;
+        assert!(bad.to_view().is_err());
     }
 }

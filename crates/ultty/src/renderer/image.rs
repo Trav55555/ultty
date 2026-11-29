@@ -498,7 +498,7 @@ impl Renderer {
             });
         }
         let placeholders =
-            ultty_vt::grid::graphics::resolve_visible_placeholders(buffer, |vp| layer.holds(vp.z));
+            ultty_vt::grid::graphics::resolve_visible_placeholders(buffer, |z| layer.holds(z));
         for placeholder in placeholders {
             let Some(kitty_image) = buffer.kitty_images().get(placeholder.image) else {
                 continue;
@@ -802,6 +802,7 @@ mod tests {
                 placement_id: 0,
                 source: [50, 0, 50, 50],
                 dest: [0.5, 0.25, 3.0, 1.5],
+                parent: None,
             }),
         };
         let quad = clip_placement(&image, 1, 80, 24).unwrap();
