@@ -184,7 +184,9 @@ impl Renderer {
     /// Highlight border thickness for control-plane input visibility.
     pub(super) const CONTROL_INPUT_BORDER_WIDTH: f32 = 3.0;
 
-    /// Emit control-plane input border vertices around the active terminal area.
+    /// Emit control-plane input indicator vertices along the top, bottom, and
+    /// left edges of the active terminal area (leaving the right edge clear so
+    /// scrollback captures remain free of right-gutter artifacts).
     pub(super) fn emit_control_input_border(
         &self,
         vertices: &mut Vec<Vertex>,
@@ -209,27 +211,10 @@ impl Renderer {
             color,
         );
         self.emit_rect(vertices, indices, 0.0, top, bw, height, color);
-        self.emit_rect(
-            vertices,
-            indices,
-            (width - bw).max(0.0),
-            top,
-            bw,
-            height,
-            color,
-        );
         let pill_w = 24.0f32.min((width - bw * 2.0).max(0.0));
         let pill_h = 4.0f32.min((height - bw * 2.0).max(0.0));
         if pill_w > 0.0 && pill_h > 0.0 {
-            self.emit_rect(
-                vertices,
-                indices,
-                width - bw - pill_w,
-                top + bw,
-                pill_w,
-                pill_h,
-                color,
-            );
+            self.emit_rect(vertices, indices, bw, top + bw, pill_w, pill_h, color);
         }
     }
 
