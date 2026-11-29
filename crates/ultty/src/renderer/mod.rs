@@ -88,6 +88,8 @@ pub struct OverlayState<'a> {
     pub tab_bar: Option<&'a TabBarState>,
     /// Visual bell active (border flash)
     pub bell_active: bool,
+    /// Pane recently received control-plane input (Issue #241 visibility indicator)
+    pub control_input_active: bool,
     /// Keyboard shortcuts overlay visible
     pub shortcuts_visible: bool,
     /// Keybindings to display in shortcuts overlay
@@ -119,6 +121,7 @@ impl<'a> Default for OverlayState<'a> {
             ctrl_held: false,
             tab_bar: None,
             bell_active: false,
+            control_input_active: false,
             shortcuts_visible: false,
             keybindings: None,
             protocol_status: None,
@@ -153,6 +156,8 @@ pub struct PaneInfo {
     pub height: f32,
     /// Whether this pane is focused
     pub is_focused: bool,
+    /// Whether this pane recently received control-plane input (#241)
+    pub control_input_active: bool,
 }
 
 impl PaneInfo {
@@ -164,7 +169,14 @@ impl PaneInfo {
             width,
             height,
             is_focused,
+            control_input_active: false,
         }
+    }
+
+    /// Mark whether this pane recently received control-plane input.
+    pub fn with_control_input_active(mut self, active: bool) -> Self {
+        self.control_input_active = active;
+        self
     }
 
     /// Create pane info for a single full-screen terminal.
@@ -175,6 +187,7 @@ impl PaneInfo {
             width,
             height,
             is_focused: true,
+            control_input_active: false,
         }
     }
 }

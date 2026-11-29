@@ -172,7 +172,65 @@ impl Renderer {
             self.emit_bell_border(&mut vertices, &mut indices);
         }
 
+        if overlay.control_input_active {
+            self.emit_control_input_border(&mut vertices, &mut indices);
+        }
+
         (vertices, indices)
+    }
+
+    /// Highlight border color when a pane recently received control-plane input.
+    pub(super) const CONTROL_INPUT_BORDER_COLOR: Rgba = Rgba::new(0.15, 0.78, 0.85, 0.95);
+    /// Highlight border thickness for control-plane input visibility.
+    pub(super) const CONTROL_INPUT_BORDER_WIDTH: f32 = 3.0;
+
+    /// Emit control-plane input border vertices around the active terminal area.
+    pub(super) fn emit_control_input_border(
+        &self,
+        vertices: &mut Vec<Vertex>,
+        indices: &mut Vec<u32>,
+    ) {
+        let bw = Self::CONTROL_INPUT_BORDER_WIDTH;
+        let color = Self::CONTROL_INPUT_BORDER_COLOR;
+        let width = self.config.width as f32;
+        let top = self.tab_bar_height.round();
+        let height = (self.config.height as f32 - top).max(0.0);
+        if width <= 0.0 || height <= 0.0 {
+            return;
+        }
+        self.emit_rect(vertices, indices, 0.0, top, width, bw, color);
+        self.emit_rect(
+            vertices,
+            indices,
+            0.0,
+            top + (height - bw).max(0.0),
+            width,
+            bw,
+            color,
+        );
+        self.emit_rect(vertices, indices, 0.0, top, bw, height, color);
+        self.emit_rect(
+            vertices,
+            indices,
+            (width - bw).max(0.0),
+            top,
+            bw,
+            height,
+            color,
+        );
+        let pill_w = 24.0f32.min((width - bw * 2.0).max(0.0));
+        let pill_h = 4.0f32.min((height - bw * 2.0).max(0.0));
+        if pill_w > 0.0 && pill_h > 0.0 {
+            self.emit_rect(
+                vertices,
+                indices,
+                width - bw - pill_w,
+                top + bw,
+                pill_w,
+                pill_h,
+                color,
+            );
+        }
     }
 
     /// Emit visual bell border vertices (flashing border).
