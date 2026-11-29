@@ -1,7 +1,9 @@
 //! Shared, window-independent control request helpers.
 
 use std::io;
+use std::time::Duration;
 
+use super::auth::{CapabilityGrant, ClientAuthority, SCOPE_DENIED};
 use crate::terminal_manager::TerminalId;
 
 const PANE_NOT_FOUND: u16 = 6;
@@ -109,16 +111,230 @@ fn multiplexer_target(
     }
 }
 
+fn scope_denied(message: impl Into<String>) -> ultty_protocol::control::ControlResponse {
+    ultty_protocol::control::ControlResponse::Error {
+        code: SCOPE_DENIED,
+        message: message.into(),
+    }
+}
+
+/// Whether `pane` falls inside `grant`'s pane or tab scope.
+pub fn grant_allows_pane(
+    grant: &CapabilityGrant,
+    manager: &crate::terminal_manager::TerminalManager,
+    pane: u64,
+) -> bool {
+    match grant.scope {
+        ultty_protocol::control::ControlScope::Pane { pane: allowed } => pane == allowed,
+        ultty_protocol::control::ControlScope::Tab { tab } => {
+            let Ok(raw_pane) = usize::try_from(pane) else {
+                return false;
+            };
+            let pane_id = TerminalId::new(raw_pane);
+            if let Some(tab_id) = grant.resolved_tab_id() {
+                manager
+                    .terminal(pane_id)
+                    .is_some_and(|terminal| terminal.tab_id.raw() == tab_id)
+            } else {
+                usize::try_from(tab)
+                    .ok()
+                    .and_then(|idx| manager.tabs().get(idx))
+                    .is_some_and(|t| t.terminals.contains(&pane_id))
+            }
+        }
+    }
+}
+
+/// Enforce scoped capability permissions and scope boundaries for `request` (ADR 0032).
+///
+/// Unauthenticated and master-authenticated clients pass through (`Ok(())`);
+/// unauthenticated requests are rejected separately by the authentication check.
+pub fn authorize_control_request(
+    server: &super::ControlServer,
+    client_key: usize,
+    manager: &crate::terminal_manager::TerminalManager,
+    request: &ultty_protocol::control::ControlRequest,
+) -> Result<(), ultty_protocol::control::ControlResponse> {
+    use ultty_protocol::control::{ControlPermission, ControlRequest, ControlResponse};
+
+    let ClientAuthority::Scoped(grant_id) = server.client_authority(client_key) else {
+        return Ok(());
+    };
+    let Some(grant) = server.active_client_grant(client_key) else {
+        return Err(ControlResponse::Error {
+            code: 403,
+            message: "Control token was revoked or expired".to_string(),
+        });
+    };
+
+    let (inner, _) = super::audit::unwrap_envelopes(request);
+    let kind = super::audit::RequestSummary::of(inner).kind;
+
+    let deny = |pane: Option<u64>, reason: &'static str, message: String| {
+        server.audit_scope_denied(client_key, grant_id, kind, pane, reason);
+        Err(scope_denied(message))
+    };
+
+    let require_permission = |perm: ControlPermission| {
+        if grant.has_permission(perm) {
+            Ok(())
+        } else {
+            let name = match perm {
+                ControlPermission::Read => "read",
+                ControlPermission::Input => "input",
+            };
+            deny(
+                None,
+                "missing_permission",
+                format!("{kind} requires the `{name}` capability permission"),
+            )
+        }
+    };
+
+    let check_optional_pane = |perm: ControlPermission, target: Option<u64>| {
+        require_permission(perm)?;
+        let resolved = match target {
+            Some(id) => Some(id),
+            None => manager.focused_terminal_id().map(|id| id.raw() as u64),
+        };
+        match resolved {
+            Some(pane) if grant_allows_pane(grant, manager, pane) => Ok(()),
+            pane => deny(
+                pane,
+                "out_of_scope",
+                match pane {
+                    Some(id) => format!("{kind} on pane {id} is outside this token's scope"),
+                    None => format!("{kind} target is outside this token's scope"),
+                },
+            ),
+        }
+    };
+
+    let check_required_pane = |perm: ControlPermission, pane: u64| {
+        require_permission(perm)?;
+        if grant_allows_pane(grant, manager, pane) {
+            Ok(())
+        } else {
+            deny(
+                Some(pane),
+                "out_of_scope",
+                format!("{kind} on pane {pane} is outside this token's scope"),
+            )
+        }
+    };
+
+    let check_pty_input = |target: Option<u64>| {
+        require_permission(ControlPermission::Input)?;
+        if let Some(pane) = target {
+            if !grant_allows_pane(grant, manager, pane) {
+                return deny(
+                    Some(pane),
+                    "out_of_scope",
+                    format!("{kind} on pane {pane} is outside this token's scope"),
+                );
+            }
+        }
+        Ok(())
+    };
+
+    match inner {
+        ControlRequest::Ping
+        | ControlRequest::Version
+        | ControlRequest::Describe
+        | ControlRequest::Authenticate { .. }
+        | ControlRequest::WithToken { .. }
+        | ControlRequest::WithOwner { .. }
+        | ControlRequest::Batch { .. } => Ok(()),
+
+        ControlRequest::ListPanes => require_permission(ControlPermission::Read),
+
+        ControlRequest::GetText { target, .. }
+        | ControlRequest::GetSelection { target }
+        | ControlRequest::LastCommand { target, .. }
+        | ControlRequest::Regions { target }
+        | ControlRequest::Images { target }
+        | ControlRequest::ProgramStatus { target }
+        | ControlRequest::Search { target, .. }
+        | ControlRequest::WaitFor { target, .. } => {
+            check_optional_pane(ControlPermission::Read, *target)
+        }
+
+        ControlRequest::Subscribe { target } | ControlRequest::SubscribeV2 { target, .. } => {
+            require_permission(ControlPermission::Read)?;
+            match target {
+                Some(pane) => check_required_pane(ControlPermission::Read, *pane),
+                None => deny(
+                    None,
+                    "target_required",
+                    format!("{kind} requires an explicit in-scope target pane for scoped tokens"),
+                ),
+            }
+        }
+
+        ControlRequest::JobStatus { job } | ControlRequest::WaitJob { job, .. } => {
+            check_required_pane(ControlPermission::Read, *job)
+        }
+
+        ControlRequest::SendText { target, .. }
+        | ControlRequest::SendKey { target, .. }
+        | ControlRequest::SendRaw { target, .. }
+        | ControlRequest::RunCommand { target, .. }
+        | ControlRequest::RunCommandAndWait { target, .. } => check_pty_input(*target),
+
+        ControlRequest::SetPaneStatus { target, .. }
+        | ControlRequest::PushOverride { target, .. }
+        | ControlRequest::ClearOverride { target } => {
+            check_optional_pane(ControlPermission::Input, *target)
+        }
+
+        ControlRequest::InvokeAction { target, .. } => {
+            check_required_pane(ControlPermission::Input, *target)
+        }
+
+        ControlRequest::IssueToken { .. }
+        | ControlRequest::RevokeToken { .. }
+        | ControlRequest::ListTokens
+        | ControlRequest::NewWindow { .. }
+        | ControlRequest::CloseWindow { .. }
+        | ControlRequest::ListWindows
+        | ControlRequest::MoveTab { .. }
+        | ControlRequest::ToggleQuick { .. }
+        | ControlRequest::ShowQuick { .. }
+        | ControlRequest::HideQuick
+        | ControlRequest::NewTab { .. }
+        | ControlRequest::SplitPane { .. }
+        | ControlRequest::SwitchTab { .. }
+        | ControlRequest::CloseTab { .. }
+        | ControlRequest::ListTabs
+        | ControlRequest::WorkspaceList
+        | ControlRequest::WorkspaceSave { .. }
+        | ControlRequest::FocusPane { .. }
+        | ControlRequest::ZoomPane { .. }
+        | ControlRequest::SwapPanes { .. }
+        | ControlRequest::FocusWindow { .. }
+        | ControlRequest::ToggleFullscreen { .. }
+        | ControlRequest::Resize { .. }
+        | ControlRequest::SetOpacity { .. }
+        | ControlRequest::Screenshot { .. }
+        | ControlRequest::GetInfo => deny(
+            None,
+            "master_required",
+            format!("{kind} requires the master control token"),
+        ),
+    }
+}
+
 /// Resolve the pane `request` acts on, once, the way its handler would;
 /// record it in the audit trail with the pane's foreground program; and pin
 /// it into the request, so the handler acts on exactly that pane even when
 /// the request named none. Requests without a pane target, or whose target
 /// does not resolve, are left alone for the handler to answer.
 ///
-/// Input to a PTY ([`ControlRequest::pty_input`]) is refused here, before
-/// it reaches one, when it names no pane, or when the pane's foreground
-/// program is a terminal multiplexer client and the request did not ask to
-/// go through it (#241). Both refusals are recorded in the audit trail.
+/// Scoped capability permissions and boundaries (ADR 0032) are enforced here,
+/// and input to a PTY ([`ControlRequest::pty_input`]) is refused before it
+/// reaches one when it names no pane or when the pane's foreground program is
+/// a terminal multiplexer client and the request did not ask to go through it
+/// (#241). Refusals are recorded in the audit trail.
 ///
 /// [`ControlRequest::pty_input`]: ultty_protocol::control::ControlRequest::pty_input
 pub fn pin_control_target(
@@ -131,6 +347,8 @@ pub fn pin_control_target(
         pane_slot, unwrap_envelopes, InputRefusal, PaneSlot, RequestSummary, ResolvedTarget,
         TargetChoice,
     };
+
+    authorize_control_request(server, client_key, manager, request)?;
 
     let summary = RequestSummary::of(request);
     let input = unwrap_envelopes(request).0.pty_input();
@@ -224,6 +442,87 @@ pub fn pane_infos(
         }
     }
     panes
+}
+
+/// Panes visible to `client_key`: all panes for master clients, or only panes
+/// within the active grant's scope for scoped capability clients (ADR 0032).
+pub fn pane_infos_for_client(
+    server: &super::ControlServer,
+    client_key: usize,
+    manager: &crate::terminal_manager::TerminalManager,
+) -> Vec<ultty_protocol::control::PaneInfo> {
+    let mut panes = pane_infos(manager);
+    if let Some(grant) = server.active_client_grant(client_key) {
+        panes.retain(|pane| grant_allows_pane(grant, manager, pane.id));
+    }
+    panes
+}
+
+/// Handle `ControlRequest::IssueToken` against `manager` and `server` (ADR 0032).
+pub fn issue_token_response(
+    server: &mut super::ControlServer,
+    manager: &crate::terminal_manager::TerminalManager,
+    scope: ultty_protocol::control::ControlScope,
+    permissions: Vec<ultty_protocol::control::ControlPermission>,
+    label: Option<String>,
+    ttl_ms: Option<u64>,
+) -> ultty_protocol::control::ControlResponse {
+    use ultty_protocol::control::{ControlData, ControlResponse, ControlScope};
+
+    let resolved_tab_id = match scope {
+        ControlScope::Pane { pane } => {
+            if let Err(response) = resolve_control_target(manager, Some(pane)) {
+                return response;
+            }
+            None
+        }
+        ControlScope::Tab { tab } => {
+            let Some(resolved) = usize::try_from(tab)
+                .ok()
+                .and_then(|idx| manager.tabs().get(idx))
+                .map(|t| t.id.raw())
+            else {
+                return ControlResponse::Error {
+                    code: PANE_NOT_FOUND,
+                    message: format!("No tab at index {tab}; `ulttyctl tabs` lists them"),
+                };
+            };
+            Some(resolved)
+        }
+    };
+    let ttl = ttl_ms.map(Duration::from_millis);
+    match server.issue_capability(scope, resolved_tab_id, permissions, label, ttl) {
+        Ok((grant, token)) => ControlResponse::Data(ControlData::TokenIssued { grant, token }),
+        Err(message) => ControlResponse::Error { code: 4, message },
+    }
+}
+
+/// Handle `ControlRequest::RevokeToken` against `server` (ADR 0032).
+pub fn revoke_token_response(
+    server: &mut super::ControlServer,
+    id: u64,
+) -> ultty_protocol::control::ControlResponse {
+    use ultty_protocol::control::ControlResponse;
+
+    if server.revoke_capability(id) {
+        ControlResponse::Ok
+    } else {
+        ControlResponse::Error {
+            code: 404,
+            message: format!("No active capability token {id}"),
+        }
+    }
+}
+
+/// Handle `ControlRequest::ListTokens` against `server` (ADR 0032).
+pub fn list_tokens_response(
+    server: &super::ControlServer,
+) -> ultty_protocol::control::ControlResponse {
+    use ultty_protocol::control::{ControlData, ControlResponse};
+
+    ControlResponse::Data(ControlData::Tokens {
+        grants: server.list_capabilities(),
+    })
 }
 
 /// Shared control-plane helper.

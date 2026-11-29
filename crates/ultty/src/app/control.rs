@@ -17,10 +17,11 @@ use ultty::control::auth::AUTH_TOKEN_BYTES;
 use ultty::control::common::plain_search_match;
 pub(super) use ultty::control::common::terminal_working_directory;
 use ultty::control::common::{
-    buffer_text, build_command_line, control_pane_snapshot, input_acceptance, job_id,
-    job_is_running, key_to_bytes, pane_infos, pin_control_target, process_job_response,
-    program_status_response, resolve_control_target, search_response, send_pty_input,
-    shell_command_response, submit_control_shell_command, terminal_info,
+    buffer_text, build_command_line, control_pane_snapshot, input_acceptance, issue_token_response,
+    job_id, job_is_running, key_to_bytes, list_tokens_response, pane_infos, pane_infos_for_client,
+    pin_control_target, process_job_response, program_status_response, resolve_control_target,
+    revoke_token_response, search_response, send_pty_input, shell_command_response,
+    submit_control_shell_command, terminal_info,
 };
 use ultty::terminal_manager::{SplitDirection, TerminalId, WindowKey};
 use winit::dpi::PhysicalSize;
@@ -664,9 +665,15 @@ impl App {
                 ControlResponse::Data(ControlData::Tabs { tabs })
             }
 
-            ControlRequest::ListPanes => ControlResponse::Data(ControlData::Panes {
-                panes: pane_infos(&self.shared.runtime.manager),
-            }),
+            ControlRequest::ListPanes => {
+                let panes = match self.shared.control_server.as_ref() {
+                    Some(server) => {
+                        pane_infos_for_client(server, client_key, &self.shared.runtime.manager)
+                    }
+                    None => pane_infos(&self.shared.runtime.manager),
+                };
+                ControlResponse::Data(ControlData::Panes { panes })
+            }
 
             ControlRequest::WorkspaceList => match ultty::session::SessionData::workspace_names() {
                 Ok(names) => ControlResponse::Data(ControlData::Workspaces { names }),
@@ -1376,10 +1383,52 @@ impl App {
                 }
             }
 
+            ControlRequest::IssueToken {
+                scope,
+                permissions,
+                label,
+                ttl_ms,
+            } => match self.shared.control_server.as_mut() {
+                Some(server) => issue_token_response(
+                    server,
+                    &self.shared.runtime.manager,
+                    scope,
+                    permissions,
+                    label,
+                    ttl_ms,
+                ),
+                None => ControlResponse::Error {
+                    code: 1,
+                    message: "Control server unavailable".to_string(),
+                },
+            },
+
+            ControlRequest::RevokeToken { id } => match self.shared.control_server.as_mut() {
+                Some(server) => revoke_token_response(server, id),
+                None => ControlResponse::Error {
+                    code: 1,
+                    message: "Control server unavailable".to_string(),
+                },
+            },
+
+            ControlRequest::ListTokens => match self.shared.control_server.as_ref() {
+                Some(server) => list_tokens_response(server),
+                None => ControlResponse::Error {
+                    code: 1,
+                    message: "Control server unavailable".to_string(),
+                },
+            },
+
             ControlRequest::WithToken { token, request } => {
                 match self.shared.authenticate_client(client_key, &token) {
                     Ok(()) => {
-                        self.process_control_request(client_key, *request, event_loop, should_exit)
+                        let mut inner = *request;
+                        if let Err(response) =
+                            self.shared.pin_control_target(client_key, &mut inner)
+                        {
+                            return response;
+                        }
+                        self.process_control_request(client_key, inner, event_loop, should_exit)
                     }
                     Err(response) => response,
                 }

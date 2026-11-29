@@ -5,18 +5,22 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use polling::{Event, Events, Poller};
 use tracing::{debug, error, info, warn};
 
 use ultty_protocol::control::{
     ControlData, ControlEnvelope, ControlEvent, ControlEventRecord, ControlPaneSnapshot,
-    ControlRequest, ControlResponse, EventCursor, OutputFormat, OwnerRef, ResyncReason,
+    ControlPermission, ControlRequest, ControlResponse, ControlScope, EventCursor, OutputFormat,
+    OwnerRef, ResyncReason, TokenGrantInfo,
 };
 
 use super::audit::{self, AuthOutcome, PeerIdentity, Transport};
-use super::auth::{read_auth_token, token_matches};
+use super::auth::{
+    read_auth_token, token_matches, CapabilityGrant, CapabilityStore, ClientAuthority,
+    CAPABILITY_TOKEN_PREFIX,
+};
 use super::paths::{control_dir, ControlEndpoint};
 
 const LISTENER_KEY: usize = 0;
@@ -56,6 +60,7 @@ pub struct ControlServer {
     history: VecDeque<(ControlEventRecord, Vec<u8>)>,
     history_bytes: usize,
     transport: Transport,
+    capabilities: CapabilityStore,
 }
 
 struct ClientState {
@@ -68,7 +73,7 @@ struct ClientState {
     /// connection and authentication are recorded at DEBUG.
     routine: bool,
     output_format: OutputFormat,
-    authenticated: bool,
+    authority: ClientAuthority,
     /// Request bytes received so far.
     request: Vec<u8>,
     /// The request outgrew [`MAX_REQUEST_BYTES`]; the rest of it is being
@@ -230,6 +235,7 @@ impl ControlServer {
             history: VecDeque::new(),
             history_bytes: 0,
             transport: Transport::Local,
+            capabilities: CapabilityStore::new(),
         })
     }
 
@@ -271,6 +277,9 @@ impl ControlServer {
                 "ping",
                 "version",
                 "authenticate",
+                "issue_token",
+                "revoke_token",
+                "list_tokens",
                 "batch",
                 "send_text",
                 "send_key",
@@ -476,7 +485,7 @@ impl ControlServer {
                             announced: false,
                             routine: false,
                             output_format: OutputFormat::Text,
-                            authenticated: false,
+                            authority: ClientAuthority::Unauthenticated,
                             request: Vec::new(),
                             oversized: false,
                             awaiting_response: false,
@@ -750,6 +759,19 @@ impl ControlServer {
             return;
         };
         legacy.push(b'\n');
+        let now = Instant::now();
+        let expired: Vec<usize> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| {
+                client.subscription.is_some()
+                    && matches!(client.authority, ClientAuthority::Scoped(id) if self.capabilities.active_grant(id, now).is_none())
+            })
+            .map(|(key, _)| *key)
+            .collect();
+        for key in expired {
+            self.remove_client(key);
+        }
         let keys: Vec<usize> = self
             .clients
             .iter()
@@ -882,15 +904,40 @@ impl ControlServer {
         }
     }
 
-    /// Check `token` against this server's token file and, when it matches,
-    /// mark the client authenticated. Records the attempt in the audit
-    /// trail, never the token.
+    /// Check `token` against active scoped capability tokens or this server's
+    /// master token file and, when it matches, record the client's authority.
+    /// Records the attempt in the audit trail, never the token.
     ///
-    /// Fails when the token file cannot be read; then no token matches.
+    /// Fails when the master token file cannot be read for a non-capability
+    /// token; then no token matches.
     pub fn authenticate(&mut self, client_key: usize, token: &str) -> io::Result<bool> {
+        let trimmed = token.trim();
+        if trimmed.starts_with(CAPABILITY_TOKEN_PREFIX) {
+            let matched = self.capabilities.match_token(trimmed, Instant::now());
+            let outcome = if matched.is_some() {
+                AuthOutcome::Accepted
+            } else {
+                AuthOutcome::WrongToken
+            };
+            if let Some(client) = self.clients.get_mut(&client_key) {
+                audit::authentication(
+                    self.transport,
+                    client_key,
+                    &client.peer,
+                    outcome,
+                    client.routine,
+                );
+                client.authority = match matched {
+                    Some(id) => ClientAuthority::Scoped(id),
+                    None => ClientAuthority::Unauthenticated,
+                };
+            }
+            return Ok(matched.is_some());
+        }
+
         let expected = read_auth_token(&self.token_path);
         let outcome = match &expected {
-            Ok(expected) if token_matches(token, expected) => AuthOutcome::Accepted,
+            Ok(expected) if token_matches(trimmed, expected) => AuthOutcome::Accepted,
             Ok(_) => AuthOutcome::WrongToken,
             Err(_) => AuthOutcome::TokenUnavailable,
         };
@@ -902,9 +949,11 @@ impl ControlServer {
                 outcome,
                 client.routine,
             );
-            if outcome == AuthOutcome::Accepted {
-                client.authenticated = true;
-            }
+            client.authority = if outcome == AuthOutcome::Accepted {
+                ClientAuthority::Master
+            } else {
+                ClientAuthority::Unauthenticated
+            };
         }
         expected.map(|_| outcome == AuthOutcome::Accepted)
     }
@@ -929,17 +978,105 @@ impl ControlServer {
         }
     }
 
+    /// Record in the audit trail that a scoped client's request was refused.
+    pub fn audit_scope_denied(
+        &self,
+        client_key: usize,
+        grant_id: u64,
+        kind: &str,
+        pane: Option<u64>,
+        reason: &str,
+    ) {
+        if let Some(client) = self.clients.get(&client_key) {
+            audit::scope_denied(
+                self.transport,
+                client_key,
+                &client.peer,
+                grant_id,
+                kind,
+                pane,
+                reason,
+            );
+        }
+    }
+
     pub fn set_client_authenticated(&mut self, client_key: usize, authenticated: bool) {
         if let Some(client) = self.clients.get_mut(&client_key) {
-            client.authenticated = authenticated;
+            client.authority = if authenticated {
+                ClientAuthority::Master
+            } else {
+                ClientAuthority::Unauthenticated
+            };
         }
     }
 
     pub fn is_client_authenticated(&self, client_key: usize) -> bool {
+        match self.client_authority(client_key) {
+            ClientAuthority::Unauthenticated => false,
+            ClientAuthority::Master => true,
+            ClientAuthority::Scoped(id) => {
+                self.capabilities.active_grant(id, Instant::now()).is_some()
+            }
+        }
+    }
+
+    /// Current authority tier of client `client_key`.
+    pub fn client_authority(&self, client_key: usize) -> ClientAuthority {
         self.clients
             .get(&client_key)
-            .map(|c| c.authenticated)
-            .unwrap_or(false)
+            .map(|c| c.authority)
+            .unwrap_or(ClientAuthority::Unauthenticated)
+    }
+
+    /// Active scoped capability grant held by `client_key`, if any.
+    pub fn active_client_grant(&self, client_key: usize) -> Option<&CapabilityGrant> {
+        match self.client_authority(client_key) {
+            ClientAuthority::Scoped(id) => self.capabilities.active_grant(id, Instant::now()),
+            ClientAuthority::Unauthenticated | ClientAuthority::Master => None,
+        }
+    }
+
+    /// Issue a new scoped capability token in memory.
+    pub fn issue_capability(
+        &mut self,
+        scope: ControlScope,
+        resolved_tab_id: Option<usize>,
+        permissions: Vec<ControlPermission>,
+        label: Option<String>,
+        ttl: Option<Duration>,
+    ) -> Result<(TokenGrantInfo, String), String> {
+        self.capabilities.issue(
+            scope,
+            resolved_tab_id,
+            permissions,
+            label,
+            ttl,
+            Instant::now(),
+        )
+    }
+
+    /// Revoke capability grant `id` immediately, invalidating any connected
+    /// client or active event subscriber holding it.
+    pub fn revoke_capability(&mut self, id: u64) -> bool {
+        let revoked = self.capabilities.revoke(id);
+        let mut drop_subscribers = Vec::new();
+        for (&key, client) in &mut self.clients {
+            if client.authority == ClientAuthority::Scoped(id) {
+                client.authority = ClientAuthority::Unauthenticated;
+                if client.subscription.is_some() {
+                    drop_subscribers.push(key);
+                }
+            }
+        }
+        for key in drop_subscribers {
+            self.remove_client(key);
+        }
+        revoked
+    }
+
+    /// List all currently active scoped capability grants without secrets.
+    pub fn list_capabilities(&self) -> Vec<TokenGrantInfo> {
+        self.capabilities.list(Instant::now())
     }
 
     /// Whether a client is still connected, for releasing deferred work.
@@ -1060,7 +1197,8 @@ fn parse_text_request(text: &str) -> Option<ControlRequest> {
     }
 
     let (token, command) = split_word(after_first);
-    let token_is_hex = !token.is_empty() && token.bytes().all(|b| b.is_ascii_hexdigit());
+    let hex_body = token.strip_prefix(CAPABILITY_TOKEN_PREFIX).unwrap_or(token);
+    let token_is_hex = !hex_body.is_empty() && hex_body.bytes().all(|b| b.is_ascii_hexdigit());
     if !token_is_hex || command.is_empty() {
         return None;
     }
@@ -1497,6 +1635,37 @@ pub fn format_response(response: &ControlResponse, format: OutputFormat) -> Stri
                 out
             }
             ControlData::Authenticated => "AUTHENTICATED\n".to_string(),
+            ControlData::TokenIssued { token, .. } => format!("{token}\n"),
+            ControlData::Tokens { grants } => {
+                if grants.is_empty() {
+                    "(no active capability tokens)\n".to_string()
+                } else {
+                    let mut out = String::new();
+                    for grant in grants {
+                        let scope = match grant.scope {
+                            ControlScope::Pane { pane } => format!("pane:{pane}"),
+                            ControlScope::Tab { tab } => format!("tab:{}", tab + 1),
+                        };
+                        let perms: Vec<&str> = grant
+                            .permissions
+                            .iter()
+                            .map(|p| match p {
+                                ControlPermission::Read => "read",
+                                ControlPermission::Input => "input",
+                            })
+                            .collect();
+                        out.push_str(&format!("#{} {} [{}]", grant.id, scope, perms.join(",")));
+                        if let Some(ms) = grant.expires_in_ms {
+                            out.push_str(&format!(" ttl={}s", ms.div_ceil(1000)));
+                        }
+                        if let Some(ref label) = grant.label {
+                            out.push_str(&format!(" {label}"));
+                        }
+                        out.push('\n');
+                    }
+                    out
+                }
+            }
             ControlData::WaitMatched { line, col } => {
                 format!("MATCHED at {}:{}\n", line + 1, col + 1)
             }
