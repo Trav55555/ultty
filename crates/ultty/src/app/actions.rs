@@ -14,6 +14,7 @@ pub(super) struct ScreenshotOverlayState {
     urls: Vec<DetectedUrl>,
     tab_bar: Option<TabBarState>,
     bell_active: bool,
+    control_input_active: bool,
     shortcuts_visible: bool,
     keybindings: Vec<(String, String)>,
     cursor_blink_visible: bool,
@@ -28,6 +29,7 @@ impl ScreenshotOverlayState {
             ctrl_held: false,
             tab_bar: self.tab_bar.as_ref(),
             bell_active: self.bell_active,
+            control_input_active: self.control_input_active,
             shortcuts_visible: self.shortcuts_visible,
             keybindings: self
                 .shortcuts_visible
@@ -298,6 +300,15 @@ impl WindowCtx<'_> {
                 .bell_active_until
                 .map(|until| std::time::Instant::now() < until)
                 .unwrap_or(false),
+            control_input_active: self
+                .app
+                .runtime
+                .manager
+                .window_focused_terminal_id(self.win.key)
+                .is_some_and(|pane| {
+                    self.app
+                        .pane_control_input_active(pane, std::time::Instant::now())
+                }),
             shortcuts_visible: self.win.shortcuts_visible,
             keybindings: self.app.shortcuts_list.clone(),
             cursor_blink_visible: self.win.cursor_blink.visible(),
@@ -559,6 +570,7 @@ mod tests {
             urls: Vec::new(),
             tab_bar: Some(tab_bar),
             bell_active: true,
+            control_input_active: true,
             shortcuts_visible: true,
             keybindings: vec![("ctrl+s".to_string(), "Screenshot".to_string())],
             cursor_blink_visible: false,
@@ -569,6 +581,7 @@ mod tests {
 
         assert!(overlay.tab_bar.is_some());
         assert!(overlay.bell_active);
+        assert!(overlay.control_input_active);
         assert!(overlay.shortcuts_visible);
         assert_eq!(
             overlay.keybindings.unwrap(),

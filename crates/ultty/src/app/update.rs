@@ -158,6 +158,7 @@ impl App {
             .filter(|(&key, _)| self.is_window_visible(key))
             .filter_map(|(_, win)| win.next_window_wake(&self.shared.runtime.manager, now))
             .chain(process_wake)
+            .chain(self.shared.next_control_input_deadline())
             .min()
     }
 
@@ -508,11 +509,15 @@ impl App {
         self.expire_pending_resizes();
 
         let now = Instant::now();
+        let control_indicator_expired = self.shared.prune_expired_control_input(now);
         let quick_window = self.quick_window;
         let quick_visible = self.quick_visible;
         for (&key, win) in self.windows.iter_mut() {
             if quick_window == Some(key) && !quick_visible {
                 continue;
+            }
+            if control_indicator_expired {
+                win.needs_redraw = true;
             }
             if let Some(until) = win.bell_active_until {
                 if now < until {
