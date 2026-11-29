@@ -18,6 +18,7 @@ pub(super) struct ScreenshotOverlayState {
     keybindings: Vec<(String, String)>,
     cursor_blink_visible: bool,
     command_palette: Option<ultty::command_palette::CommandPalette>,
+    search_bar: Option<ultty::search_bar::SearchBar>,
 }
 
 impl ScreenshotOverlayState {
@@ -36,6 +37,7 @@ impl ScreenshotOverlayState {
             cursor_blink_visible: self.cursor_blink_visible,
             ime_preedit: None,
             command_palette: self.command_palette.as_ref(),
+            search_bar: self.search_bar.as_ref(),
         }
     }
 }
@@ -306,6 +308,11 @@ impl WindowCtx<'_> {
                 .command_palette
                 .is_open()
                 .then(|| self.win.command_palette.clone()),
+            search_bar: self
+                .win
+                .search_bar
+                .is_open()
+                .then(|| self.win.search_bar.clone()),
         }
     }
 
@@ -563,6 +570,7 @@ mod tests {
             keybindings: vec![("ctrl+s".to_string(), "Screenshot".to_string())],
             cursor_blink_visible: false,
             command_palette: None,
+            search_bar: None,
         };
 
         let overlay = snapshot.as_overlay();

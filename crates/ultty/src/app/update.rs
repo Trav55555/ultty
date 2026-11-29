@@ -73,7 +73,7 @@ impl WindowState {
             native_sessions: 0,
             control_wait: None,
             anchor_release: None,
-            search_pending: self.search_job.is_some(),
+            search_pending: self.search_job.is_some() || self.search_bar_job.is_some(),
             accessibility: self
                 .accessibility
                 .as_ref()

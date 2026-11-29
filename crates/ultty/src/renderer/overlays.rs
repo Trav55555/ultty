@@ -77,42 +77,35 @@ impl Renderer {
                     );
                 }
 
-                // Draw search match highlights. Matches are in order, so
-                // only the ones that reach the viewport are visited.
                 let (matches, current_match) = copy_mode.search_matches();
-                let rows = dims.rows as usize;
-                let cols = dims.cols;
-                let first = matches.partition_point(|m| m.end_row < scroll_offset);
-                let match_color = Rgba::new(0.8, 0.6, 0.2, 0.4); // Yellow highlight
-                let current_match_color = Rgba::new(1.0, 0.5, 0.0, 0.6); // Bright orange for current
-                for (i, m) in matches.iter().enumerate().skip(first) {
-                    if m.start_row >= scroll_offset + rows {
-                        break;
-                    }
-                    let color = if i == current_match {
-                        current_match_color
-                    } else {
-                        match_color
-                    };
-                    for row in
-                        m.start_row.max(scroll_offset)..=m.end_row.min(scroll_offset + rows - 1)
-                    {
-                        let Some(visible_row) = viewport_row(row, scroll_offset, rows) else {
-                            continue;
-                        };
-                        let Some((from, to)) = m.cols_on(row) else {
-                            continue;
-                        };
-                        let end = to.map_or(cols, |last| (last as u16 + 1).min(cols));
-                        self.emit_quad(
-                            &mut vertices,
-                            &mut indices,
-                            (from as u16).min(cols),
-                            end,
-                            visible_row,
-                            color,
-                        );
-                    }
+                self.emit_search_matches(
+                    &mut vertices,
+                    &mut indices,
+                    matches,
+                    current_match,
+                    scroll_offset,
+                    dims.rows as usize,
+                    dims.cols,
+                    false,
+                );
+            }
+        }
+
+        if let Some(search_bar) = overlay.search_bar {
+            if search_bar.is_open() {
+                let (matches, current_match) = search_bar.matches();
+                if !matches.is_empty() {
+                    let viewport_top = terminal.buffer().top_row();
+                    self.emit_search_matches(
+                        &mut vertices,
+                        &mut indices,
+                        matches,
+                        current_match,
+                        viewport_top,
+                        dims.rows as usize,
+                        dims.cols,
+                        false,
+                    );
                 }
             }
         }
@@ -215,6 +208,50 @@ impl Renderer {
             height,
             bell_color,
         );
+    }
+
+    /// Emit highlight quads for ordered scrollback search matches visible in
+    /// `[viewport_top, viewport_top + rows)`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn emit_search_matches(
+        &self,
+        vertices: &mut Vec<Vertex>,
+        indices: &mut Vec<u32>,
+        matches: &[crate::vim::search::SearchMatch],
+        current_match: usize,
+        viewport_top: usize,
+        rows: usize,
+        cols: u16,
+        use_pane_offset: bool,
+    ) {
+        let first = matches.partition_point(|m| m.end_row < viewport_top);
+        let match_color = Rgba::new(0.8, 0.6, 0.2, 0.4);
+        let current_match_color = Rgba::new(1.0, 0.5, 0.0, 0.6);
+        for (i, m) in matches.iter().enumerate().skip(first) {
+            if m.start_row >= viewport_top + rows {
+                break;
+            }
+            let color = if i == current_match {
+                current_match_color
+            } else {
+                match_color
+            };
+            for row in m.start_row.max(viewport_top)..=m.end_row.min(viewport_top + rows - 1) {
+                let Some(visible_row) = viewport_row(row, viewport_top, rows) else {
+                    continue;
+                };
+                let Some((from, to)) = m.cols_on(row) else {
+                    continue;
+                };
+                let start = (from as u16).min(cols);
+                let end = to.map_or(cols, |last| (last as u16 + 1).min(cols));
+                if use_pane_offset {
+                    self.emit_quad_with_offset(vertices, indices, start, end, visible_row, color);
+                } else {
+                    self.emit_quad(vertices, indices, start, end, visible_row, color);
+                }
+            }
+        }
     }
 
     /// Emit quads for vim selection.
@@ -585,6 +622,9 @@ impl Renderer {
         }
         if let Some(palette) = overlay.command_palette {
             self.render_command_palette(encoder, view, palette);
+        }
+        if let Some(search_bar) = overlay.search_bar {
+            self.render_search_bar(encoder, view, search_bar);
         }
         if let Some(tab_bar) = overlay.tab_bar {
             self.render_main_menu(encoder, view, tab_bar);

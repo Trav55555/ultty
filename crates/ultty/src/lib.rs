@@ -48,6 +48,7 @@ pub mod control;
 #[cfg(feature = "heap-stats")]
 pub mod heap_stats;
 pub mod heap_trim;
+pub mod search_bar;
 /// The terminal screen model, re-exported from [`ultty_vt`].
 pub use ultty_vt::grid;
 pub mod attach;
