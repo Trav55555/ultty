@@ -207,11 +207,13 @@ impl WindowCtx<'_> {
             return false;
         };
 
+        let now = Instant::now();
         let bell_active = self
             .win
             .bell_active_until
-            .map(|until| Instant::now() < until)
+            .map(|until| now < until)
             .unwrap_or(false);
+        let control_input_active = self.app.pane_control_input_active(pane, now);
 
         let protocol_status_rows = if self.win.protocol_status_visible {
             Some(self.app.build_protocol_status_rows())
@@ -233,6 +235,7 @@ impl WindowCtx<'_> {
                 None
             },
             bell_active,
+            control_input_active,
             shortcuts_visible: self.win.shortcuts_visible,
             keybindings: if self.win.shortcuts_visible {
                 Some(&self.app.shortcuts_list)
@@ -329,15 +332,18 @@ impl WindowCtx<'_> {
             return false;
         }
 
+        let now = Instant::now();
         let mut panes = pane_draws(&locked, active_tab, self.app.runtime.protocol.as_ref());
         for (pane, locked_pane) in panes.iter_mut().zip(&locked) {
             pane.selection = self.native_transcript_highlights(locked_pane.id);
+            pane.info.control_input_active =
+                self.app.pane_control_input_active(locked_pane.id, now);
         }
 
         let bell_active = self
             .win
             .bell_active_until
-            .map(|until| Instant::now() < until)
+            .map(|until| now < until)
             .unwrap_or(false);
 
         let protocol_status_rows = if self.win.protocol_status_visible {
@@ -360,6 +366,7 @@ impl WindowCtx<'_> {
                 None
             },
             bell_active,
+            control_input_active: false,
             shortcuts_visible: self.win.shortcuts_visible,
             keybindings: if self.win.shortcuts_visible {
                 Some(&self.app.shortcuts_list)

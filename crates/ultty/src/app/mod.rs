@@ -254,6 +254,43 @@ struct ProcessState {
     #[cfg(unix)]
     quick_hotkey: Option<QuickHotkeyGuard>,
     quick_hotkey_binding: Option<String>,
+    /// Per-pane expiry instants for the visible control-plane input indicator (#241).
+    control_input_until: HashMap<ultty::terminal_manager::TerminalId, Instant>,
+}
+
+/// How long a pane displays the visible control-plane input highlight after
+/// accepting external automation input (#241).
+pub(super) const CONTROL_INPUT_INDICATOR_DURATION: Duration = Duration::from_millis(1500);
+
+impl ProcessState {
+    pub(super) fn note_control_input(
+        &mut self,
+        pane: ultty::terminal_manager::TerminalId,
+        now: Instant,
+    ) {
+        self.control_input_until
+            .insert(pane, now + CONTROL_INPUT_INDICATOR_DURATION);
+    }
+
+    pub(super) fn pane_control_input_active(
+        &self,
+        pane: ultty::terminal_manager::TerminalId,
+        now: Instant,
+    ) -> bool {
+        self.control_input_until
+            .get(&pane)
+            .is_some_and(|&until| now < until)
+    }
+
+    pub(super) fn next_control_input_deadline(&self) -> Option<Instant> {
+        self.control_input_until.values().copied().min()
+    }
+
+    pub(super) fn prune_expired_control_input(&mut self, now: Instant) -> bool {
+        let before = self.control_input_until.len();
+        self.control_input_until.retain(|_, &mut until| now < until);
+        self.control_input_until.len() != before
+    }
 }
 
 /// Per-window surface, renderer, accessibility bridge, and UI state (ADR 0027).
@@ -945,6 +982,7 @@ impl App {
             #[cfg(unix)]
             quick_hotkey: None,
             quick_hotkey_binding: None,
+            control_input_until: HashMap::new(),
         };
 
         let mut windows = BTreeMap::new();
@@ -3717,6 +3755,42 @@ mod tests {
             Some(PhysicalSize::new(1920, 1080)),
             false
         ));
+    }
+
+    #[test]
+    fn control_input_indicator_tracks_panes_and_expires() {
+        use std::collections::HashMap;
+        use std::time::Instant;
+
+        use super::CONTROL_INPUT_INDICATOR_DURATION;
+        use ultty::terminal_manager::TerminalId;
+
+        let pane_a = TerminalId::new(1);
+        let pane_b = TerminalId::new(2);
+        let start = Instant::now();
+        let mut active: HashMap<TerminalId, Instant> = HashMap::new();
+
+        active.insert(pane_a, start + CONTROL_INPUT_INDICATOR_DURATION);
+        assert!(active.get(&pane_a).is_some_and(|&until| start < until));
+        assert!(!active.get(&pane_b).is_some_and(|&until| start < until));
+
+        let mid = start + CONTROL_INPUT_INDICATOR_DURATION / 2;
+        active.insert(pane_b, mid + CONTROL_INPUT_INDICATOR_DURATION);
+        assert_eq!(
+            active.values().copied().min(),
+            Some(start + CONTROL_INPUT_INDICATOR_DURATION)
+        );
+
+        let after_a = start + CONTROL_INPUT_INDICATOR_DURATION;
+        let before_prune = active.len();
+        active.retain(|_, &mut until| after_a < until);
+        assert_ne!(active.len(), before_prune);
+        assert!(!active.contains_key(&pane_a));
+        assert!(active.contains_key(&pane_b));
+
+        let after_b = mid + CONTROL_INPUT_INDICATOR_DURATION;
+        active.retain(|_, &mut until| after_b < until);
+        assert!(active.is_empty());
     }
 
     #[test]

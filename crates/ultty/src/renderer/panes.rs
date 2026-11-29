@@ -437,95 +437,63 @@ impl Renderer {
             self.cached_native_panes = native_panes;
         }
 
-        // Pane borders go over the panes' content, scenes included.
         for pane in panes {
             let info = &pane.info;
-            // Draw pane border if not focused
-            if !info.is_focused {
-                let border_color = Rgba::new(0.3, 0.3, 0.3, 1.0);
-                let (bv, bi) = self.build_pane_border_vertices(info, border_color);
-                if !bv.is_empty() {
-                    let vb = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("pane_border_vb"),
-                            contents: bytemuck::cast_slice(&bv),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                    let ib = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("pane_border_ib"),
-                            contents: bytemuck::cast_slice(&bi),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("pane_border_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-
-                    rp.set_pipeline(self.bg_pipeline.pipeline());
-                    rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    rp.set_vertex_buffer(0, vb.slice(..));
-                    rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    rp.draw_indexed(0..bi.len() as u32, 0, 0..1);
-                }
+            let (border_color, border_width, accent_pill) = if info.control_input_active {
+                (
+                    Self::CONTROL_INPUT_BORDER_COLOR,
+                    Self::CONTROL_INPUT_BORDER_WIDTH,
+                    true,
+                )
+            } else if info.is_focused {
+                (Rgba::new(0.3, 0.5, 0.8, 1.0), 2.0, false)
             } else {
-                // Draw focused pane border in accent color
-                let accent_color = Rgba::new(0.3, 0.5, 0.8, 1.0);
-                let (bv, bi) = self.build_pane_border_vertices(info, accent_color);
-                if !bv.is_empty() {
-                    let vb = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("focused_border_vb"),
-                            contents: bytemuck::cast_slice(&bv),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                    let ib = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("focused_border_ib"),
-                            contents: bytemuck::cast_slice(&bi),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("focused_border_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
+                (Rgba::new(0.3, 0.3, 0.3, 1.0), 2.0, false)
+            };
+            let (bv, bi) = self.build_pane_border_vertices_with_width(
+                info,
+                border_color,
+                border_width,
+                accent_pill,
+            );
+            if !bv.is_empty() {
+                let vb = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("pane_border_vb"),
+                        contents: bytemuck::cast_slice(&bv),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                let ib = self
+                    .device
+                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("pane_border_ib"),
+                        contents: bytemuck::cast_slice(&bi),
+                        usage: wgpu::BufferUsages::INDEX,
                     });
 
-                    rp.set_pipeline(self.bg_pipeline.pipeline());
-                    rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    rp.set_vertex_buffer(0, vb.slice(..));
-                    rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    rp.draw_indexed(0..bi.len() as u32, 0, 0..1);
-                }
+                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("pane_border_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                rp.set_pipeline(self.bg_pipeline.pipeline());
+                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+                rp.set_vertex_buffer(0, vb.slice(..));
+                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..bi.len() as u32, 0, 0..1);
             }
         }
 
@@ -938,23 +906,31 @@ impl Renderer {
     }
 
     /// Build pane border vertices.
+    #[allow(dead_code)]
     pub(super) fn build_pane_border_vertices(
         &self,
         pane: &PaneInfo,
         color: Rgba,
     ) -> (Vec<Vertex>, Vec<u32>) {
+        self.build_pane_border_vertices_with_width(pane, color, 2.0, false)
+    }
+
+    pub(super) fn build_pane_border_vertices_with_width(
+        &self,
+        pane: &PaneInfo,
+        color: Rgba,
+        border_width: f32,
+        accent_pill: bool,
+    ) -> (Vec<Vertex>, Vec<u32>) {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
 
-        let border_width = 2.0;
         let x = pane.x.round();
         let y = (pane.y + self.tab_bar_height).round();
         let w = pane.width.round();
         let h = pane.height.round();
 
-        // Top border
         self.emit_rect(&mut vertices, &mut indices, x, y, w, border_width, color);
-        // Bottom border
         self.emit_rect(
             &mut vertices,
             &mut indices,
@@ -964,9 +940,7 @@ impl Renderer {
             border_width,
             color,
         );
-        // Left border
         self.emit_rect(&mut vertices, &mut indices, x, y, border_width, h, color);
-        // Right border
         self.emit_rect(
             &mut vertices,
             &mut indices,
@@ -976,6 +950,21 @@ impl Renderer {
             h,
             color,
         );
+        if accent_pill {
+            let pill_w = 24.0f32.min((w - border_width * 2.0).max(0.0));
+            let pill_h = 4.0f32.min((h - border_width * 2.0).max(0.0));
+            if pill_w > 0.0 && pill_h > 0.0 {
+                self.emit_rect(
+                    &mut vertices,
+                    &mut indices,
+                    x + w - border_width - pill_w,
+                    y + border_width,
+                    pill_w,
+                    pill_h,
+                    color,
+                );
+            }
+        }
 
         (vertices, indices)
     }
@@ -1074,5 +1063,19 @@ mod image_tests {
             in_pane_without[0] < 100,
             "no image in the first pane, got {in_pane_without:?}"
         );
+    }
+
+    #[test]
+    fn pane_info_control_input_indicator_defaults_false_and_sets_flag() {
+        let normal = PaneInfo::new(0.0, 0.0, 400.0, 300.0, true);
+        assert!(!normal.control_input_active);
+
+        let highlighted = normal.with_control_input_active(true);
+        assert!(highlighted.control_input_active);
+        assert_eq!(highlighted.width, 400.0);
+        assert!(highlighted.is_focused);
+
+        let full = PaneInfo::full_screen(800.0, 600.0);
+        assert!(!full.control_input_active);
     }
 }

@@ -106,6 +106,13 @@ impl App {
             })
     }
 
+    fn mark_control_input(&mut self, pane: ultty::terminal_manager::TerminalId) {
+        self.shared.note_control_input(pane, Instant::now());
+        for win in self.windows.values_mut() {
+            win.needs_redraw = true;
+        }
+    }
+
     pub(super) fn handle_control_requests(&mut self, event_loop: &ActiveEventLoop) -> bool {
         use ultty_protocol::control::{ControlRequest, ControlResponse};
 
@@ -221,6 +228,10 @@ impl App {
             if matches!(request, ControlRequest::RunCommandAndWait { .. }) {
                 if let Some(response) = self.shared.defer_shell_command(client_key, &request) {
                     responses.push((client_key, response));
+                } else {
+                    for win in self.windows.values_mut() {
+                        win.needs_redraw = true;
+                    }
                 }
                 continue;
             }
@@ -821,15 +832,23 @@ impl App {
                 };
                 let foreground = self.shared.pane_foreground_pgrp(pane);
                 let tab = self.shared.runtime.manager.terminal(pane).map(|t| t.tab_id);
-                if let (Some(server), Some(tab)) = (self.shared.runtime.protocol.as_mut(), tab) {
+                let response = if let (Some(server), Some(tab)) =
+                    (self.shared.runtime.protocol.as_mut(), tab)
+                {
                     if server.has_pane_key_subscribers(tab, pane, foreground) {
-                        return input_acceptance(
+                        input_acceptance(
                             server.send_text_input_to_pane(tab, pane, text, foreground),
-                        );
+                        )
+                    } else {
+                        send_pty_input(&mut self.shared.runtime.manager, pane, text.as_bytes())
                     }
+                } else {
+                    send_pty_input(&mut self.shared.runtime.manager, pane, text.as_bytes())
+                };
+                if matches!(response, ControlResponse::Ok) {
+                    self.mark_control_input(pane);
                 }
-
-                send_pty_input(&mut self.shared.runtime.manager, pane, text.as_bytes())
+                response
             }
 
             ControlRequest::SendKey {
@@ -844,15 +863,23 @@ impl App {
                 };
                 let foreground = self.shared.pane_foreground_pgrp(pane);
                 let tab = self.shared.runtime.manager.terminal(pane).map(|t| t.tab_id);
-                if let (Some(server), Some(tab)) = (self.shared.runtime.protocol.as_mut(), tab) {
+                let response = if let (Some(server), Some(tab)) =
+                    (self.shared.runtime.protocol.as_mut(), tab)
+                {
                     if server.has_pane_key_subscribers(tab, pane, foreground) {
-                        return input_acceptance(
+                        input_acceptance(
                             server.send_key_to_pane(tab, pane, key, modifiers, foreground),
-                        );
+                        )
+                    } else {
+                        self.shared.forward_key_to_pty(pane, &key, modifiers)
                     }
+                } else {
+                    self.shared.forward_key_to_pty(pane, &key, modifiers)
+                };
+                if matches!(response, ControlResponse::Ok) {
+                    self.mark_control_input(pane);
                 }
-
-                self.shared.forward_key_to_pty(pane, &key, modifiers)
+                response
             }
 
             ControlRequest::SendRaw { data, target, .. } => {
@@ -860,7 +887,11 @@ impl App {
                     Ok(pane) => pane,
                     Err(response) => return response,
                 };
-                send_pty_input(&mut self.shared.runtime.manager, pane, &data)
+                let response = send_pty_input(&mut self.shared.runtime.manager, pane, &data);
+                if matches!(response, ControlResponse::Ok) {
+                    self.mark_control_input(pane);
+                }
+                response
             }
 
             ControlRequest::NewTab {
@@ -1061,7 +1092,12 @@ impl App {
                     Err(response) => return response,
                 };
                 let cmd_line = build_command_line(&command, &args);
-                send_pty_input(&mut self.shared.runtime.manager, pane, cmd_line.as_bytes())
+                let response =
+                    send_pty_input(&mut self.shared.runtime.manager, pane, cmd_line.as_bytes());
+                if matches!(response, ControlResponse::Ok) {
+                    self.mark_control_input(pane);
+                }
+                response
             }
 
             ControlRequest::RunCommandAndWait { .. } => ControlResponse::Error {
@@ -1955,6 +1991,7 @@ impl ProcessState {
             Ok(sequence) => sequence,
             Err(response) => return Some(response),
         };
+        self.note_control_input(pane, Instant::now());
         self.pending_control_waits.push(PendingControlWait::new(
             client_key,
             pane,
