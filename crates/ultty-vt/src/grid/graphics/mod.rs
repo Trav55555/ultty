@@ -17,4 +17,4 @@ pub use placeholder::{
     DIACRITICS, PLACEHOLDER_CHAR,
 };
 pub use reply::{Addressee, Error};
-pub use store::{KittyImage, KittyImages, VirtualPlacement};
+pub use store::{KittyImage, KittyImages, RelativeVirtualPlacement, VirtualPlacement};

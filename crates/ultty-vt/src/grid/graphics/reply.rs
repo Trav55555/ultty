@@ -37,6 +37,10 @@ impl Error {
     pub const UNKNOWN_COMPRESSION: Self = Self::new("EINVAL", "Unknown image compression");
     pub const PLACEHOLDER: Self = Self::new("EINVAL", "Unicode placeholders are not supported");
     pub const RELATIVE: Self = Self::new("EINVAL", "Relative placements are not supported");
+    pub const RELATIVE_VIRTUAL: Self = Self::new("EINVAL", "Virtual placements cannot be relative");
+    pub const NO_PARENT: Self = Self::new("ENOPARENT", "Parent placement does not exist");
+    pub const TOO_DEEP: Self = Self::new("ETOODEEP", "Relative placement chain is too deep");
+    pub const CYCLE: Self = Self::new("ECYCLE", "Relative placement creates a cycle");
     pub const NO_ID_FOR_QUERY: Self = Self::new("EINVAL", "Query without image id");
     pub const BAD_BASE64: Self = Self::new("EINVAL", "Invalid base64 payload");
     pub const TOO_MUCH_DATA: Self = Self::new("EFBIG", "Too much data");
@@ -160,6 +164,10 @@ mod tests {
             Error::UNKNOWN_COMPRESSION,
             Error::PLACEHOLDER,
             Error::RELATIVE,
+            Error::RELATIVE_VIRTUAL,
+            Error::NO_PARENT,
+            Error::TOO_DEEP,
+            Error::CYCLE,
             Error::NO_ID_FOR_QUERY,
             Error::BAD_BASE64,
             Error::TOO_MUCH_DATA,

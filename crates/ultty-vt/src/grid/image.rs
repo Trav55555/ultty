@@ -22,6 +22,9 @@ pub const MAX_IMAGE_STORE_COUNT: usize = 1024;
 /// placements.
 pub const MAX_PLACEMENTS: usize = 4096;
 
+/// Maximum parent-chain depth for Kitty relative placements (`P`/`Q`/`H`/`V`).
+pub const MAX_RELATIVE_DEPTH: usize = 8;
+
 /// The z-index sixel images sit at: under text, over cell backgrounds.
 pub const SIXEL_Z: i32 = -1;
 
@@ -53,6 +56,19 @@ impl ImageIds {
     }
 }
 
+/// Parent placement reference for a Kitty relative placement (`P`/`Q`/`H`/`V`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RelativeParent {
+    /// Internal image id of the parent placement's image.
+    pub image: ImageId,
+    /// Client placement id (`Q=`) of the parent placement (0 for none).
+    pub placement_id: u32,
+    /// Horizontal offset in cells from the parent's top-left cell (`H=`).
+    pub offset_x: i32,
+    /// Vertical offset in cells from the parent's top-left cell (`V=`).
+    pub offset_y: i32,
+}
+
 /// What a Kitty placement shows, and where in its cells.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct KittyPlacement {
@@ -68,6 +84,9 @@ pub struct KittyPlacement {
     /// Where it is drawn, in cells from the placement's top-left cell: x,
     /// y, width, height. Fractions place it inside cells.
     pub dest: [f32; 4],
+    /// Optional parent placement when created as a relative placement (`P`/`Q`/`H`/`V`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<RelativeParent>,
 }
 
 /// A picture placed on the screen: a sixel image, or one placement of a

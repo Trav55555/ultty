@@ -59,6 +59,31 @@ pub struct VirtualPlacement {
     pub z: i32,
 }
 
+/// A relative placement (`P`/`Q`/`H`/`V`) whose ancestor chain is rooted at a
+/// virtual placement (`U=1`). Its on-screen coordinates are resolved from the
+/// root virtual placement's visible `U+10EEEE` placeholder cells.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct RelativeVirtualPlacement {
+    /// Internal id of the stored Kitty image (also its texture id).
+    pub image: ImageId,
+    /// Client's image id (`i=`, or terminal-assigned id for `I=`).
+    pub client_id: u32,
+    /// Client's placement id (`p=`), 0 for none.
+    pub placement_id: u32,
+    /// Parent placement linkage (`P`, `Q`, `H`, `V`).
+    pub parent: crate::grid::RelativeParent,
+    /// Display width in cells.
+    pub cols: u16,
+    /// Display height in cells.
+    pub rows: u16,
+    /// Source rectangle in image pixels: `[x, y, width, height]`.
+    pub source: [u32; 4],
+    /// Drawn rectangle inside `cols x rows`, in cells: `[x, y, width, height]`.
+    pub dest: [f32; 4],
+    /// Stacking order relative to text (`z=`).
+    pub z: i32,
+}
+
 /// A chunked upload in progress (spec, "Remote client").
 #[derive(Debug, Clone)]
 pub struct Upload {
@@ -82,6 +107,8 @@ pub struct KittyImages {
     next_client_id: u32,
     /// Virtual placements (`U=1`) keyed by `(image, placement_id)`.
     virtual_placements: BTreeMap<(ImageId, u32), VirtualPlacement>,
+    /// Relative placements anchored to a virtual placement (directly or via chain).
+    relative_virtual_placements: Vec<RelativeVirtualPlacement>,
     /// The upload in flight, if any.
     pub upload: Option<Upload>,
 }
@@ -112,6 +139,9 @@ impl KittyImages {
         }
         self.virtual_placements
             .retain(|&(img_id, _), _| img_id != id);
+        self.relative_virtual_placements
+            .retain(|rvp| rvp.image != id);
+        self.cascade_prune_relative_virtual();
         Some(image)
     }
 
@@ -119,6 +149,99 @@ impl KittyImages {
     pub fn insert_virtual_placement(&mut self, placement: VirtualPlacement) {
         self.virtual_placements
             .insert((placement.image, placement.placement_id), placement);
+    }
+
+    /// Store a relative placement anchored to a virtual placement. Replaces any
+    /// existing relative virtual placement with the same non-zero `(image, placement_id)`.
+    pub fn insert_relative_virtual_placement(
+        &mut self,
+        placement: RelativeVirtualPlacement,
+    ) -> Option<RelativeVirtualPlacement> {
+        let mut previous = None;
+        if placement.placement_id != 0 {
+            if let Some(pos) = self
+                .relative_virtual_placements
+                .iter()
+                .position(|existing| {
+                    existing.image == placement.image
+                        && existing.placement_id == placement.placement_id
+                })
+            {
+                previous = Some(self.relative_virtual_placements.remove(pos));
+            }
+        }
+        self.relative_virtual_placements.push(placement);
+        previous
+    }
+
+    /// Remove a relative virtual placement matching `(image, placement_id)` (or
+    /// the last matching entry when `placement_id == 0`).
+    pub fn remove_relative_virtual_placement(
+        &mut self,
+        image: ImageId,
+        placement_id: u32,
+    ) -> Option<RelativeVirtualPlacement> {
+        let pos = self
+            .relative_virtual_placements
+            .iter()
+            .rposition(|rvp| rvp.image == image && rvp.placement_id == placement_id)?;
+        Some(self.relative_virtual_placements.remove(pos))
+    }
+
+    /// Retain only relative virtual placements satisfying `keep`.
+    pub fn retain_relative_virtual_placements(
+        &mut self,
+        mut keep: impl FnMut(&RelativeVirtualPlacement) -> bool,
+    ) {
+        self.relative_virtual_placements.retain(|rvp| keep(rvp));
+    }
+
+    /// Remove any relative virtual placement whose parent placement no longer exists,
+    /// repeating until fixpoint so multi-level chains cascade.
+    pub fn cascade_prune_relative_virtual(&mut self) -> Vec<ImageId> {
+        let mut removed_images = Vec::new();
+        loop {
+            let before = self.relative_virtual_placements.len();
+            let vps = &self.virtual_placements;
+            let live_children: Vec<(ImageId, u32)> = self
+                .relative_virtual_placements
+                .iter()
+                .map(|rvp| (rvp.image, rvp.placement_id))
+                .collect();
+            self.relative_virtual_placements.retain(|rvp| {
+                let p = (rvp.parent.image, rvp.parent.placement_id);
+                let has_parent = vps.contains_key(&p) || live_children.contains(&p);
+                if !has_parent {
+                    removed_images.push(rvp.image);
+                }
+                has_parent
+            });
+            if self.relative_virtual_placements.len() == before {
+                break;
+            }
+        }
+        removed_images
+    }
+
+    /// Look up a relative virtual placement by `(image, placement_id)`.
+    pub fn relative_virtual_placement(
+        &self,
+        image: ImageId,
+        placement_id: u32,
+    ) -> Option<&RelativeVirtualPlacement> {
+        self.relative_virtual_placements
+            .iter()
+            .find(|rvp| rvp.image == image && rvp.placement_id == placement_id)
+    }
+
+    /// Number of relative virtual placements on this screen.
+    pub fn relative_virtual_placements_len(&self) -> usize {
+        self.relative_virtual_placements.len()
+    }
+
+    /// Every relative virtual placement on this screen.
+    pub fn relative_virtual_placements(&self) -> impl Iterator<Item = &RelativeVirtualPlacement> {
+        self.relative_virtual_placements.iter()
     }
 
     /// Remove a virtual placement by `(image, placement_id)`.
@@ -240,6 +363,7 @@ impl KittyImages {
         self.images.clear();
         self.by_client.clear();
         self.virtual_placements.clear();
+        self.relative_virtual_placements.clear();
         self.bytes = 0;
         self.upload = None;
     }
@@ -256,6 +380,10 @@ impl KittyImages {
             && self.virtual_placements.iter().all(|(&(img_id, pid), vp)| {
                 vp.image == img_id && vp.placement_id == pid && self.images.contains_key(&img_id)
             })
+            && self
+                .relative_virtual_placements
+                .iter()
+                .all(|rvp| self.images.contains_key(&rvp.image))
     }
 }
 

@@ -54,7 +54,10 @@ impl Buffer {
             let count = self.images.sixel_count() + self.kitty.len();
             if bytes <= self.image_quota
                 && count <= MAX_IMAGE_STORE_COUNT
-                && self.images.len() + self.kitty.virtual_placements_len() <= MAX_PLACEMENTS
+                && self.images.len()
+                    + self.kitty.virtual_placements_len()
+                    + self.kitty.relative_virtual_placements_len()
+                    <= MAX_PLACEMENTS
             {
                 return true;
             }
@@ -84,6 +87,10 @@ impl Buffer {
         for vp in self.kitty.virtual_placements() {
             placed.insert(vp.image);
             on_screen.insert(vp.image);
+        }
+        for rvp in self.kitty.relative_virtual_placements() {
+            placed.insert(rvp.image);
+            on_screen.insert(rvp.image);
         }
         let kitty = || self.kitty.iter().filter(|image| !keep.contains(&image.id));
         if let Some(image) = kitty()
@@ -126,13 +133,48 @@ impl Buffer {
         let top = self.screen_top_line();
         self.images
             .retain_mut(|image| image.line + usize::from(image.cell_height) <= top);
+        self.cascade_delete_orphaned_relative_placements();
     }
 
-    /// Remove Kitty image `id` and its placements.
+    /// Remove Kitty image `id` and its placements, cascading to any relative
+    /// placements whose parent was removed.
     pub fn remove_kitty_image(&mut self, id: ImageId) {
         self.kitty.remove(id);
         self.images
             .retain_mut(|image| image.kitty.as_ref().is_none_or(|kitty| kitty.image != id));
+        self.cascade_delete_orphaned_relative_placements();
+    }
+
+    /// Delete any relative placement whose parent placement no longer exists,
+    /// repeating until fixpoint so multi-level chains cascade. Returns the
+    /// Kitty image ids of deleted placements.
+    pub fn cascade_delete_orphaned_relative_placements(&mut self) -> Vec<ImageId> {
+        let mut removed = self.kitty.cascade_prune_relative_virtual();
+        loop {
+            let live: HashSet<(ImageId, u32)> = self
+                .images
+                .images()
+                .filter_map(|img| img.kitty.as_ref().map(|k| (k.image, k.placement_id)))
+                .collect();
+            let before = self.images.len();
+            self.images.retain_mut(|img| {
+                let Some(kitty) = &img.kitty else {
+                    return true;
+                };
+                let Some(parent) = kitty.parent else {
+                    return true;
+                };
+                let keep = live.contains(&(parent.image, parent.placement_id));
+                if !keep {
+                    removed.push(kitty.image);
+                }
+                keep
+            });
+            if self.images.len() == before {
+                break;
+            }
+        }
+        removed
     }
 
     /// Free the anonymous Kitty images (sent with no id) that have lost
@@ -147,6 +189,11 @@ impl Buffer {
             .images()
             .filter_map(|image| image.kitty.as_ref().map(|kitty| kitty.image))
             .chain(self.kitty.virtual_placements().map(|vp| vp.image))
+            .chain(
+                self.kitty
+                    .relative_virtual_placements()
+                    .map(|rvp| rvp.image),
+            )
             .collect();
         let orphans: Vec<ImageId> = self
             .kitty
@@ -166,7 +213,9 @@ impl Buffer {
     pub(super) fn check_image_integrity(&self) -> Result<(), String> {
         let bytes = self.images.total_bytes() + self.kitty.bytes();
         let count = self.images.sixel_count() + self.kitty.len();
-        let placements = self.images.len() + self.kitty.virtual_placements_len();
+        let placements = self.images.len()
+            + self.kitty.virtual_placements_len()
+            + self.kitty.relative_virtual_placements_len();
         if bytes > self.image_quota || count > MAX_IMAGE_STORE_COUNT || placements > MAX_PLACEMENTS
         {
             return Err(format!(

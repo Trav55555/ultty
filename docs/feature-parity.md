@@ -30,15 +30,17 @@ Ranked by how much a typical user would notice:
    OpenType feature list (`font.features`), a codepoint-to-font map
    (`[[font.codepoint_map]]`) and font changes on config reload. It still has
    no variable-font axes and no cell offsets.
-3. **Kitty graphics protocol: direct transmission + Unicode placeholders.**
+3. **Kitty graphics protocol: direct transmission, Unicode placeholders, and relative placements.**
    Ghostty supports it (1.4 added animation). Ultty supports direct
-   transmission, placement, deletion, queries, z-index, and Unicode
+   transmission, placement, relative placements (`P`/`Q`/`H`/`V` with
+   `ENOPARENT`/`ECYCLE`/`ETOODEEP`, parent-move tracking, cascading delete, and
+   virtual-parent anchoring), deletion, queries, z-index, and Unicode
    placeholders (`U=1` virtual placements + `U+10EEEE` cells with combining
-   diacritics, MSB id byte, underline placement id, and left-to-right
-   inheritance) ([ADR 0026](adr/0026-kitty-graphics.md) slices 0–2), which
-   covers `kitten icat`, tmux passthrough, and Neovim plugins such as
-   `image.nvim`. Still missing: relative placements and animation. File and
-   shared-memory media are refused by design.
+   diacritics, MSB id byte, underline placement id, left-to-right inheritance,
+   and `TerminalSnapshot` persistence) ([ADR 0026](adr/0026-kitty-graphics.md)
+   slices 0–2), covering `kitten icat`, tmux passthrough, and Neovim plugins
+   such as `image.nvim`. Still missing: animation. File and shared-memory media
+   are refused by design.
 4. **Few command-line options.** *Fixed.* `ultty` now accepts `-e` / `--`
    commands, `--working-directory DIR`, `--config PATH` (watched for
    hot-reload and honoured by `--list-themes`), repeatable
@@ -176,7 +178,7 @@ Status key: **yes**, **partial** (says what is missing), **no**, **unknown**.
 
 | Feature | Ultty | Ghostty 1.4 | Alacritty 0.16 | Ultty evidence |
 |---|---|---|---|---|
-| Kitty graphics protocol | direct transmission + Unicode placeholders (`U=1`, `U+10EEEE`); no relative placement or animation | yes; animation, relative placement | no | `scorecard_kitty_graphics`; `tests/integration/kitty_graphics.rs`; `grid/graphics/placeholder.rs` |
+| Kitty graphics protocol | direct transmission, Unicode placeholders (`U=1`, `U+10EEEE`), and relative placements (`P`/`Q`/`H`/`V`); no animation | yes; animation, relative placement | no | `scorecard_kitty_graphics`; `tests/integration/kitty_graphics.rs`; `grid/graphics/placeholder.rs` |
 | Sixel | yes | no; maintainer declined it | no | `scorecard_sixel`; `conformance.rs` `sixel_images_span_cells_*`; `renderer/image.rs` |
 | iTerm2 images (OSC 1337) | no | no; parsed only | no | no OSC 1337 handler |
 
