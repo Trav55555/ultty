@@ -117,6 +117,46 @@ pub enum ProcessJobOutcome {
     Closed,
 }
 
+/// What a scoped control capability token is allowed to act on (ADR 0032).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ControlScope {
+    /// Access restricted to one specific pane ID.
+    Pane { pane: u64 },
+    /// Access restricted to panes belonging to one specific tab ID.
+    Tab { tab: u64 },
+}
+
+/// Permission granted to a scoped control capability token (ADR 0032).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlPermission {
+    /// Read-only inspection and event subscription within the token's scope.
+    Read,
+    /// Sending input, running commands, and updating status within the token's scope.
+    Input,
+}
+
+/// Public metadata describing an issued scoped capability token (ADR 0032).
+/// Never carries the secret token string.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenGrantInfo {
+    /// Monotonic grant ID within this owner lifetime (used for revocation).
+    pub id: u64,
+    /// Optional human-readable label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Target pane or tab covered by this grant.
+    pub scope: ControlScope,
+    /// Permissions granted by this token.
+    pub permissions: Vec<ControlPermission>,
+    /// Whether this grant is currently active (not revoked or expired).
+    pub active: bool,
+    /// Remaining time-to-live in milliseconds if bounded, or `None` if valid until revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_ms: Option<u64>,
+}
+
 /// Request message sent over the control socket.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -547,6 +587,32 @@ pub enum ControlRequest {
         token: String,
     },
 
+    /// Issue a revocable, pane- or tab-scoped capability token (ADR 0032).
+    /// Master-token callers only.
+    IssueToken {
+        /// Pane or tab boundary the token is restricted to.
+        scope: ControlScope,
+        /// Granted permission set (must be non-empty).
+        permissions: Vec<ControlPermission>,
+        /// Optional human-readable label (printable ASCII, at most 64 bytes).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        /// Optional time-to-live in milliseconds; omitted means until revoked or exit.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl_ms: Option<u64>,
+    },
+
+    /// Immediately revoke a scoped capability grant by ID (ADR 0032).
+    /// Master-token callers only.
+    RevokeToken {
+        /// Grant ID returned by `IssueToken` or `ListTokens`.
+        id: u64,
+    },
+
+    /// List active scoped capability grants without exposing their secret tokens (ADR 0032).
+    /// Master-token callers only.
+    ListTokens,
+
     /// Authenticate and execute `request` in one round trip.
     ///
     /// The control server handles one request per connection, so clients
@@ -975,6 +1041,18 @@ pub enum ControlData {
         /// False when the output's rows are gone (cleared, reset, or out
         /// of the scrollback).
         output_available: bool,
+    },
+    /// A newly issued scoped capability token and its metadata (ADR 0032).
+    TokenIssued {
+        /// Grant metadata (id, scope, permissions, expiry).
+        grant: TokenGrantInfo,
+        /// Opaque capability token to pass via `ULTTY_AUTH_TOKEN` / `Authenticate`.
+        token: String,
+    },
+    /// Active scoped capability grants; never includes secret tokens (ADR 0032).
+    Tokens {
+        /// Currently active grants.
+        grants: Vec<TokenGrantInfo>,
     },
 }
 

@@ -15,11 +15,11 @@ use super::wire::{Command, LayoutCommand, Reply};
 use crate::control::audit::Transport;
 use crate::control::auth::{control_request_requires_auth, write_auth_token};
 use crate::control::common::{
-    buffer_text, build_command_line, control_pane_snapshot, input_acceptance, job_id,
-    job_is_running, key_to_bytes, pane_infos, pin_control_target, process_job_response,
-    program_status_response, resolve_control_target, search_response, send_pty_input,
-    shell_command_response, submit_control_shell_command, terminal_info,
-    terminal_working_directory,
+    buffer_text, build_command_line, control_pane_snapshot, input_acceptance, issue_token_response,
+    job_id, job_is_running, key_to_bytes, list_tokens_response, pane_infos_for_client,
+    pin_control_target, process_job_response, program_status_response, resolve_control_target,
+    revoke_token_response, search_response, send_pty_input, shell_command_response,
+    submit_control_shell_command, terminal_info, terminal_working_directory,
 };
 use crate::control::events::{control_event, open_panes, pane_changes};
 use crate::control::wait::{Condition, PendingControlWait, WaitMatcher};
@@ -33,6 +33,9 @@ const OPERATIONS: &[&str] = &[
     "with_owner",
     "with_token",
     "authenticate",
+    "issue_token",
+    "revoke_token",
+    "list_tokens",
     "ping",
     "version",
     "batch",
@@ -249,6 +252,21 @@ impl HostControl {
                 }
                 ControlResponse::Data(ControlData::Authenticated)
             }
+            ControlRequest::IssueToken {
+                scope,
+                permissions,
+                label,
+                ttl_ms,
+            } => issue_token_response(
+                &mut self.server,
+                &host.runtime.manager,
+                scope,
+                permissions,
+                label,
+                ttl_ms,
+            ),
+            ControlRequest::RevokeToken { id } => revoke_token_response(&mut self.server, id),
+            ControlRequest::ListTokens => list_tokens_response(&self.server),
             ControlRequest::Batch { commands } => {
                 ControlResponse::Data(ControlData::BatchResults {
                     results: commands
@@ -261,7 +279,7 @@ impl HostControl {
                 })
             }
             ControlRequest::ListPanes => ControlResponse::Data(ControlData::Panes {
-                panes: pane_infos(&host.runtime.manager),
+                panes: pane_infos_for_client(&self.server, client, &host.runtime.manager),
             }),
             ControlRequest::ListTabs => {
                 let manager = &host.runtime.manager;
@@ -1127,8 +1145,13 @@ mod tests {
         }
 
         fn send(&mut self, request: ControlRequest) -> ControlResponse {
+            let token = self.token.clone();
+            self.send_with_token(&token, request)
+        }
+
+        fn send_with_token(&mut self, token: &str, request: ControlRequest) -> ControlResponse {
             let request = ControlRequest::WithToken {
-                token: self.token.clone(),
+                token: token.to_string(),
                 request: Box::new(ControlRequest::WithOwner {
                     owner: self.owner.clone(),
                     request: Box::new(request),
@@ -1356,5 +1379,214 @@ mod tests {
             ControlResponse::Ok
         );
         fixture.await_sink(&sink, "plain\n");
+    }
+
+    #[test]
+    fn test_host_scoped_pane_capability_enforces_scope_and_permissions() {
+        use crate::control::auth::SCOPE_DENIED;
+        use ultty_protocol::control::{ControlPermission, ControlScope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink_a = dir.path().join("a.sink");
+        let sink_b = dir.path().join("b.sink");
+        let mut fixture = Fixture::new();
+        let pane_a = fixture.open(Path::new("/bin/sh"), SINK, &[&sink_a]);
+        let pane_b = fixture.open(Path::new("/bin/sh"), SINK, &[&sink_b]);
+
+        let issued_read = fixture.send(ControlRequest::IssueToken {
+            scope: ControlScope::Pane { pane: pane_a },
+            permissions: vec![ControlPermission::Read],
+            label: Some("observer".into()),
+            ttl_ms: None,
+        });
+        let ControlResponse::Data(ControlData::TokenIssued {
+            grant: read_grant,
+            token: read_token,
+        }) = issued_read
+        else {
+            panic!("issue read token failed: {issued_read:?}");
+        };
+
+        let listed = fixture.send_with_token(&read_token, ControlRequest::ListPanes);
+        let ControlResponse::Data(ControlData::Panes { panes }) = listed else {
+            panic!("scoped list_panes failed: {listed:?}");
+        };
+        let ids: Vec<u64> = panes.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![pane_a]);
+
+        assert!(matches!(
+            fixture.send_with_token(
+                &read_token,
+                ControlRequest::GetText {
+                    include_scrollback: false,
+                    scrollback_lines: None,
+                    target: Some(pane_a),
+                },
+            ),
+            ControlResponse::Text { .. }
+        ));
+
+        for denied in [
+            ControlRequest::GetText {
+                include_scrollback: false,
+                scrollback_lines: None,
+                target: Some(pane_b),
+            },
+            send_text("nope\n", Some(pane_a), false),
+            send_text("nope\n", None, false),
+            ControlRequest::ListTokens,
+            ControlRequest::RevokeToken { id: read_grant.id },
+            ControlRequest::IssueToken {
+                scope: ControlScope::Pane { pane: pane_a },
+                permissions: vec![ControlPermission::Input],
+                label: None,
+                ttl_ms: None,
+            },
+            ControlRequest::CloseTab { index: None },
+            ControlRequest::GetInfo,
+            ControlRequest::Subscribe { target: None },
+        ] {
+            let reply = fixture.send_with_token(&read_token, denied.clone());
+            assert!(
+                matches!(reply, ControlResponse::Error { code, .. } if code == SCOPE_DENIED),
+                "expected SCOPE_DENIED for {denied:?}, got {reply:?}"
+            );
+        }
+
+        let tokens_reply = fixture.send(ControlRequest::ListTokens);
+        let json = serde_json::to_string(&tokens_reply).unwrap();
+        assert!(!json.contains(&read_token), "list_tokens leaked secret");
+        assert!(matches!(
+            tokens_reply,
+            ControlResponse::Data(ControlData::Tokens { ref grants }) if grants.len() == 1 && grants[0].id == read_grant.id
+        ));
+
+        let issued_rw = fixture.send(ControlRequest::IssueToken {
+            scope: ControlScope::Pane { pane: pane_a },
+            permissions: vec![ControlPermission::Read, ControlPermission::Input],
+            label: Some("agent".into()),
+            ttl_ms: None,
+        });
+        let ControlResponse::Data(ControlData::TokenIssued {
+            grant: rw_grant,
+            token: rw_token,
+        }) = issued_rw
+        else {
+            panic!("issue rw token failed: {issued_rw:?}");
+        };
+
+        assert_eq!(
+            fixture.send_with_token(&rw_token, send_text("scoped-ok\n", Some(pane_a), false)),
+            ControlResponse::Ok
+        );
+        fixture.await_sink(&sink_a, "scoped-ok\n");
+
+        assert!(matches!(
+            fixture.send_with_token(&rw_token, send_text("blocked\n", Some(pane_b), false)),
+            ControlResponse::Error { code, .. } if code == SCOPE_DENIED
+        ));
+        assert!(matches!(
+            fixture.send_with_token(&rw_token, send_text("untargeted\n", None, false)),
+            ControlResponse::Error {
+                code: crate::control::common::TARGET_REQUIRED,
+                ..
+            }
+        ));
+
+        assert_eq!(
+            fixture.send(ControlRequest::RevokeToken { id: rw_grant.id }),
+            ControlResponse::Ok
+        );
+        assert!(matches!(
+            fixture.send_with_token(&rw_token, ControlRequest::ListPanes),
+            ControlResponse::Error { code: 403, .. }
+        ));
+    }
+
+    #[test]
+    fn test_host_scoped_tab_capability_pins_tab_identity_across_splits_and_closes() {
+        use crate::control::auth::SCOPE_DENIED;
+        use ultty_protocol::control::{ControlPermission, ControlScope, SplitDirection};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink_a = dir.path().join("tab0_a.sink");
+        let sink_b = dir.path().join("tab1_b.sink");
+        let mut fixture = Fixture::new();
+        let pane_a = fixture.open(Path::new("/bin/sh"), SINK, &[&sink_a]);
+        let pane_b = fixture.open(Path::new("/bin/sh"), SINK, &[&sink_b]);
+
+        let split_reply = fixture.send(ControlRequest::SplitPane {
+            direction: SplitDirection::Right,
+            command: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                SINK.into(),
+                "/bin/sh".into(),
+                sink_a.display().to_string(),
+            ],
+            working_dir: None,
+            target: Some(pane_a),
+        });
+        let ControlResponse::Data(ControlData::PaneOpened {
+            pane: pane_a2,
+            tab_index: tab0_idx,
+            ..
+        }) = split_reply
+        else {
+            panic!("split failed: {split_reply:?}");
+        };
+
+        let issued = fixture.send(ControlRequest::IssueToken {
+            scope: ControlScope::Tab {
+                tab: tab0_idx as u64,
+            },
+            permissions: vec![ControlPermission::Read, ControlPermission::Input],
+            label: Some("tab-agent".into()),
+            ttl_ms: None,
+        });
+        let ControlResponse::Data(ControlData::TokenIssued { token, .. }) = issued else {
+            panic!("issue tab token failed: {issued:?}");
+        };
+
+        let ControlResponse::Data(ControlData::Panes { panes }) =
+            fixture.send_with_token(&token, ControlRequest::ListPanes)
+        else {
+            panic!("list_panes failed");
+        };
+        let ids: Vec<u64> = panes.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![pane_a, pane_a2]);
+
+        assert_eq!(
+            fixture.send_with_token(&token, send_text("from-a\n", Some(pane_a), false)),
+            ControlResponse::Ok
+        );
+        assert_eq!(
+            fixture.send_with_token(&token, send_text("from-a2\n", Some(pane_a2), false)),
+            ControlResponse::Ok
+        );
+        assert!(matches!(
+            fixture.send_with_token(&token, send_text("no-tab1\n", Some(pane_b), false)),
+            ControlResponse::Error { code, .. } if code == SCOPE_DENIED
+        ));
+
+        assert_eq!(
+            fixture.send(ControlRequest::CloseTab {
+                index: Some(tab0_idx),
+            }),
+            ControlResponse::Ok
+        );
+        let ControlResponse::Data(ControlData::Panes { panes }) =
+            fixture.send_with_token(&token, ControlRequest::ListPanes)
+        else {
+            panic!("list_panes after close failed");
+        };
+        assert!(
+            panes.is_empty(),
+            "closing tab 0 must not shift tab-0 token onto tab 1: {panes:?}"
+        );
+        assert!(matches!(
+            fixture.send_with_token(&token, send_text("no-shift\n", Some(pane_b), false)),
+            ControlResponse::Error { code, .. } if code == SCOPE_DENIED
+        ));
     }
 }

@@ -8,8 +8,8 @@ use ultty::control::audit::RequestSummary;
 use ultty::control::format_response;
 use ultty::control::paths::{control_dir, ControlEndpoint, InstanceError, InstanceRequest};
 use ultty_protocol::control::{
-    ControlData, ControlEnvelope, ControlEvent, ControlRequest, ControlResponse, OutputFormat,
-    OwnerRef, PaneState, PaneStatus, SplitDirection, WaitCondition,
+    ControlData, ControlEnvelope, ControlEvent, ControlPermission, ControlRequest, ControlResponse,
+    ControlScope, OutputFormat, OwnerRef, PaneState, PaneStatus, SplitDirection, WaitCondition,
 };
 use ultty_protocol::{Key, Modifiers, OverrideFormat, SemanticActionKind, MAX_OVERRIDE_SOURCE_LEN};
 
@@ -876,6 +876,7 @@ fn parse_cli_request(args: &[String]) -> Result<ControlRequest, String> {
         "regions" => Err("usage: regions".to_string()),
         "override" => parse_override(rest),
         "status" => parse_status(rest),
+        "token" => parse_token(rest),
         "auth" => Ok(ControlRequest::Authenticate {
             token: rest
                 .first()
@@ -1156,6 +1157,110 @@ fn parse_wait_for(args: &[String]) -> Result<ControlRequest, String> {
             until,
             target: None,
         }),
+    }
+}
+
+/// `token issue (--pane <id> | --tab <n>) [--read] [--input] [--label <text>] [--ttl <secs>]`,
+/// `token revoke <id>`, or `token list`.
+fn parse_token(args: &[String]) -> Result<ControlRequest, String> {
+    const USAGE: &str = "usage: token issue (--pane <id> | --tab <n>) [--read] [--input] [--label <text>] [--ttl <secs>] | token revoke <id> | token list";
+
+    match args.first().map(String::as_str) {
+        Some("list") if args.len() == 1 => Ok(ControlRequest::ListTokens),
+        Some("revoke") => match &args[1..] {
+            [id] => Ok(ControlRequest::RevokeToken {
+                id: id
+                    .parse()
+                    .map_err(|_| "token revoke requires a numeric grant id".to_string())?,
+            }),
+            _ => Err("usage: token revoke <id>".to_string()),
+        },
+        Some("issue") => {
+            let mut scope: Option<ControlScope> = None;
+            let mut permissions: Vec<ControlPermission> = Vec::new();
+            let mut label: Option<String> = None;
+            let mut ttl_ms: Option<u64> = None;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--pane" => {
+                        if scope.is_some() {
+                            return Err(
+                                "token issue accepts either --pane <id> or --tab <n>, not both"
+                                    .to_string(),
+                            );
+                        }
+                        let raw = args
+                            .get(index + 1)
+                            .ok_or_else(|| "--pane requires a numeric pane id".to_string())?;
+                        let pane = pane_id(raw)?;
+                        scope = Some(ControlScope::Pane { pane });
+                        index += 2;
+                    }
+                    "--tab" => {
+                        if scope.is_some() {
+                            return Err(
+                                "token issue accepts either --pane <id> or --tab <n>, not both"
+                                    .to_string(),
+                            );
+                        }
+                        let raw = args
+                            .get(index + 1)
+                            .ok_or_else(|| "--tab requires a tab number (1-indexed)".to_string())?;
+                        let tab = parse_display_tab_index(raw)
+                            .ok_or_else(|| "--tab must be 1 or greater".to_string())?;
+                        scope = Some(ControlScope::Tab { tab: tab as u64 });
+                        index += 2;
+                    }
+                    "--read" => {
+                        if !permissions.contains(&ControlPermission::Read) {
+                            permissions.push(ControlPermission::Read);
+                        }
+                        index += 1;
+                    }
+                    "--input" => {
+                        if !permissions.contains(&ControlPermission::Input) {
+                            permissions.push(ControlPermission::Input);
+                        }
+                        index += 1;
+                    }
+                    "--label" => {
+                        let text = args
+                            .get(index + 1)
+                            .ok_or_else(|| "--label requires text".to_string())?;
+                        label = Some(text.clone());
+                        index += 2;
+                    }
+                    "--ttl" => {
+                        let raw = args
+                            .get(index + 1)
+                            .ok_or_else(|| "--ttl requires seconds".to_string())?;
+                        let secs: u64 =
+                            raw.parse().ok().filter(|secs| *secs > 0).ok_or_else(|| {
+                                "--ttl must be a positive number of seconds".to_string()
+                            })?;
+                        ttl_ms = Some(
+                            secs.checked_mul(1000)
+                                .ok_or_else(|| "--ttl is too large".to_string())?,
+                        );
+                        index += 2;
+                    }
+                    other => return Err(format!("unknown token issue option: {other}; {USAGE}")),
+                }
+            }
+            let scope =
+                scope.ok_or_else(|| "token issue requires --pane <id> or --tab <n>".to_string())?;
+            if permissions.is_empty() {
+                permissions.push(ControlPermission::Read);
+            }
+            Ok(ControlRequest::IssueToken {
+                scope,
+                permissions,
+                label,
+                ttl_ms,
+            })
+        }
+        _ => Err(USAGE.to_string()),
     }
 }
 
@@ -1778,6 +1883,11 @@ AUTHENTICATION:
     instance writes next to it, ultty-auth-<pid>.token (override with the
     ULTTY_AUTH_TOKEN environment variable).
     auth <token>            Check a token explicitly
+    token issue (--pane <id> | --tab <n>) [--read] [--input] [--label <text>] [--ttl <secs>]
+                            Issue a revocable pane- or tab-scoped capability token
+                            (master token only; defaults to --read; pass via ULTTY_AUTH_TOKEN)
+    token revoke <id>       Immediately revoke a scoped capability token
+    token list              List active scoped capability tokens (without secrets)
 
 OTHER:
     ping                    Test connection
@@ -3093,5 +3203,53 @@ mod tests {
         assert_eq!(read_timeout_for(&wait, 5), 15);
         assert_eq!(read_timeout_for(&wait, 60), 60);
         assert_eq!(read_timeout_for(&ControlRequest::Ping, 5), 5);
+    }
+
+    #[test]
+    fn test_parse_token_commands() {
+        use super::{ControlPermission, ControlScope};
+
+        assert_eq!(
+            parse_cli_request(&args("token issue --pane 4")).unwrap(),
+            ControlRequest::IssueToken {
+                scope: ControlScope::Pane { pane: 4 },
+                permissions: vec![ControlPermission::Read],
+                label: None,
+                ttl_ms: None,
+            }
+        );
+        assert_eq!(
+            parse_cli_request(&args(
+                "token issue --pane 4 --read --input --label bot --ttl 60"
+            ))
+            .unwrap(),
+            ControlRequest::IssueToken {
+                scope: ControlScope::Pane { pane: 4 },
+                permissions: vec![ControlPermission::Read, ControlPermission::Input],
+                label: Some("bot".to_string()),
+                ttl_ms: Some(60_000),
+            }
+        );
+        assert_eq!(
+            parse_cli_request(&args("token issue --tab 2 --input")).unwrap(),
+            ControlRequest::IssueToken {
+                scope: ControlScope::Tab { tab: 1 },
+                permissions: vec![ControlPermission::Input],
+                label: None,
+                ttl_ms: None,
+            }
+        );
+        assert!(parse_cli_request(&args("token issue --pane 1 --tab 1")).is_err());
+        assert!(parse_cli_request(&args("token issue")).is_err());
+        assert!(parse_cli_request(&args("token issue --tab 0")).is_err());
+        assert!(parse_cli_request(&args("token issue --pane 1 --ttl 0")).is_err());
+        assert_eq!(
+            parse_cli_request(&args("token revoke 7")).unwrap(),
+            ControlRequest::RevokeToken { id: 7 }
+        );
+        assert_eq!(
+            parse_cli_request(&args("token list")).unwrap(),
+            ControlRequest::ListTokens
+        );
     }
 }

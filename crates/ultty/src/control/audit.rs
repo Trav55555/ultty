@@ -153,6 +153,19 @@ impl RequestSummary {
             ControlRequest::ListPanes => ("list_panes", true),
             ControlRequest::WorkspaceList => ("workspace_list", true),
             ControlRequest::Authenticate { .. } => ("authenticate", true),
+            ControlRequest::IssueToken { scope, .. } => {
+                match scope {
+                    ultty_protocol::control::ControlScope::Pane { pane } => {
+                        summary.pane = Some(*pane);
+                    }
+                    ultty_protocol::control::ControlScope::Tab { tab } => {
+                        summary.tab = usize::try_from(*tab).ok();
+                    }
+                }
+                ("issue_token", false)
+            }
+            ControlRequest::RevokeToken { .. } => ("revoke_token", false),
+            ControlRequest::ListTokens => ("list_tokens", true),
             ControlRequest::ProgramStatus { target } => {
                 summary.pane = *target;
                 ("program_status", true)
@@ -631,12 +644,30 @@ pub fn authentication(
     }
 }
 
+/// Record a scoped-capability refusal (`SCOPE_DENIED`).
+pub fn scope_denied(
+    transport: Transport,
+    conn: usize,
+    peer: &PeerIdentity,
+    grant_id: u64,
+    kind: &str,
+    pane: Option<u64>,
+    reason: &str,
+) {
+    tracing::warn!(
+        target: "ultty::audit",
+        "control scope denied grant={grant_id} kind={kind} pane={} reason={reason} conn={conn} transport={transport} peer_pid={}",
+        OrDash(pane),
+        OrDash(peer.pid),
+    );
+}
+
 /// Record an error reply. Refusals for missing or wrong credentials (403)
 /// are WARN, other errors INFO. The error message is not recorded: some
 /// echo what the request named.
 pub fn refusal(transport: Transport, conn: usize, peer: &PeerIdentity, code: u16) {
     let pid = OrDash(peer.pid);
-    if code == 403 {
+    if code == 403 || code == super::auth::SCOPE_DENIED {
         tracing::warn!(
             target: "ultty::audit",
             "control request refused code={code} conn={conn} transport={transport} peer_pid={pid}"
