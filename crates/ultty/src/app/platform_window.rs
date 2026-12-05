@@ -6,8 +6,7 @@ use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use winit::error::{ExternalError, NotSupportedError};
 use winit::monitor::MonitorHandle;
 use winit::raw_window_handle::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
-    RawWindowHandle, WindowHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
 };
 use winit::window::{
     CursorIcon, Fullscreen, ResizeDirection, UserAttentionType, Window, WindowId, WindowLevel,
@@ -290,7 +289,7 @@ impl HasDisplayHandle for PlatformWindow {
             Self::Winit(window) => window.display_handle(),
             #[cfg(all(unix, not(target_os = "macos")))]
             Self::WaylandLayer(layer) => {
-                use winit::raw_window_handle::WaylandDisplayHandle;
+                use winit::raw_window_handle::{RawDisplayHandle, WaylandDisplayHandle};
                 let raw = RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
                     layer.surface.display_ptr(),
                 ));
@@ -307,7 +306,7 @@ impl HasWindowHandle for PlatformWindow {
             Self::Winit(window) => window.window_handle(),
             #[cfg(all(unix, not(target_os = "macos")))]
             Self::WaylandLayer(layer) => {
-                use winit::raw_window_handle::WaylandWindowHandle;
+                use winit::raw_window_handle::{RawWindowHandle, WaylandWindowHandle};
                 let raw =
                     RawWindowHandle::Wayland(WaylandWindowHandle::new(layer.surface.surface_ptr()));
                 // SAFETY: `layer.surface` keeps the `wl_surface` alive for `'self`.
