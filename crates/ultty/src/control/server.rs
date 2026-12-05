@@ -3100,8 +3100,6 @@ mod tests {
 
     #[test]
     fn test_audit_trail_records_peer_auth_and_lengths_but_never_secrets() {
-        use std::os::unix::fs::MetadataExt;
-
         let captured = Captured::default();
         let subscriber = tracing_subscriber::fmt()
             .with_writer({
@@ -3177,12 +3175,13 @@ mod tests {
         });
         let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
 
-        let me = fs::metadata("/proc/self").unwrap();
+        // SAFETY: `getuid` and `getgid` are thread-safe POSIX queries with no preconditions.
+        let (uid, gid) = unsafe { (nix::libc::getuid(), nix::libc::getgid()) };
         let peer = format!(
             "peer_pid={} peer_uid={} peer_gid={} peer_exe={}",
             std::process::id(),
-            me.uid(),
-            me.gid(),
+            uid,
+            gid,
             std::env::current_exe().unwrap().display()
         );
         let lines: Vec<&str> = log

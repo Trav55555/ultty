@@ -68,7 +68,59 @@ impl PeerIdentity {
     }
 
     /// Ask the kernel who is on the other end of `stream`.
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(target_os = "macos")]
+    pub fn of(stream: &UnixStream) -> Self {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::ffi::OsStringExt;
+
+        let fd = stream.as_raw_fd();
+        let mut pid: nix::libc::pid_t = 0;
+        let mut pid_len = std::mem::size_of::<nix::libc::pid_t>() as nix::libc::socklen_t;
+        // SAFETY: `fd` is a live Unix domain socket descriptor and `pid` is a valid writable `pid_t`.
+        let pid = if unsafe {
+            nix::libc::getsockopt(
+                fd,
+                nix::libc::SOL_LOCAL,
+                nix::libc::LOCAL_PEERPID,
+                (&mut pid as *mut nix::libc::pid_t).cast(),
+                &mut pid_len,
+            )
+        } == 0
+            && pid > 0
+        {
+            Some(pid)
+        } else {
+            None
+        };
+
+        let mut uid: nix::libc::uid_t = 0;
+        let mut gid: nix::libc::gid_t = 0;
+        // SAFETY: `fd` is a live Unix domain socket descriptor and `uid`/`gid` are valid writable out-pointers.
+        let (uid, gid) = if unsafe { nix::libc::getpeereid(fd, &mut uid, &mut gid) } == 0 {
+            (Some(uid), Some(gid))
+        } else {
+            (None, None)
+        };
+
+        let exe = pid.and_then(|peer_pid| {
+            let mut buf = vec![0u8; nix::libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+            // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes for `proc_pidpath`.
+            let len = unsafe {
+                nix::libc::proc_pidpath(peer_pid, buf.as_mut_ptr().cast(), buf.len() as u32)
+            };
+            if len > 0 {
+                buf.truncate(len as usize);
+                Some(PathBuf::from(std::ffi::OsString::from_vec(buf)))
+            } else {
+                None
+            }
+        });
+
+        Self { pid, uid, gid, exe }
+    }
+
+    /// Ask the kernel who is on the other end of `stream`.
+    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
     pub fn of(_stream: &UnixStream) -> Self {
         Self::default()
     }
@@ -764,13 +816,17 @@ mod tests {
 
     #[test]
     fn test_peer_identity_reports_this_process() {
-        let (left, _right) = UnixStream::pair().unwrap();
-        let peer = PeerIdentity::of(&left);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("peer.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let _client = UnixStream::connect(&path).unwrap();
+        let (server_end, _) = listener.accept().unwrap();
+        let peer = PeerIdentity::of(&server_end);
         assert_eq!(peer.pid, Some(std::process::id() as i32));
-        let process = std::fs::metadata("/proc/self").unwrap();
-        use std::os::unix::fs::MetadataExt;
-        assert_eq!(peer.uid, Some(process.uid()));
-        assert_eq!(peer.gid, Some(process.gid()));
+        // SAFETY: `getuid` and `getgid` are thread-safe POSIX queries with no preconditions.
+        let (uid, gid) = unsafe { (nix::libc::getuid(), nix::libc::getgid()) };
+        assert_eq!(peer.uid, Some(uid));
+        assert_eq!(peer.gid, Some(gid));
         assert_eq!(peer.exe, std::env::current_exe().ok());
     }
 }
