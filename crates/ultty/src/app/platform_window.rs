@@ -157,37 +157,37 @@ impl PlatformWindow {
     }
 
     pub(super) fn set_visible(&self, visible: bool) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_visible(visible);
         }
     }
 
     pub(super) fn focus_window(&self) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.focus_window();
         }
     }
 
     pub(super) fn set_title(&self, title: &str) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_title(title);
         }
     }
 
     pub(super) fn set_cursor(&self, cursor: CursorIcon) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_cursor(cursor);
         }
     }
 
     pub(super) fn set_ime_cursor_area<P: Into<Position>, S: Into<Size>>(&self, pos: P, size: S) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_ime_cursor_area(pos, size);
         }
     }
 
     pub(super) fn request_user_attention(&self, request_type: Option<UserAttentionType>) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.request_user_attention(request_type);
         }
     }
@@ -204,19 +204,19 @@ impl PlatformWindow {
     }
 
     pub(super) fn set_outer_position<P: Into<Position>>(&self, position: P) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_outer_position(position);
         }
     }
 
     pub(super) fn set_window_level(&self, level: WindowLevel) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_window_level(level);
         }
     }
 
     pub(super) fn set_min_inner_size<S: Into<Size>>(&self, min_size: Option<S>) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_min_inner_size(min_size);
         }
     }
@@ -230,19 +230,19 @@ impl PlatformWindow {
     }
 
     pub(super) fn set_fullscreen(&self, fullscreen: Option<Fullscreen>) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_fullscreen(fullscreen);
         }
     }
 
     pub(super) fn set_maximized(&self, maximized: bool) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_maximized(maximized);
         }
     }
 
     pub(super) fn set_minimized(&self, minimized: bool) {
-        if let Self::Winit(window) = self {
+        if let Some(window) = self.as_winit() {
             window.set_minimized(minimized);
         }
     }
