@@ -1228,11 +1228,17 @@ mod tests {
     /// typed into the pane can be read back.
     const SINK: &str = r#"while IFS= read -r line; do printf '%s\n' "$line" >> "$1"; done"#;
 
-    /// A copy of `/bin/sh` named `name`, so a pane can run a program whose
-    /// process name is `name` without the real program.
+    /// A copy of a POSIX shell named `name`, so a pane can run a program whose
+    /// process name is `name` without the real program. On macOS `/bin/sh` is a
+    /// trampoline that re-execs `/bin/bash`, so copy `/bin/bash` directly.
     fn shell_named(dir: &Path, name: &str) -> std::path::PathBuf {
+        let source = if cfg!(target_os = "macos") {
+            "/bin/bash"
+        } else {
+            "/bin/sh"
+        };
         let path = dir.join(name);
-        std::fs::copy("/bin/sh", &path).unwrap();
+        std::fs::copy(source, &path).unwrap();
         path
     }
 

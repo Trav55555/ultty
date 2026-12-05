@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -57,8 +57,13 @@ pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(meta) => verify_private_dir(dir, &meta),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+            match fs::DirBuilder::new().mode(PRIVATE_DIR_MODE).create(dir) {
+                Ok(()) => {
+                    fs::set_permissions(dir, fs::Permissions::from_mode(PRIVATE_DIR_MODE))?;
+                }
+                Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(create_err) => return Err(create_err),
+            }
             // Re-check: another process may have raced us on the same path.
             let meta = fs::symlink_metadata(dir)?;
             verify_private_dir(dir, &meta)

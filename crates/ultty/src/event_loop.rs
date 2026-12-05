@@ -627,7 +627,13 @@ impl EventLoop {
         read_proc_stat(i32::try_from(self.child_pid()).ok()?).map(|stat| stat.name)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn shell_name(&self) -> Option<String> {
+        macos_bsdinfo(i32::try_from(self.child_pid()).ok()?)
+            .and_then(|info| macos_process_name(&info))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn shell_name(&self) -> Option<String> {
         None
     }
