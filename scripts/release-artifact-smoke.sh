@@ -292,24 +292,34 @@ verify_rendered_homebrew_formula() {
   fi
 }
 
-for artifact in "${TARBALLS[@]}"; do
-  verify_tarball "$artifact"
-done
+if [[ "${#TARBALLS[@]}" -gt 0 ]]; then
+  for artifact in "${TARBALLS[@]}"; do
+    verify_tarball "$artifact"
+  done
+fi
 
-for artifact in "${DEBS[@]}"; do
-  verify_deb "$artifact"
-done
+if [[ "${#DEBS[@]}" -gt 0 ]]; then
+  for artifact in "${DEBS[@]}"; do
+    verify_deb "$artifact"
+  done
+fi
 
-for artifact in "${RPMS[@]}"; do
-  verify_rpm "$artifact"
-done
+if [[ "${#RPMS[@]}" -gt 0 ]]; then
+  for artifact in "${RPMS[@]}"; do
+    verify_rpm "$artifact"
+  done
+fi
 
-for formula in "${FORMULAS[@]}"; do
-  verify_homebrew_formula "$formula"
-done
+if [[ "${#FORMULAS[@]}" -gt 0 ]]; then
+  for formula in "${FORMULAS[@]}"; do
+    verify_homebrew_formula "$formula"
+  done
+fi
 
-for formula in "${RENDERED_FORMULAS[@]}"; do
-  verify_rendered_homebrew_formula "$formula"
-done
+if [[ "${#RENDERED_FORMULAS[@]}" -gt 0 ]]; then
+  for formula in "${RENDERED_FORMULAS[@]}"; do
+    verify_rendered_homebrew_formula "$formula"
+  done
+fi
 
 echo "release artifact smoke passed"
