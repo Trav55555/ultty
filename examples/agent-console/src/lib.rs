@@ -11,6 +11,7 @@
 pub mod ansi;
 pub mod app;
 pub mod event;
+pub mod fleet;
 pub mod generate;
 pub mod keys;
 pub mod markdown;
