@@ -94,6 +94,8 @@ jobs:
           python3 -I scripts/bench/analyze.py --self-test
       - name: Installer against current and older releases
         run: scripts/install-sh-test.sh
+      - name: Agent status hook bridge
+        run: scripts/test-agent-hooks.sh
       - name: Runner step wrapper
         run: scripts/ci-runner-step-test.sh
       - name: TypeScript protocol v1 conformance
