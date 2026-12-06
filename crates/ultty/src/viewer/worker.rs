@@ -11,6 +11,8 @@ use crate::attach::transport::AttachmentClient;
 use crate::attach::wire::{Command, ErrorCode, Reply};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
+const AUTO_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectionState {
@@ -65,13 +67,48 @@ fn advance_generation(generation: &mut u64) -> bool {
     }
 }
 
-/// The worker never replays queued work across a connection generation. Retry
-/// requires a fresh user action; an already started RPC retains its deadline.
+/// Spawn the worker with auto-reconnect disabled for existing unit tests.
+#[cfg(test)]
 pub(super) fn spawn(
+    client: AttachmentClient,
+    receiver: mpsc::Receiver<Request>,
+    output: Arc<Mutex<Delivery>>,
+    closing: Arc<AtomicBool>,
+    wake: impl Fn() -> bool + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    spawn_with_options(client, receiver, output, closing, false, wake)
+}
+
+/// Spawn the viewer I/O worker with explicit `auto_reconnect` policy.
+pub(super) fn spawn_with_options(
+    client: AttachmentClient,
+    receiver: mpsc::Receiver<Request>,
+    output: Arc<Mutex<Delivery>>,
+    closing: Arc<AtomicBool>,
+    auto_reconnect: bool,
+    wake: impl Fn() -> bool + Send + 'static,
+) -> io::Result<JoinHandle<()>> {
+    spawn_with_backoff(
+        client,
+        receiver,
+        output,
+        closing,
+        auto_reconnect,
+        AUTO_RECONNECT_INITIAL_BACKOFF,
+        AUTO_RECONNECT_MAX_BACKOFF,
+        wake,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_with_backoff(
     mut client: AttachmentClient,
     receiver: mpsc::Receiver<Request>,
     output: Arc<Mutex<Delivery>>,
     closing: Arc<AtomicBool>,
+    auto_reconnect: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
     wake: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     std::thread::Builder::new()
@@ -85,6 +122,8 @@ pub(super) fn spawn(
             let mut snapshot_due = Instant::now();
             let mut after_sequence = None;
             let mut fresh_snapshot = false;
+            let mut backoff = initial_backoff;
+            let mut next_auto_retry: Option<Instant> = None;
             if let Ok(mut state) = output.lock() {
                 state.generation = generation;
             } else {
@@ -132,12 +171,24 @@ pub(super) fn spawn(
                         Ok(()) => {
                             connected = true;
                             fresh_snapshot = true;
+                            backoff = initial_backoff;
+                            next_auto_retry = None;
                             snapshot_due = Instant::now();
                         }
                         Err(error) => {
                             connected = false;
                             refused = fatal(&error);
                             client.disconnect();
+                            let can_auto = auto_reconnect
+                                && !refused
+                                && !client.mutations_blocked()
+                                && !client.has_unconfirmed_mutation();
+                            if can_auto {
+                                next_auto_retry = Some(Instant::now() + backoff);
+                                backoff = backoff.saturating_mul(2).min(max_backoff);
+                            } else {
+                                next_auto_retry = None;
+                            }
                             if let Ok(mut state) = output.lock() {
                                 state.state = if refused {
                                     ConnectionState::Refused
@@ -157,9 +208,20 @@ pub(super) fn spawn(
                     }
                 }
                 if !connected {
-                    match receiver.recv_timeout(SNAPSHOT_INTERVAL) {
+                    if let Some(due) = next_auto_retry {
+                        if Instant::now() >= due {
+                            retry = true;
+                            continue;
+                        }
+                    }
+                    let wait = next_auto_retry.map_or(SNAPSHOT_INTERVAL, |due| {
+                        due.saturating_duration_since(Instant::now())
+                            .min(SNAPSHOT_INTERVAL)
+                    });
+                    match receiver.recv_timeout(wait) {
                         Ok(request) if request.generation == generation && !refused => {
                             if matches!(request.action, Action::Reconnect) {
+                                backoff = initial_backoff;
                                 retry = true;
                             }
                         }
@@ -284,6 +346,16 @@ pub(super) fn spawn(
                     client.disconnect();
                     if !advance_generation(&mut generation) {
                         break;
+                    }
+                    let can_auto = auto_reconnect
+                        && !refused
+                        && !client.mutations_blocked()
+                        && !client.has_unconfirmed_mutation();
+                    if can_auto {
+                        next_auto_retry = Some(Instant::now() + backoff);
+                        backoff = backoff.saturating_mul(2).min(max_backoff);
+                    } else {
+                        next_auto_retry = None;
                     }
                     state.generation = generation;
                     state.state = if refused {
@@ -718,5 +790,110 @@ mod tests {
             worker.join().unwrap();
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn test_auto_reconnect_recovers_clean_disconnect_without_manual_action() {
+        let directory = tempfile::tempdir().unwrap();
+        let endpoint = directory.path().join("owner.sock");
+        let listener = UnixListener::bind(&endpoint).unwrap();
+        let server = std::thread::spawn(move || {
+            let welcome = |stream: &mut std::os::unix::net::UnixStream, pinned: bool| {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let hello: wire::Request = wire::read(stream, wire::MAX_REQUEST_BYTES).unwrap();
+                assert_eq!(hello.owner, pinned.then(owner));
+                wire::write(
+                    stream,
+                    &Response {
+                        id: hello.id,
+                        owner: owner(),
+                        last_mutation_id: 0,
+                        reply: Reply::Welcome {
+                            grant_id: 1,
+                            version: wire::VERSION,
+                            capabilities: vec![Capability::Read],
+                            admin: false,
+                            controller: false,
+                        },
+                    },
+                    wire::MAX_RESPONSE_BYTES,
+                )
+                .unwrap();
+            };
+            let publish = |stream: &mut std::os::unix::net::UnixStream| {
+                let request: wire::Request = wire::read(stream, wire::MAX_REQUEST_BYTES).unwrap();
+                wire::write(
+                    stream,
+                    &Response {
+                        id: request.id,
+                        owner: owner(),
+                        last_mutation_id: 0,
+                        reply: Reply::Snapshot {
+                            snapshot: Box::new(snapshot(7)),
+                        },
+                    },
+                    wire::MAX_RESPONSE_BYTES,
+                )
+                .unwrap();
+            };
+            let (mut first, _) = listener.accept().unwrap();
+            welcome(&mut first, false);
+            publish(&mut first);
+            drop(first);
+
+            let (mut recovered, _) = listener.accept().unwrap();
+            welcome(&mut recovered, true);
+            publish(&mut recovered);
+            while let Ok(request) =
+                wire::read::<wire::Request>(&mut recovered, wire::MAX_REQUEST_BYTES)
+            {
+                wire::write(
+                    &mut recovered,
+                    &Response {
+                        id: request.id,
+                        owner: owner(),
+                        last_mutation_id: 0,
+                        reply: Reply::Unchanged { sequence: 7 },
+                    },
+                    wire::MAX_RESPONSE_BYTES,
+                )
+                .unwrap();
+            }
+        });
+
+        let client =
+            AttachmentClient::connect_at(&endpoint, "fixture", "test-token", false).unwrap();
+        let (sender, receiver) = mpsc::sync_channel(128);
+        let delivery = Arc::new(Mutex::new(Delivery::default()));
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker = spawn_with_backoff(
+            client,
+            receiver,
+            Arc::clone(&delivery),
+            Arc::clone(&closing),
+            true,
+            Duration::from_millis(20),
+            Duration::from_millis(100),
+            || true,
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let state = delivery.lock().unwrap();
+            if state.state == ConnectionState::Connected && state.generation >= 3 {
+                break;
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "auto-reconnect did not recover");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        closing.store(true, Ordering::Release);
+        drop(sender);
+        worker.join().unwrap();
+        server.join().unwrap();
     }
 }

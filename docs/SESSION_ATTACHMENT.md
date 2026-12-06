@@ -96,13 +96,14 @@ per-user runtime directory. The helper does not receive a local runtime path fro
 the viewer and does not search alternative owners when the selected directory
 has no matching host. Real SSH environment/discovery remains a deployment gate.
 
-The remote machine must already have `ultty-session` installed and the named host running. Give the viewer an explicitly created, expiring scoped credential using a secure transfer method, then run:
+The remote machine must already have `ultty-session` installed and the named host running. Either give the viewer an explicitly created, expiring scoped credential using a secure transfer method, or let SSH bootstrap an ephemeral scoped grant in memory via `ultty-session grant-stdio`:
 
 ```sh
 ultty --attach work --ssh my-ssh-alias --token-file ./work-viewer.token
+ultty --attach work --ssh my-ssh-alias --grant-via-ssh
 ```
 
-SSH uses a fixed `ultty-session attach-stdio` helper with noninteractive authentication. Session names and credentials travel in framed stdin, never in the remote shell command. The helper refuses administrator credentials. It opens only the named private Unix socket and does not start a host, install software, forward the local control socket, or enroll a device.
+SSH uses the fixed `ultty-session attach-stdio` helper (and `ultty-session grant-stdio` when `--grant-via-ssh` is requested) with noninteractive authentication. Session names and credentials travel in framed stdin, never in the remote shell command. `attach-stdio` refuses administrator credentials; `grant-stdio` mints and returns only an expiring scoped grant without writing it to disk or exposing the local admin credential. Neither helper starts a host, installs software, forwards the local control socket, or enrolls a device.
 
 An ordinary SSH alias can use a user-managed Tailscale network. Ultty adds no Tailscale dependency or public listener. Diagnostics describe local tool/configuration state; they do not grant access.
 
@@ -129,12 +130,7 @@ operating-system privileges or the SSH server's own authentication policy.
 Splitting launches a process, so it requires both spawn and layout capabilities,
 including when the split uses the default shell.
 
-The viewer retains its last complete screen after a transport failure and reports
-its disconnected state in the title. Press `Ctrl+Shift+R` to retry. Retry uses
-the original destination and credential, verifies the same owner, grant and
-capabilities, then obtains a fresh snapshot. It never reads a replacement token
-file or adopts a restarted host. A revoked/expired grant, changed owner or
-invalid snapshot requires a fresh explicit invocation.
+The viewer retains its last complete screen after a transport failure, renders a tab bar with per-tab status indicators, and reports its disconnected state in the title bar. On clean transport drops (no unconfirmed mutations and no fatal refusal), the viewer automatically retries with bounded backoff unless `--no-auto-reconnect` is passed; press `Ctrl+Shift+R` (`Cmd+Shift+R` on macOS) to retry immediately. Retry uses the original destination and credential, verifies the same owner, grant and capabilities, then obtains a fresh snapshot. It never reads a replacement token file or adopts a restarted host. A revoked/expired grant, changed owner or invalid snapshot requires a fresh explicit invocation. On macOS, `Cmd+C/V`, `Cmd+1..9`, `Cmd+T` (new remote shell tab), `Cmd+D`/`Cmd+Shift+D` (split right/down), and `Cmd+W` (close pane) work alongside `Ctrl+Shift+C/V`, `Ctrl+Shift+N`, and `Alt+1..9`.
 
 Input typed while disconnected and work queued for the old connection are
 discarded. A request whose reply was lost is never automatically replayed. If

@@ -482,6 +482,55 @@ impl TabBarState {
         self.new_tab_button_x = x.min(total_width - self.new_tab_button_width()).max(0.0);
     }
 
+    /// Update the tab bar state from a remote attachment snapshot.
+    pub fn update_attached(
+        &mut self,
+        tabs: &[(u64, String, Option<PaneStatus>)],
+        active_tab: Option<u64>,
+        total_width: f32,
+        scale: f32,
+        title_label: String,
+        title_status: Option<PaneStatus>,
+    ) {
+        self.scale = scale.max(1.0);
+        self.total_width = total_width;
+        self.title_path = title_label;
+        self.title_branch = None;
+        self.title_status = title_status;
+        self.tabs.clear();
+
+        let tab_count = tabs.len();
+        self.visible = true;
+        if tab_count == 0 {
+            self.active_index = 0;
+            self.new_tab_button_x = 0.0;
+            return;
+        }
+
+        let usable_width = (total_width - self.new_tab_button_width()).max(0.0);
+        let tab_width = (usable_width / tab_count as f32).max(self.min_tab_width());
+        let mut x = 0.0;
+        self.active_index = 0;
+        for (index, (id, title, status)) in tabs.iter().enumerate() {
+            let is_active = Some(*id) == active_tab;
+            if is_active {
+                self.active_index = index;
+            }
+            self.tabs.push(TabState {
+                id: TabId::new(*id as usize),
+                title: title.clone(),
+                x,
+                width: tab_width,
+                is_active,
+                is_hovered: self.hovered_tab == Some(index),
+                scale: self.scale,
+                status: status.clone(),
+            });
+            x += tab_width;
+        }
+        self.new_tab_button_x = x.min(total_width - self.new_tab_button_width()).max(0.0);
+    }
+
     /// Width of the "+" target at the end of the tab row, in logical pixels;
     /// see [`Self::new_tab_button_width`].
     pub const NEW_TAB_BUTTON_WIDTH: f32 = TAB_ROW_HEIGHT;
