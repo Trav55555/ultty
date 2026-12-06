@@ -169,7 +169,7 @@ enum AppEvent {
         retired: std::sync::mpsc::Sender<()>,
     },
     /// Global hotkey pressed to toggle the quick terminal (ADR 0028).
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(unix)]
     ToggleQuickHotkey {
         /// Optional Wayland activation token from `GlobalShortcuts::Activated`.
         activation_token: Option<String>,
@@ -372,6 +372,7 @@ struct WindowCreateOptions {
     logical_size: Option<LogicalSize<f64>>,
     physical_size: Option<PhysicalSize<u32>>,
     position: Option<PhysicalPosition<i32>>,
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     activation_token: Option<String>,
 }
 
@@ -3238,7 +3239,7 @@ impl ApplicationHandler<AppEvent> for AppHandler {
                 }
                 event_loop.exit();
             }
-            #[cfg(all(unix, not(target_os = "macos")))]
+            #[cfg(unix)]
             AppEvent::ToggleQuickHotkey { activation_token } => {
                 if let Some(app) = self.app.as_mut() {
                     if let Err(error) =

@@ -12,6 +12,11 @@ on:
         description: Git ref to check out (defaults to the workflow ref)
         required: false
         default: ""
+      package:
+        description: Build and upload a release aarch64-apple-darwin tarball
+        type: boolean
+        required: false
+        default: true
 
 permissions:
   contents: read
@@ -55,3 +60,31 @@ jobs:
           cargo test --locked --workspace --doc
       - name: Build ultty
         run: cargo build --locked --workspace --bin ultty --bin ulttyctl --bin ultty-session
+      - name: Package macOS release tarball
+        if: github.event_name == 'push' || inputs.package == true
+        shell: bash
+        run: |
+          cargo build --locked --release -p ultty --bin ultty --bin ulttyctl --bin ultty-session
+          short_sha="$(git rev-parse --short HEAD)"
+          mkdir -p target/release/package/dist
+          cp target/release/ultty target/release/ulttyctl target/release/ultty-session target/release/package/
+          cp dist/ultty.desktop target/release/package/dist/
+          cp -R dist/icons target/release/package/dist/
+          cp -R dist/terminfo target/release/package/dist/
+          cp -R dist/shell-integration target/release/package/dist/
+          tarball="ultty-${short_sha}-aarch64-apple-darwin.tar.gz"
+          tar czf "${tarball}" -C target/release/package .
+          scripts/release-artifact-smoke.sh \
+            --tarball "${tarball}" \
+            --run-binaries
+          shasum -a 256 "${tarball}" > "${tarball}.sha256"
+          cat "${tarball}.sha256"
+      - name: Upload macOS release tarball
+        if: github.event_name == 'push' || inputs.package == true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ultty-aarch64-apple-darwin
+          path: |
+            ultty-*-aarch64-apple-darwin.tar.gz
+            ultty-*-aarch64-apple-darwin.tar.gz.sha256
+          retention-days: 14

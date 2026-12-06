@@ -627,7 +627,13 @@ impl EventLoop {
         read_proc_stat(i32::try_from(self.child_pid()).ok()?).map(|stat| stat.name)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn shell_name(&self) -> Option<String> {
+        macos_bsdinfo(i32::try_from(self.child_pid()).ok()?)
+            .and_then(|info| macos_process_name(&info))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn shell_name(&self) -> Option<String> {
         None
     }
@@ -1454,7 +1460,7 @@ fn parse_into(state: &mut State, parser: &mut AnsiParser, data: &[u8]) {
     state.generation = state.generation.wrapping_add(1);
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn foreground_process_name(pty_fd: RawFd) -> Option<String> {
     // SAFETY: `pty_fd` is an open PTY master file descriptor owned by the child
     // wrapper. `tcgetpgrp` only queries kernel metadata for that terminal.
@@ -1466,7 +1472,7 @@ fn foreground_process_name(pty_fd: RawFd) -> Option<String> {
     process_name_for_group(pgrp)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn foreground_process_name(_pty_fd: RawFd) -> Option<String> {
     None
 }
@@ -1631,7 +1637,113 @@ fn read_proc_stat(pid: i32) -> Option<ProcStat> {
     parse_proc_stat(&fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn macos_bsdinfo(pid: i32) -> Option<nix::libc::proc_bsdinfo> {
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = std::mem::MaybeUninit::<nix::libc::proc_bsdinfo>::zeroed();
+    let size = std::mem::size_of::<nix::libc::proc_bsdinfo>() as nix::libc::c_int;
+    // SAFETY: `info` is a valid writable `proc_bsdinfo` buffer of `size` bytes.
+    let rc = unsafe {
+        nix::libc::proc_pidinfo(
+            pid,
+            nix::libc::PROC_PIDTBSDINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if rc != size {
+        return None;
+    }
+    // SAFETY: `proc_pidinfo` succeeded and filled the entire `proc_bsdinfo` struct.
+    Some(unsafe { info.assume_init() })
+}
+
+#[cfg(target_os = "macos")]
+fn macos_c_char_name(buf: &[nix::libc::c_char]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let bytes: Vec<u8> = buf[..len].iter().map(|&c| c as u8).collect();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+fn macos_process_name(info: &nix::libc::proc_bsdinfo) -> Option<String> {
+    let name = macos_c_char_name(&info.pbi_name);
+    if !name.is_empty() {
+        return Some(name);
+    }
+    let comm = macos_c_char_name(&info.pbi_comm);
+    (!comm.is_empty()).then_some(comm)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_group_pids(pgrp: i32) -> Vec<i32> {
+    const PROC_PGRP_ONLY: u32 = 2;
+    if pgrp <= 0 {
+        return Vec::new();
+    }
+    // SAFETY: Passing a null buffer to `proc_listpids` queries the required byte size.
+    let bytes =
+        unsafe { nix::libc::proc_listpids(PROC_PGRP_ONLY, pgrp as u32, std::ptr::null_mut(), 0) };
+    if bytes <= 0 {
+        return Vec::new();
+    }
+    let count = (bytes as usize) / std::mem::size_of::<i32>() + 16;
+    let mut pids = vec![0i32; count];
+    let buf_bytes = (pids.len() * std::mem::size_of::<i32>()) as nix::libc::c_int;
+    // SAFETY: `pids` is a valid writable buffer of `buf_bytes` bytes.
+    let filled = unsafe {
+        nix::libc::proc_listpids(
+            PROC_PGRP_ONLY,
+            pgrp as u32,
+            pids.as_mut_ptr().cast(),
+            buf_bytes,
+        )
+    };
+    if filled <= 0 {
+        return Vec::new();
+    }
+    let n = (filled as usize) / std::mem::size_of::<i32>();
+    pids.truncate(n);
+    pids.retain(|&pid| pid > 0);
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+#[cfg(target_os = "macos")]
+fn process_name_for_group(pgrp: i32) -> Option<String> {
+    if let Some(leader) = macos_bsdinfo(pgrp) {
+        if leader.pbi_pgid == pgrp as u32 {
+            if let Some(name) = macos_process_name(&leader) {
+                if !is_shell_process(&name) {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    macos_group_pids(pgrp)
+        .into_iter()
+        .filter_map(macos_bsdinfo)
+        .filter_map(|info| macos_process_name(&info))
+        .find(|name| !is_shell_process(name))
+}
+
+#[cfg(target_os = "macos")]
+fn pids_in_group(pgrp: i32) -> Vec<i32> {
+    macos_group_pids(pgrp)
+        .into_iter()
+        .filter(|&pid| {
+            macos_bsdinfo(pid)
+                .and_then(|info| macos_process_name(&info))
+                .is_some_and(|name| !is_shell_process(&name))
+        })
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn pids_in_group(_pgrp: i32) -> Vec<i32> {
     Vec::new()
 }
@@ -1664,7 +1776,7 @@ fn parse_proc_stat(stat: &str) -> Option<ProcStat> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn is_shell_process(name: &str) -> bool {
     matches!(
         name.rsplit('/').next().unwrap_or(name),
