@@ -5,12 +5,14 @@ pub mod cli;
 mod worker;
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use ultty_protocol::control::{PaneState, PaneStatus, SplitDirection as WireSplitDirection};
 use ultty_protocol::{
     Encode, InputEvent, InputType, Key as NativeKey, Modifiers, RegionId, TerminalMessage,
 };
@@ -19,7 +21,7 @@ use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, W
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
-use winit::window::{Window, WindowId};
+use winit::window::{UserAttentionType, Window, WindowId};
 
 use crate::attach::transport::AttachmentClient;
 use crate::attach::view::SessionView;
@@ -31,6 +33,7 @@ use crate::grid::{
 use crate::keys::{self, KeyAction, KeyInput, KeyModes, Mods};
 use crate::renderer::{OverlayState, PaneDraw, PaneInfo, Renderer};
 use crate::scene::view::NativeRenderSource;
+use crate::tabs::{TabBarState, TitleButton};
 
 use worker::{Action, ConnectionState, Delivery, Request};
 
@@ -42,6 +45,8 @@ pub struct Options {
     pub screenshot: Option<PathBuf>,
     /// Optional bounded window lifetime for verification.
     pub exit_after: Option<Duration>,
+    /// Automatically retry clean transport drops with bounded backoff.
+    pub auto_reconnect: bool,
 }
 
 /// Attach a GPU window to an authenticated client. Closing it only detaches.
@@ -55,11 +60,12 @@ pub fn run(options: Options, client: AttachmentClient) -> Result<()> {
     let (sender, receiver) = mpsc::sync_channel(128);
     let delivery = Arc::new(Mutex::new(Delivery::default()));
     let closing = Arc::new(AtomicBool::new(false));
-    let worker = worker::spawn(
+    let worker = worker::spawn_with_options(
         client,
         receiver,
         Arc::clone(&delivery),
         Arc::clone(&closing),
+        options.auto_reconnect,
         move || proxy.send_event(()).is_ok(),
     )?;
     let mut app = Viewer {
@@ -70,6 +76,9 @@ pub fn run(options: Options, client: AttachmentClient) -> Result<()> {
         window: None,
         renderer: None,
         surface: None,
+        tab_bar: TabBarState::new(),
+        window_focused: true,
+        pane_states: HashMap::new(),
         view,
         controller: false,
         connection_state: ConnectionState::Reconnecting,
@@ -99,6 +108,8 @@ pub fn run(options: Options, client: AttachmentClient) -> Result<()> {
     Ok(())
 }
 
+type AttachedTabSummary = (u64, String, Option<PaneStatus>);
+
 struct Viewer {
     options: Options,
     sender: Option<mpsc::SyncSender<Request>>,
@@ -107,6 +118,9 @@ struct Viewer {
     window: Option<Arc<Window>>,
     renderer: Option<Renderer>,
     surface: Option<wgpu::Surface<'static>>,
+    tab_bar: TabBarState,
+    window_focused: bool,
+    pane_states: HashMap<u64, PaneState>,
     view: SessionView,
     controller: bool,
     connection_state: ConnectionState,
@@ -199,6 +213,11 @@ impl Viewer {
     fn connection_label(&self) -> String {
         match self.connection_state {
             ConnectionState::Reconnecting => "reconnecting — input paused".into(),
+            ConnectionState::Disconnected
+                if self.options.auto_reconnect && !self.mutations_blocked && !self.unconfirmed =>
+            {
+                "disconnected — retrying (Ctrl+Shift+R now)".into()
+            }
             ConnectionState::Disconnected => "disconnected — Ctrl+Shift+R to reconnect".into(),
             ConnectionState::Refused => "refused — reopen".into(),
             ConnectionState::Connected if self.mutations_blocked => {
@@ -218,6 +237,127 @@ impl Viewer {
                     role.into()
                 }
             }
+        }
+    }
+    fn tab_bar_summary(&self) -> (Vec<AttachedTabSummary>, Option<PaneStatus>) {
+        let tabs = self
+            .view
+            .tabs
+            .iter()
+            .map(|tab| {
+                let status = tab
+                    .panes
+                    .iter()
+                    .filter_map(|pane_id| {
+                        self.view
+                            .panes
+                            .iter()
+                            .find(|pane| pane.id == *pane_id)
+                            .and_then(|pane| pane.status.as_ref())
+                    })
+                    .max_by_key(|status| status.urgency())
+                    .cloned();
+                (tab.id, tab.title.clone(), status)
+            })
+            .collect();
+        let title_status = self.view.focused().and_then(|pane| pane.status.clone());
+        (tabs, title_status)
+    }
+    fn sync_tab_bar(&mut self) {
+        let (width, scale) = self
+            .window
+            .as_ref()
+            .map(|window| {
+                (
+                    window.inner_size().width as f32,
+                    window.scale_factor() as f32,
+                )
+            })
+            .unwrap_or((1000.0, 1.0));
+        let (tabs, title_status) = self.tab_bar_summary();
+        let title_label = format!("{} ({})", self.options.name, self.connection_label());
+        self.tab_bar.update_attached(
+            &tabs,
+            self.view.active_tab,
+            width,
+            scale,
+            title_label,
+            title_status,
+        );
+        let new_top = self.tab_bar.content_top();
+        let height_changed = self.renderer.as_mut().is_some_and(|renderer| {
+            let changed = (renderer.tab_bar_height() - new_top).abs() > 0.5;
+            renderer.set_tab_bar_height(new_top);
+            changed
+        });
+        if height_changed {
+            self.resize_owner();
+        }
+    }
+    fn detect_attention_transitions(&mut self) -> bool {
+        let mut needs_attention = false;
+        let mut next_states = HashMap::with_capacity(self.view.panes.len());
+        for pane in &self.view.panes {
+            if let Some(status) = &pane.status {
+                let prev = self.pane_states.get(&pane.id).copied();
+                if matches!(status.state, PaneState::Waiting | PaneState::Error)
+                    && prev != Some(status.state)
+                {
+                    needs_attention = true;
+                }
+                next_states.insert(pane.id, status.state);
+            }
+        }
+        self.pane_states = next_states;
+        needs_attention
+    }
+    fn copy_selection(&mut self) {
+        if let Some(text) = self
+            .view
+            .focused()
+            .and_then(|pane| pane.terminal.selected_text())
+        {
+            if let Some(clipboard) = &mut self.clipboard {
+                if let Err(error) = clipboard.set_text(text) {
+                    self.error(&error.to_string());
+                }
+            }
+        }
+    }
+    fn paste_clipboard(&mut self) {
+        if let Some(text) = self
+            .clipboard
+            .as_mut()
+            .and_then(|clipboard| clipboard.get_text().ok())
+        {
+            self.text(text, true);
+        }
+    }
+    fn spawn_shell_tab(&self) {
+        if self.controller {
+            self.submit(Command::SpawnShell { cwd: None });
+        }
+    }
+    fn split_focused(&self, direction: WireSplitDirection) {
+        if self.controller {
+            if let Some(pane) = self.view.focused() {
+                self.submit(Command::Layout {
+                    command: LayoutCommand::Split {
+                        pane: pane.id,
+                        direction,
+                        program: None,
+                        args: Vec::new(),
+                        cwd: None,
+                    },
+                });
+            }
+        }
+    }
+    fn close_pane(&self, pane: u64) {
+        if self.controller {
+            self.submit(Command::Layout {
+                command: LayoutCommand::Close { pane },
+            });
         }
     }
     fn focus(&self, pane: u64) {
@@ -249,6 +389,7 @@ impl Viewer {
             events.create_window(
                 Window::default_attributes()
                     .with_title(format!("{} — attaching", self.options.name))
+                    .with_decorations(false)
                     .with_inner_size(winit::dpi::LogicalSize::new(1000.0, 700.0)),
             )?,
         );
@@ -275,10 +416,11 @@ impl Viewer {
             &font,
             false,
         ))?;
-        renderer.set_tab_bar_height(crate::tabs::TERMINAL_TOP_PADDING);
+        renderer.set_tab_bar_height(self.tab_bar.content_top());
         self.window = Some(window);
         self.surface = Some(surface);
         self.renderer = Some(renderer);
+        self.sync_tab_bar();
         Ok(())
     }
     fn receive(&mut self) {
@@ -316,6 +458,11 @@ impl Viewer {
                 self.error(&format!("invalid snapshot: {error}; reopen"));
                 return;
             }
+            if self.detect_attention_transitions() && !self.window_focused {
+                if let Some(window) = &self.window {
+                    window.request_user_attention(Some(UserAttentionType::Informational));
+                }
+            }
             if let Some(window) = &self.window {
                 window.request_redraw();
             }
@@ -332,6 +479,7 @@ impl Viewer {
         self.mutations_blocked = blocked;
         self.unconfirmed = unconfirmed;
         self.control_unavailable = unavailable;
+        self.sync_tab_bar();
         if gained && self.controller {
             self.resize_owner();
         }
@@ -392,10 +540,14 @@ impl Viewer {
                 })
             })
             .collect();
-        renderer.render_panes(&view, &panes, &OverlayState::default());
+        let overlay = OverlayState {
+            tab_bar: Some(&self.tab_bar),
+            ..OverlayState::default()
+        };
+        renderer.render_panes(&view, &panes, &overlay);
         if !panes.is_empty() {
             if let Some(path) = self.options.screenshot.take() {
-                renderer.capture_panes_screenshot(&panes, &OverlayState::default(), &path)?;
+                renderer.capture_panes_screenshot(&panes, &overlay, &path)?;
             }
         }
         window.pre_present_notify();
@@ -456,56 +608,92 @@ impl Viewer {
         }
     }
     fn key(&mut self, event: KeyEvent) {
-        if event.state == ElementState::Pressed
-            && self.modifiers.control_key()
-            && self.modifiers.shift_key()
-        {
+        if event.state == ElementState::Pressed {
             if let Key::Character(text) = &event.logical_key {
-                match text.to_lowercase().as_str() {
-                    "c" => {
-                        if let Some(text) = self
-                            .view
-                            .focused()
-                            .and_then(|pane| pane.terminal.selected_text())
-                        {
-                            if let Some(clipboard) = &mut self.clipboard {
-                                if let Err(error) = clipboard.set_text(text) {
-                                    self.error(&error.to_string());
+                let lower = text.to_lowercase();
+                let ctrl_shift = self.modifiers.control_key() && self.modifiers.shift_key();
+                let mac_cmd = cfg!(target_os = "macos")
+                    && self.modifiers.super_key()
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key();
+                if ctrl_shift || (mac_cmd && !self.modifiers.shift_key()) {
+                    match lower.as_str() {
+                        "c" => {
+                            self.copy_selection();
+                            return;
+                        }
+                        "v" => {
+                            self.paste_clipboard();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if ctrl_shift || (mac_cmd && self.modifiers.shift_key()) {
+                    match lower.as_str() {
+                        "t" => {
+                            if !event.repeat {
+                                self.queue_recovery(Action::ClaimControl);
+                            }
+                            return;
+                        }
+                        "r" => {
+                            if !event.repeat {
+                                self.queue_recovery(Action::Reconnect);
+                            }
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
+                if ctrl_shift && lower == "n" {
+                    if !event.repeat {
+                        self.spawn_shell_tab();
+                    }
+                    return;
+                }
+                if mac_cmd && !self.modifiers.shift_key() {
+                    match lower.as_str() {
+                        "t" => {
+                            if !event.repeat {
+                                self.spawn_shell_tab();
+                            }
+                            return;
+                        }
+                        "d" => {
+                            if !event.repeat {
+                                self.split_focused(WireSplitDirection::Right);
+                            }
+                            return;
+                        }
+                        "w" => {
+                            if !event.repeat {
+                                if let Some(pane) = self.view.focused() {
+                                    self.close_pane(pane.id);
                                 }
                             }
+                            return;
                         }
-                        return;
+                        _ => {}
                     }
-                    "v" => {
-                        if let Some(text) = self
-                            .clipboard
-                            .as_mut()
-                            .and_then(|clipboard| clipboard.get_text().ok())
-                        {
-                            self.text(text, true);
-                        }
-                        return;
+                }
+                if mac_cmd && self.modifiers.shift_key() && lower == "d" {
+                    if !event.repeat {
+                        self.split_focused(WireSplitDirection::Down);
                     }
-                    "t" => {
-                        if !event.repeat {
-                            self.queue_recovery(Action::ClaimControl);
-                        }
-                        return;
-                    }
-                    "r" => {
-                        if !event.repeat {
-                            self.queue_recovery(Action::Reconnect);
-                        }
-                        return;
-                    }
-                    _ => {}
+                    return;
                 }
             }
         }
         if !self.controller {
             return;
         }
-        if event.state == ElementState::Pressed && self.modifiers.alt_key() {
+        let tab_switch_mod = self.modifiers.alt_key()
+            || (cfg!(target_os = "macos")
+                && self.modifiers.super_key()
+                && !self.modifiers.control_key()
+                && !self.modifiers.shift_key());
+        if event.state == ElementState::Pressed && tab_switch_mod {
             if let Key::Character(text) = &event.logical_key {
                 if let Ok(index) = text.parse::<usize>() {
                     if let Some(tab) = index
@@ -606,9 +794,13 @@ impl Viewer {
         }
     }
     fn pointer_pane(&self) -> Option<(u64, f32, f32)> {
+        let top = self.tab_bar.content_top();
+        if self.pointer.1 < top {
+            return None;
+        }
         let (cw, ch) = self.renderer.as_ref()?.cell_dimensions();
         let x = self.pointer.0 / cw;
-        let y = (self.pointer.1 - crate::tabs::TERMINAL_TOP_PADDING) / ch;
+        let y = (self.pointer.1 - top) / ch;
         self.view
             .panes
             .iter()
@@ -635,7 +827,7 @@ impl Viewer {
             return Some((
                 id,
                 self.pointer.0 / cw - x,
-                (self.pointer.1 - crate::tabs::TERMINAL_TOP_PADDING) / ch - y,
+                (self.pointer.1 - self.tab_bar.content_top()) / ch - y,
             ));
         }
         self.pointer_pane()
@@ -724,7 +916,63 @@ impl Viewer {
         }
         true
     }
-    fn mouse(&mut self, state: ElementState, button: MouseButton) {
+    fn handle_chrome_click(&mut self, events: &ActiveEventLoop, button: MouseButton) -> bool {
+        let (x, y) = self.pointer;
+        if y >= self.tab_bar.height() {
+            return false;
+        }
+        if button != MouseButton::Left {
+            return true;
+        }
+        if let Some(index) = self.tab_bar.close_button_at(x, y) {
+            if let Some(tab) = self.view.tabs.get(index) {
+                self.close_pane(tab.focused);
+            }
+            return true;
+        }
+        if self.tab_bar.is_new_tab_button_at(x, y) {
+            self.spawn_shell_tab();
+            return true;
+        }
+        if let Some(title_button) = self.tab_bar.title_button_at(x, y) {
+            match title_button {
+                TitleButton::Close => events.exit(),
+                TitleButton::Minimize => {
+                    if let Some(window) = &self.window {
+                        window.set_minimized(true);
+                    }
+                }
+                TitleButton::Maximize => {
+                    if let Some(window) = &self.window {
+                        window.set_maximized(!window.is_maximized());
+                    }
+                }
+                TitleButton::NewTab => self.spawn_shell_tab(),
+                TitleButton::SplitRight => self.split_focused(WireSplitDirection::Right),
+                TitleButton::SplitDown => self.split_focused(WireSplitDirection::Down),
+                TitleButton::Menu => {}
+            }
+            return true;
+        }
+        if self.tab_bar.shows_tab_row() && y >= self.tab_bar.title_bar_height() {
+            if let Some(index) = self.tab_bar.tab_at_x(x) {
+                if let Some(tab) = self.view.tabs.get(index) {
+                    self.focus(tab.focused);
+                }
+                return true;
+            }
+        }
+        if self.tab_bar.is_drag_area(x, y) {
+            if let Some(window) = &self.window {
+                let _ = window.drag_window();
+            }
+        }
+        true
+    }
+    fn mouse(&mut self, events: &ActiveEventLoop, state: ElementState, button: MouseButton) {
+        if state == ElementState::Pressed && self.handle_chrome_click(events, button) {
+            return;
+        }
         let point = self.captured_pointer();
         if state == ElementState::Released {
             self.dragging = None;
@@ -827,6 +1075,7 @@ impl ApplicationHandler<()> for Viewer {
                 if let (Some(renderer), Some(surface)) = (&mut self.renderer, &self.surface) {
                     renderer.resize(surface, size.width, size.height);
                 }
+                self.sync_tab_bar();
                 self.resize_owner();
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -834,6 +1083,25 @@ impl ApplicationHandler<()> for Viewer {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.pointer = (position.x as f32, position.y as f32);
+                let prev_hover = (
+                    self.tab_bar.hovered_tab,
+                    self.tab_bar.new_tab_button_hovered,
+                    self.tab_bar.hovered_title_button,
+                    self.tab_bar.hovered_close_button,
+                );
+                self.tab_bar.set_hover(self.pointer.0, self.pointer.1);
+                if prev_hover
+                    != (
+                        self.tab_bar.hovered_tab,
+                        self.tab_bar.new_tab_button_hovered,
+                        self.tab_bar.hovered_title_button,
+                        self.tab_bar.hovered_close_button,
+                    )
+                {
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
                 if let Some((id, x, y)) = self.captured_pointer() {
                     if self.dragging == Some(id) {
                         if let Some(pane) = self.view.panes.iter_mut().find(|pane| pane.id == id) {
@@ -855,10 +1123,13 @@ impl ApplicationHandler<()> for Viewer {
                     }
                 }
             }
-            WindowEvent::MouseInput { state, button, .. } => self.mouse(state, button),
-            WindowEvent::Focused(false) => {
-                self.dragging = None;
-                self.held = None;
+            WindowEvent::MouseInput { state, button, .. } => self.mouse(events, state, button),
+            WindowEvent::Focused(focused) => {
+                self.window_focused = focused;
+                if !focused {
+                    self.dragging = None;
+                    self.held = None;
+                }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let (dx, dy) = match delta {
@@ -1023,6 +1294,7 @@ mod tests {
                 name: "test".into(),
                 screenshot: None,
                 exit_after: None,
+                auto_reconnect: false,
             },
             sender: Some(sender),
             closing: Arc::new(AtomicBool::new(false)),
@@ -1030,6 +1302,9 @@ mod tests {
             window: None,
             renderer: None,
             surface: None,
+            tab_bar: TabBarState::new(),
+            window_focused: true,
+            pane_states: HashMap::new(),
             view: SessionView::default(),
             controller: false,
             connection_state: ConnectionState::Reconnecting,
@@ -1079,5 +1354,41 @@ mod tests {
             assert!(viewer.sender.is_none());
             assert!(!viewer.controller);
         }
+    }
+
+    #[test]
+    fn test_sync_tab_bar_aggregates_status_urgency_and_detects_waiting_transitions() {
+        let mut viewer = viewer();
+        let mut first = snapshot(1);
+        first.panes[0].status = Some(PaneStatus {
+            state: PaneState::Working,
+            label: "building".into(),
+            progress: None,
+            attention: false,
+        });
+        viewer.view.replace(first).unwrap();
+        viewer.sync_tab_bar();
+        assert_eq!(viewer.tab_bar.tabs.len(), 1);
+        assert_eq!(
+            viewer.tab_bar.tabs[0].status.as_ref().map(|s| s.state),
+            Some(PaneState::Working)
+        );
+        assert!(!viewer.detect_attention_transitions());
+
+        let mut second = snapshot(2);
+        second.panes[0].status = Some(PaneStatus {
+            state: PaneState::Waiting,
+            label: "approval needed".into(),
+            progress: None,
+            attention: true,
+        });
+        viewer.view.replace(second).unwrap();
+        viewer.sync_tab_bar();
+        assert_eq!(
+            viewer.tab_bar.tabs[0].status.as_ref().map(|s| s.state),
+            Some(PaneState::Waiting)
+        );
+        assert!(viewer.detect_attention_transitions());
+        assert!(!viewer.detect_attention_transitions());
     }
 }

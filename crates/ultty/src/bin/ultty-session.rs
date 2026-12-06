@@ -52,6 +52,13 @@ fn main() -> anyhow::Result<()> {
             ultty::attach::remote::serve_stdio(io::stdin().lock(), io::stdout().lock())?;
             Ok(())
         }
+        Some("grant-stdio") => {
+            if args.next().is_some() {
+                anyhow::bail!("usage: ultty-session grant-stdio");
+            }
+            ultty::attach::remote::serve_grant_stdio(io::stdin().lock(), io::stdout().lock())?;
+            Ok(())
+        }
         Some("host") => {
             let session = args.next().ok_or_else(|| {
                 anyhow::anyhow!("usage: ultty-session host NAME [-e PROGRAM ARGS...]")
@@ -114,7 +121,8 @@ const USAGE: &str = "usage:
     Persistent NDJSON Commands on stdin, Responses on stdout.
     claim_control/release_control change this connection's lease.
   ultty-session diagnostics [--ssh HOST] [--tailscale]
-  ultty-session attach-stdio";
+  ultty-session attach-stdio
+  ultty-session grant-stdio";
 
 fn flags(
     args: &[String],
