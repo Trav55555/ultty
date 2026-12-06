@@ -31,7 +31,7 @@ use agent_console::reader::EventReader;
 use agent_console::replay::{Pace, Replay};
 use agent_console::screen::Screen;
 
-const USAGE: &str = "usage: agent-console replay <file>|- [--fast | --speed <f>] [--auto-approve <choice>]\n       agent-console events <file>|- [--fast | --speed <f>]\n       agent-console live <codex|claude> --cli-version <version> [--prompt <text>]";
+const USAGE: &str = "usage: agent-console replay <file>|- [--fast | --speed <f>] [--auto-approve <choice>]\n       agent-console events <file>|- [--fast | --speed <f>]\n       agent-console live <codex|claude> --cli-version <version> [--prompt <text>]\n       agent-console fleet [--pid <pid>] [--interval-ms <ms>]";
 
 /// How long an approval answered by `--auto-approve` stays on screen at
 /// recorded pace (divided by the speed; none with `--fast`).
@@ -58,6 +58,11 @@ fn main() -> anyhow::Result<()> {
         .with_writer(io::stderr)
         .init();
     let mut args = std::env::args().skip(1).peekable();
+    if args.peek().is_some_and(|arg| arg == "fleet") {
+        args.next();
+        let parsed = agent_console::fleet::parse_args(args)?;
+        return agent_console::fleet::run(parsed);
+    }
     if args.peek().is_some_and(|arg| arg == "live") {
         args.next();
         let args = live::parse_args(args)?;
