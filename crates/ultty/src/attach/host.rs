@@ -337,33 +337,10 @@ impl HostState {
                 self.resize(*cols, *rows, *cell_width, *cell_height)?;
                 Ok(Reply::Ok)
             }
-            Command::Spawn { program, args, cwd } => {
-                let server = &mut self.runtime.protocol;
-                let tab = self.runtime.manager.create_tab_with_command(
-                    program,
-                    args,
-                    cwd.as_deref(),
-                    None,
-                    &mut |tab| {
-                        let mut env = vec![("TERM".into(), "xterm-256color".into())];
-                        if let Some(server) = server.as_mut() {
-                            let path = server.open_tab(tab)?;
-                            env.push(("ULTTY_SOCKET".into(), path.into_os_string()));
-                        }
-                        Ok(env)
-                    },
-                );
-                self.runtime.sync_tabs();
-                let tab = tab?;
-                let layout = self.resize(
-                    self.viewport[0],
-                    self.viewport[1],
-                    self.cell_pixels[0],
-                    self.cell_pixels[1],
-                );
-                let pane = self.runtime.manager.focused_terminal_id();
-                self.runtime.sync_native_viewports();
-                Ok(spawn_receipt(pane, tab, layout))
+            Command::Spawn { program, args, cwd } => self.spawn_tab(program, args, cwd.as_deref()),
+            Command::SpawnShell { cwd } => {
+                let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+                self.spawn_tab(&shell, &[], cwd.as_deref())
             }
             Command::Layout { command } => {
                 let pane = match command {
@@ -437,6 +414,37 @@ impl HostState {
                 "command is handled by attachment authority",
             )),
         }
+    }
+
+    fn spawn_tab(
+        &mut self,
+        program: &str,
+        args: &[String],
+        cwd: Option<&str>,
+    ) -> io::Result<Reply> {
+        let server = &mut self.runtime.protocol;
+        let tab =
+            self.runtime
+                .manager
+                .create_tab_with_command(program, args, cwd, None, &mut |tab| {
+                    let mut env = vec![("TERM".into(), "xterm-256color".into())];
+                    if let Some(server) = server.as_mut() {
+                        let path = server.open_tab(tab)?;
+                        env.push(("ULTTY_SOCKET".into(), path.into_os_string()));
+                    }
+                    Ok(env)
+                });
+        self.runtime.sync_tabs();
+        let tab = tab?;
+        let layout = self.resize(
+            self.viewport[0],
+            self.viewport[1],
+            self.cell_pixels[0],
+            self.cell_pixels[1],
+        );
+        let pane = self.runtime.manager.focused_terminal_id();
+        self.runtime.sync_native_viewports();
+        Ok(spawn_receipt(pane, tab, layout))
     }
 
     fn probe_stamp(&self) -> (SnapshotStamp, bool) {

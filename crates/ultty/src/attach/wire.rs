@@ -115,6 +115,8 @@ pub enum Command {
         args: Vec<String>,
         cwd: Option<String>,
     },
+    /// Launch a new tab running the host's default shell.
+    SpawnShell { cwd: Option<String> },
     /// Change the owner's pane layout.
     Layout { command: LayoutCommand },
     /// Claim a vacant lease, never steal it.
@@ -141,7 +143,7 @@ impl Command {
         match self {
             Self::Snapshot { .. } => Some(Capability::Read),
             Self::Input { .. } | Self::NativeInput { .. } => Some(Capability::Input),
-            Self::Spawn { .. } => Some(Capability::Spawn),
+            Self::Spawn { .. } | Self::SpawnShell { .. } => Some(Capability::Spawn),
             Self::Resize { .. } | Self::Layout { .. } => Some(Capability::Layout),
             _ => None,
         }
@@ -153,6 +155,7 @@ impl Command {
             Self::Input { .. }
                 | Self::NativeInput { .. }
                 | Self::Spawn { .. }
+                | Self::SpawnShell { .. }
                 | Self::Resize { .. }
                 | Self::Layout { .. }
         )
@@ -194,6 +197,14 @@ impl Command {
                 decode_native_input(payload)?;
             }
             Self::Spawn { program, args, cwd } => validate_launch(program, args, cwd.as_deref())?,
+            Self::SpawnShell { cwd } => {
+                if cwd
+                    .as_deref()
+                    .is_some_and(|value| value.len() > 4096 || value.contains('\0'))
+                {
+                    return Err(invalid("invalid structured launch"));
+                }
+            }
             Self::Layout {
                 command:
                     LayoutCommand::Split {

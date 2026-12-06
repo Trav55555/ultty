@@ -7,13 +7,63 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command as ProcessCommand, Stdio};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::transport::{self, AttachmentClient};
-use super::wire::{self, Command, Reply, Request};
+use super::wire::{self, Capability, Command, Reply, Request, Token};
 
 /// Fixed remote program. No caller-controlled argument enters a remote shell.
 pub const REMOTE_HELPER: &str = "ultty-session attach-stdio";
+
+/// Fixed remote program for SSH-authenticated ephemeral scoped grants.
+pub const GRANT_HELPER: &str = "ultty-session grant-stdio";
+
+/// Default lifetime in seconds for an SSH-bootstrapped scoped grant.
+pub const DEFAULT_SSH_GRANT_TTL_SECONDS: u64 = 3600;
+
+/// Framed request sent over stdin to [`GRANT_HELPER`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GrantRequest {
+    /// Named session host to mint a scoped grant for.
+    pub session: String,
+    /// Explicit non-empty capability set to request.
+    pub capabilities: Vec<Capability>,
+    /// Grant lifetime in seconds (`1..=86400`).
+    pub ttl_seconds: u64,
+}
+
+impl GrantRequest {
+    /// Validate session name, capability set, and TTL before contacting any host.
+    pub fn validate(&self) -> io::Result<()> {
+        if !wire::valid_session_name(&self.session) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid session name",
+            ));
+        }
+        Command::Grant {
+            capabilities: self.capabilities.clone(),
+            ttl_seconds: self.ttl_seconds,
+        }
+        .validate()
+    }
+}
+
+/// Framed reply returned over stdout by [`GRANT_HELPER`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GrantResponse {
+    /// Host minted a scoped grant; the admin credential is never exposed.
+    Granted {
+        grant_id: u64,
+        token: Token,
+        capabilities: Vec<Capability>,
+        ttl_seconds: u64,
+    },
+    /// Host or helper refused the grant request.
+    Error { message: String },
+}
 
 /// Validate an SSH destination as one argument, excluding options and shell text.
 pub fn valid_host(host: &str) -> bool {
@@ -28,6 +78,15 @@ pub fn valid_host(host: &str) -> bool {
 /// Build exact SSH argv. Authentication is noninteractive and credentials travel
 /// only in the framed Hello, never argv or forwarded local environment.
 pub fn ssh_command(host: &str) -> io::Result<ProcessCommand> {
+    ssh_helper_command(host, REMOTE_HELPER)
+}
+
+/// Build exact SSH argv for [`GRANT_HELPER`].
+pub fn ssh_grant_command(host: &str) -> io::Result<ProcessCommand> {
+    ssh_helper_command(host, GRANT_HELPER)
+}
+
+fn ssh_helper_command(host: &str, helper: &str) -> io::Result<ProcessCommand> {
     if !valid_host(host) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -38,14 +97,14 @@ pub fn ssh_command(host: &str) -> io::Result<ProcessCommand> {
     command.args([
         "-T",
         "-oBatchMode=yes",
-        "-oConnectTimeout=5",
-        "-oServerAliveInterval=5",
-        "-oServerAliveCountMax=1",
+        "-oConnectTimeout=10",
+        "-oServerAliveInterval=15",
+        "-oServerAliveCountMax=3",
         "-oForwardAgent=no",
         "-oPermitLocalCommand=no",
         "--",
         host,
-        REMOTE_HELPER,
+        helper,
     ]);
     command
         .stdin(Stdio::piped())
@@ -60,6 +119,127 @@ pub fn ssh_command(host: &str) -> io::Result<ProcessCommand> {
         command.env_remove(name);
     }
     Ok(command)
+}
+
+/// Request a short-lived scoped grant over noninteractive SSH via [`GRANT_HELPER`].
+/// Returns the scoped token in memory without writing it to disk or exposing any
+/// host administrator credential.
+pub fn request_ssh_grant(
+    host: &str,
+    session: &str,
+    capabilities: Vec<Capability>,
+    ttl_seconds: u64,
+) -> io::Result<String> {
+    let request = GrantRequest {
+        session: session.to_owned(),
+        capabilities,
+        ttl_seconds,
+    };
+    request.validate()?;
+    let mut child = ssh_grant_command(host)?.spawn()?;
+    let result = (|| -> io::Result<String> {
+        {
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| io::Error::other("SSH grant helper stdin unavailable"))?;
+            wire::write(&mut stdin, &request, wire::MAX_REQUEST_BYTES)?;
+            stdin.flush()?;
+        }
+        let mut stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("SSH grant helper stdout unavailable"))?;
+        let response: GrantResponse = wire::read(&mut stdout, wire::MAX_RESPONSE_BYTES)?;
+        match response {
+            GrantResponse::Granted {
+                grant_id, token, ..
+            } => {
+                let secret = token.expose_secret().to_owned();
+                if grant_id == 0 || !scoped_token(&secret) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "SSH grant helper returned a non-scoped credential",
+                    ));
+                }
+                Ok(secret)
+            }
+            GrantResponse::Error { message } => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+            }
+        }
+    })();
+    let _ = child.wait();
+    result
+}
+
+/// Fixed remote helper entrypoint for [`GRANT_HELPER`]. Reads one framed
+/// [`GrantRequest`], mints a scoped grant via the named host's local admin
+/// credential, and returns only the scoped token on stdout.
+pub fn serve_grant_stdio(mut input: impl Read, mut output: impl Write) -> io::Result<()> {
+    let request: GrantRequest = wire::read(&mut input, wire::MAX_REQUEST_BYTES)?;
+    if let Err(error) = request.validate() {
+        wire::write(
+            &mut output,
+            &GrantResponse::Error {
+                message: error.to_string(),
+            },
+            wire::MAX_RESPONSE_BYTES,
+        )?;
+        return Err(error);
+    }
+    let reply = (|| -> io::Result<GrantResponse> {
+        let admin = transport::read_admin_token(&request.session)?;
+        let mut client = AttachmentClient::connect(&request.session, admin.expose_secret(), false)?;
+        let response = client.request(Command::Grant {
+            capabilities: request.capabilities.clone(),
+            ttl_seconds: request.ttl_seconds,
+        })?;
+        match response.reply {
+            Reply::Granted {
+                grant_id,
+                token,
+                capabilities,
+                ttl_seconds,
+            } => {
+                if grant_id == 0 || !scoped_token(token.expose_secret()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "host returned a non-scoped grant",
+                    ));
+                }
+                tracing::info!(
+                    session = %request.session,
+                    grant_id,
+                    ttl_seconds,
+                    "minted SSH-bootstrapped scoped attachment grant"
+                );
+                Ok(GrantResponse::Granted {
+                    grant_id,
+                    token,
+                    capabilities,
+                    ttl_seconds,
+                })
+            }
+            Reply::Error { message, .. } => Ok(GrantResponse::Error { message }),
+            _ => Ok(GrantResponse::Error {
+                message: "unexpected host reply while minting grant".into(),
+            }),
+        }
+    })();
+    match reply {
+        Ok(response) => wire::write(&mut output, &response, wire::MAX_RESPONSE_BYTES),
+        Err(error) => {
+            let _ = wire::write(
+                &mut output,
+                &GrantResponse::Error {
+                    message: error.to_string(),
+                },
+                wire::MAX_RESPONSE_BYTES,
+            );
+            Err(error)
+        }
+    }
 }
 
 /// Connect using an explicit scoped credential. This never reads a local owner
@@ -315,5 +495,29 @@ mod tests {
         };
         let frame = wire::encode(&request, wire::MAX_REQUEST_BYTES).unwrap();
         assert!(serve_stdio(frame.as_slice(), Vec::new()).is_err());
+    }
+    #[test]
+    fn test_ssh_grant_argv_is_fixed_and_validates_request() {
+        let command = ssh_grant_command("aurora").unwrap();
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(&args[args.len() - 3..], ["--", "aurora", GRANT_HELPER]);
+        assert!(args.contains(&"-oServerAliveInterval=15".to_string()));
+        assert!(args.contains(&"-oServerAliveCountMax=3".to_string()));
+        assert!(ssh_grant_command("-oProxyCommand=bad").is_err());
+
+        let invalid = GrantRequest {
+            session: "../escape".into(),
+            capabilities: vec![Capability::Read],
+            ttl_seconds: 60,
+        };
+        let frame = wire::encode(&invalid, wire::MAX_REQUEST_BYTES).unwrap();
+        let mut out = Vec::new();
+        assert!(serve_grant_stdio(frame.as_slice(), &mut out).is_err());
+        let reply: GrantResponse =
+            wire::read(&mut out.as_slice(), wire::MAX_RESPONSE_BYTES).unwrap();
+        assert!(matches!(reply, GrantResponse::Error { .. }));
     }
 }
