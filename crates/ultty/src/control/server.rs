@@ -18,7 +18,7 @@ use ultty_protocol::control::{
 
 use super::audit::{self, AuthOutcome, PeerIdentity, Transport};
 use super::auth::{
-    read_auth_token, token_matches, CapabilityGrant, CapabilityStore, ClientAuthority,
+    read_auth_token, token_matches, CapabilityGrant, ClientAuthority, SharedCapabilityStore,
     CAPABILITY_TOKEN_PREFIX,
 };
 use super::paths::{control_dir, ControlEndpoint};
@@ -60,7 +60,7 @@ pub struct ControlServer {
     history: VecDeque<(ControlEventRecord, Vec<u8>)>,
     history_bytes: usize,
     transport: Transport,
-    capabilities: CapabilityStore,
+    capabilities: SharedCapabilityStore,
 }
 
 struct ClientState {
@@ -235,7 +235,7 @@ impl ControlServer {
             history: VecDeque::new(),
             history_bytes: 0,
             transport: Transport::Local,
-            capabilities: CapabilityStore::new(),
+            capabilities: SharedCapabilityStore::new(),
         })
     }
 
@@ -1028,8 +1028,14 @@ impl ControlServer {
             .unwrap_or(ClientAuthority::Unauthenticated)
     }
 
+    /// Shared handle to this server's capability store for automatic per-pane
+    /// token injection and pane-exit revocation (ADR 0032 Slice 2).
+    pub fn capability_store(&self) -> SharedCapabilityStore {
+        self.capabilities.clone()
+    }
+
     /// Active scoped capability grant held by `client_key`, if any.
-    pub fn active_client_grant(&self, client_key: usize) -> Option<&CapabilityGrant> {
+    pub fn active_client_grant(&self, client_key: usize) -> Option<CapabilityGrant> {
         match self.client_authority(client_key) {
             ClientAuthority::Scoped(id) => self.capabilities.active_grant(id, Instant::now()),
             ClientAuthority::Unauthenticated | ClientAuthority::Master => None,

@@ -72,6 +72,10 @@ pub fn resolve_control_target(
 /// pane's input to a pane of its own that Ultty cannot see.
 const MULTIPLEXERS: [&str; 3] = ["tmux", "screen", "zellij"];
 
+/// Remote login transports that can host a remote terminal multiplexer
+/// session invisible to local process-group inspection (ADR 0032 Slice 3).
+const REMOTE_TRANSPORTS: [&str; 3] = ["ssh", "slogin", "mosh-client"];
+
 /// The multiplexer `program` (a process name, as `ps -o comm` shows it) is
 /// a client of, if any. The name must match exactly, case and all, or be
 /// that name followed by `: ` and a role: tmux names its processes
@@ -82,6 +86,125 @@ pub fn multiplexer_client(program: &str) -> Option<&'static str> {
             .strip_prefix(name)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(": "))
     })
+}
+
+/// Best-effort detection of a remote terminal multiplexer (`tmux`, `screen`, or
+/// `zellij`) running behind a remote login client such as `ssh` or `mosh-client`
+/// (ADR 0032 Slice 3).
+///
+/// Inspects only when `program` is a known remote transport client:
+/// 1. The remote command portion of `cmdline` (after transport flags and host).
+/// 2. Structured multiplexer markers in the pane's live OSC `title`.
+pub fn remote_multiplexer_hint(
+    program: &str,
+    cmdline: Option<&[String]>,
+    title: Option<&str>,
+) -> Option<&'static str> {
+    if !REMOTE_TRANSPORTS.contains(&program) {
+        return None;
+    }
+    if let Some(args) = cmdline {
+        if let Some(mux) = remote_multiplexer_from_cmdline(program, args) {
+            return Some(mux);
+        }
+    }
+    title.and_then(remote_multiplexer_from_title)
+}
+
+fn remote_multiplexer_from_cmdline(program: &str, args: &[String]) -> Option<&'static str> {
+    const SSH_VALUE_OPTS: &str = "BbcDEeFIiJLlmOopQRSWw";
+    let mut index = 1;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "--" {
+            index += 1;
+            if index < args.len() {
+                index += 1;
+            }
+            break;
+        }
+        if program != "mosh-client" && arg.starts_with('-') && arg.len() > 1 {
+            let flags = &arg[1..];
+            let mut needs_value = false;
+            for (pos, ch) in flags.char_indices() {
+                if SSH_VALUE_OPTS.contains(ch) {
+                    needs_value = pos + ch.len_utf8() == flags.len();
+                    break;
+                }
+            }
+            index += if needs_value { 2 } else { 1 };
+            continue;
+        }
+        index += 1;
+        break;
+    }
+    if index >= args.len() {
+        return None;
+    }
+    let joined = args[index..].join(" ");
+    multiplexer_in_remote_command(&joined)
+}
+
+fn multiplexer_in_remote_command(raw: &str) -> Option<&'static str> {
+    let mut expect_command = true;
+    for segment in raw.split([';', '|', '&', '\n']) {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        expect_command = true;
+        for token in trimmed.split_whitespace() {
+            let clean = token.trim_matches(['\'', '"', '(', ')']);
+            if clean.is_empty() {
+                continue;
+            }
+            if expect_command {
+                if clean.contains('=') && !clean.starts_with('/') {
+                    continue;
+                }
+                if matches!(clean, "exec" | "env" | "command" | "sudo") {
+                    continue;
+                }
+                let base = std::path::Path::new(clean)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(clean);
+                if let Some(mux) = multiplexer_client(base) {
+                    return Some(mux);
+                }
+                expect_command = false;
+            }
+        }
+    }
+    let _ = expect_command;
+    None
+}
+
+fn remote_multiplexer_from_title(title: &str) -> Option<&'static str> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for mux in MULTIPLEXERS {
+        if lower == mux {
+            return Some(mux);
+        }
+        if let Some(rest) = lower.strip_prefix(mux) {
+            if rest.starts_with(':') || rest.starts_with(' ') || rest.starts_with('(') {
+                return Some(mux);
+            }
+        }
+        if lower.ends_with(&format!(" - {mux}"))
+            || lower.ends_with(&format!(" | {mux}"))
+            || lower.starts_with(&format!("[{mux}]"))
+            || lower.starts_with(&format!("[{mux} "))
+            || lower.contains(&format!(" [{mux}]"))
+        {
+            return Some(mux);
+        }
+    }
+    None
 }
 
 /// The refusal for input that names no pane.
@@ -95,15 +218,21 @@ fn target_required(kind: &str) -> ultty_protocol::control::ControlResponse {
     }
 }
 
-/// The refusal for input to a pane whose foreground program is `multiplexer`.
+/// The refusal for input to a pane whose foreground program is `multiplexer`,
+/// or a remote transport running `multiplexer`.
 fn multiplexer_target(
     pane: TerminalId,
     multiplexer: &str,
+    via_transport: Option<&str>,
 ) -> ultty_protocol::control::ControlResponse {
+    let subject = match via_transport {
+        Some(transport) => format!("a remote {multiplexer} session (via {transport})"),
+        None => format!("a {multiplexer} client"),
+    };
     ultty_protocol::control::ControlResponse::Error {
         code: MULTIPLEXER_TARGET,
         message: format!(
-            "Pane {} runs a {multiplexer} client: the input would be forwarded by \
+            "Pane {} runs {subject}: the input would be forwarded by \
              {multiplexer} to its own active pane; pass --through-multiplexer to send \
              anyway (JSON: \"through_multiplexer\": true)",
             pane.raw()
@@ -198,7 +327,7 @@ pub fn authorize_control_request(
             None => manager.focused_terminal_id().map(|id| id.raw() as u64),
         };
         match resolved {
-            Some(pane) if grant_allows_pane(grant, manager, pane) => Ok(()),
+            Some(pane) if grant_allows_pane(&grant, manager, pane) => Ok(()),
             pane => deny(
                 pane,
                 "out_of_scope",
@@ -212,7 +341,7 @@ pub fn authorize_control_request(
 
     let check_required_pane = |perm: ControlPermission, pane: u64| {
         require_permission(perm)?;
-        if grant_allows_pane(grant, manager, pane) {
+        if grant_allows_pane(&grant, manager, pane) {
             Ok(())
         } else {
             deny(
@@ -226,7 +355,7 @@ pub fn authorize_control_request(
     let check_pty_input = |target: Option<u64>| {
         require_permission(ControlPermission::Input)?;
         if let Some(pane) = target {
-            if !grant_allows_pane(grant, manager, pane) {
+            if !grant_allows_pane(&grant, manager, pane) {
                 return deny(
                     Some(pane),
                     "out_of_scope",
@@ -379,18 +508,42 @@ pub fn pin_control_target(
         .terminal(pane)
         .and_then(|terminal| terminal.event_loop.input_recipient_name());
     if let (Some(input), Some(program)) = (input, foreground.as_deref()) {
-        if let Some(multiplexer) =
-            multiplexer_client(program).filter(|_| !input.through_multiplexer)
-        {
-            server.audit_input_refused(
-                client_key,
-                summary.kind,
-                InputRefusal::Multiplexer {
-                    pane: pane.raw() as u64,
-                    program,
-                },
-            );
-            return Err(multiplexer_target(pane, multiplexer));
+        if !input.through_multiplexer {
+            if let Some(multiplexer) = multiplexer_client(program) {
+                server.audit_input_refused(
+                    client_key,
+                    summary.kind,
+                    InputRefusal::Multiplexer {
+                        pane: pane.raw() as u64,
+                        program,
+                    },
+                );
+                return Err(multiplexer_target(pane, multiplexer, None));
+            }
+            if REMOTE_TRANSPORTS.contains(&program) {
+                let (cmdline, title) = manager
+                    .terminal(pane)
+                    .map(|terminal| {
+                        let cmdline = terminal.event_loop.input_recipient_cmdline();
+                        let title = terminal.event_loop.terminal().title().to_string();
+                        (cmdline, title)
+                    })
+                    .unwrap_or((None, String::new()));
+                if let Some(multiplexer) =
+                    remote_multiplexer_hint(program, cmdline.as_deref(), Some(&title))
+                {
+                    let label = format!("{program}:{multiplexer}");
+                    server.audit_input_refused(
+                        client_key,
+                        summary.kind,
+                        InputRefusal::Multiplexer {
+                            pane: pane.raw() as u64,
+                            program: &label,
+                        },
+                    );
+                    return Err(multiplexer_target(pane, multiplexer, Some(program)));
+                }
+            }
         }
     }
     server.audit_target(
@@ -453,7 +606,7 @@ pub fn pane_infos_for_client(
 ) -> Vec<ultty_protocol::control::PaneInfo> {
     let mut panes = pane_infos(manager);
     if let Some(grant) = server.active_client_grant(client_key) {
-        panes.retain(|pane| grant_allows_pane(grant, manager, pane.id));
+        panes.retain(|pane| grant_allows_pane(&grant, manager, pane.id));
     }
     panes
 }
@@ -1019,7 +1172,7 @@ pub fn image_placements(
 
 #[cfg(test)]
 mod tests {
-    use super::multiplexer_client;
+    use super::{multiplexer_client, remote_multiplexer_hint};
 
     #[test]
     fn test_multiplexer_clients_match_by_exact_name_or_tmux_role() {
@@ -1039,5 +1192,85 @@ mod tests {
         ] {
             assert_eq!(multiplexer_client(program), multiplexer, "{program:?}");
         }
+    }
+
+    #[test]
+    fn test_remote_multiplexer_hint_detects_cmdline_and_title_without_false_positives() {
+        let argv = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+
+        assert_eq!(
+            remote_multiplexer_hint(
+                "ssh",
+                Some(&argv(&["ssh", "aurora", "tmux", "attach"])),
+                None
+            ),
+            Some("tmux")
+        );
+        assert_eq!(
+            remote_multiplexer_hint(
+                "ssh",
+                Some(&argv(&[
+                    "ssh",
+                    "-t",
+                    "-p",
+                    "2222",
+                    "-o",
+                    "ServerAliveInterval=15",
+                    "aurora",
+                    "cd /work && TERM=xterm-256color exec /usr/bin/tmux new -As work",
+                ])),
+                None,
+            ),
+            Some("tmux")
+        );
+        assert_eq!(
+            remote_multiplexer_hint("ssh", Some(&argv(&["ssh", "aurora", "zellij", "a"])), None),
+            Some("zellij")
+        );
+        assert_eq!(
+            remote_multiplexer_hint("ssh", Some(&argv(&["ssh", "aurora", "screen -r"])), None),
+            Some("screen")
+        );
+        assert_eq!(
+            remote_multiplexer_hint("ssh", Some(&argv(&["ssh", "aurora"])), Some("work - tmux")),
+            Some("tmux")
+        );
+        assert_eq!(
+            remote_multiplexer_hint(
+                "mosh-client",
+                Some(&argv(&["mosh-client", "10.0.0.1", "60001"])),
+                Some("Zellij (dev) | bash"),
+            ),
+            Some("zellij")
+        );
+        assert_eq!(
+            remote_multiplexer_hint("slogin", None, Some("[screen 0: bash]")),
+            Some("screen")
+        );
+
+        assert_eq!(
+            remote_multiplexer_hint("bash", None, Some("work - tmux")),
+            None
+        );
+        assert_eq!(
+            remote_multiplexer_hint("ssh", Some(&argv(&["ssh", "aurora", "ls", "tmux"])), None),
+            None
+        );
+        assert_eq!(
+            remote_multiplexer_hint(
+                "ssh",
+                Some(&argv(&["ssh", "-i", "/home/u/.ssh/tmux", "aurora"])),
+                Some("user@aurora: ~/tmux-notes"),
+            ),
+            None
+        );
+        assert_eq!(
+            remote_multiplexer_hint(
+                "ssh",
+                Some(&argv(&["ssh", "aurora", "cat", "/etc/tmux.conf"])),
+                Some("vim tmux.conf"),
+            ),
+            None
+        );
     }
 }

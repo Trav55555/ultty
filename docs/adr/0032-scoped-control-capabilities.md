@@ -2,7 +2,7 @@
 
 ## Status
 
-**Accepted — Slice 1 implemented** (2026-11-29). Addresses item 3 of
+**Accepted — Slices 1–3 implemented** (2026-12-14). Closes
 [Issue #241](https://git.traversannan.com/trav/ultty/issues/241).
 
 ## Context
@@ -116,5 +116,5 @@ pub enum ControlPermission {
 | Slice | Status | Contents |
 |---|---|---|
 | 1 | **Done** (2026-11-29) | `ControlScope`, `ControlPermission`, `TokenGrantInfo`, `IssueToken`/`RevokeToken`/`ListTokens` wire messages, in-memory `CapabilityStore`, constant-time matching, instant revocation, `SCOPE_DENIED` (18) enforcement in `ControlServer` + `pin_control_target` across `ultty` and `ultty-session`, scoped `ListPanes` filtering, `ultty::audit` logging, `ulttyctl token issue/revoke/list` CLI |
-| 2 | Planned | Opt-in per-pane scoped environment injection (passing a pane-scoped `ULTTY_AUTH_TOKEN` and withholding master token access from sandboxed child panes) |
-| 3 | Planned | Optional remote multiplexer detection hints (e.g. `tmux` reached over SSH) |
+| 2 | **Done** (2026-12-14) | Opt-in per-pane scoped `ULTTY_AUTH_TOKEN` injection (`[behavior] scoped_pane_tokens = "off" \| "read" \| "read-input"` and `ultty-session host --scoped-pane-tokens`) backed by `SharedCapabilityStore`, with automatic revocation when a pane closes or fails to spawn |
+| 3 | **Done** (2026-12-14) | Remote multiplexer detection hints (`remote_multiplexer_hint` inspecting remote-transport `ssh`/`slogin`/`mosh-client` command lines and live OSC titles for `tmux`/`screen`/`zellij`, enforced via `MULTIPLEXER_TARGET` / `--through-multiplexer`) |

@@ -1199,6 +1199,50 @@ pub struct BehaviorConfig {
     /// process (ADR 0027). Defaults to `false`; pass `--new-process` to force
     /// a new process even when enabled.
     pub single_instance: bool,
+    /// Control-plane token automatically injected into newly spawned panes via
+    /// `ULTTY_AUTH_TOKEN` (ADR 0032 Slice 2). Defaults to `"off"`.
+    pub scoped_pane_tokens: PaneTokenPolicy,
+}
+
+/// Automatic per-pane `ULTTY_AUTH_TOKEN` injection policy (ADR 0032 Slice 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PaneTokenPolicy {
+    /// Do not inject a scoped token (default; preserves master token file discovery).
+    #[default]
+    Off,
+    /// Inject a pane-scoped read-only `ULTTY_AUTH_TOKEN`.
+    Read,
+    /// Inject a pane-scoped read+input `ULTTY_AUTH_TOKEN` so the pane can report
+    /// its own status and read or drive only itself.
+    ReadInput,
+}
+
+impl PaneTokenPolicy {
+    /// Permissions granted to an auto-issued pane token, or `None` when disabled.
+    pub fn permissions(self) -> Option<Vec<ultty_protocol::control::ControlPermission>> {
+        use ultty_protocol::control::ControlPermission;
+        match self {
+            Self::Off => None,
+            Self::Read => Some(vec![ControlPermission::Read]),
+            Self::ReadInput => Some(vec![ControlPermission::Read, ControlPermission::Input]),
+        }
+    }
+}
+
+impl std::str::FromStr for PaneTokenPolicy {
+    type Err = String;
+
+    fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" => Ok(Self::Off),
+            "read" => Ok(Self::Read),
+            "read-input" | "read_input" => Ok(Self::ReadInput),
+            other => Err(format!(
+                "invalid scoped_pane_tokens policy '{other}'; expected off, read, or read-input"
+            )),
+        }
+    }
 }
 
 /// Edge (or center) of the monitor where the quick terminal appears (ADR 0028).
@@ -1407,6 +1451,7 @@ impl Default for BehaviorConfig {
             cpu_first_frames: cfg!(target_os = "linux"),
             window_per_process: false,
             single_instance: false,
+            scoped_pane_tokens: PaneTokenPolicy::Off,
         }
     }
 }
@@ -2538,5 +2583,39 @@ hotkey = "ctrl+grave"
         let err = Config::load_with_options(Some(&path), &["font.size=not-a-number".to_owned()])
             .unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
+    }
+
+    #[test]
+    fn test_behavior_scoped_pane_tokens_parsing() {
+        let default_cfg: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            default_cfg.behavior.scoped_pane_tokens,
+            PaneTokenPolicy::Off
+        );
+
+        let read_cfg: Config =
+            toml::from_str("[behavior]\nscoped_pane_tokens = \"read\"\n").unwrap();
+        assert_eq!(read_cfg.behavior.scoped_pane_tokens, PaneTokenPolicy::Read);
+
+        let rw_cfg: Config =
+            toml::from_str("[behavior]\nscoped_pane_tokens = \"read-input\"\n").unwrap();
+        assert_eq!(
+            rw_cfg.behavior.scoped_pane_tokens,
+            PaneTokenPolicy::ReadInput
+        );
+
+        assert_eq!(
+            "off".parse::<PaneTokenPolicy>().unwrap(),
+            PaneTokenPolicy::Off
+        );
+        assert_eq!(
+            "read".parse::<PaneTokenPolicy>().unwrap(),
+            PaneTokenPolicy::Read
+        );
+        assert_eq!(
+            "read-input".parse::<PaneTokenPolicy>().unwrap(),
+            PaneTokenPolicy::ReadInput
+        );
+        assert!("bogus".parse::<PaneTokenPolicy>().is_err());
     }
 }

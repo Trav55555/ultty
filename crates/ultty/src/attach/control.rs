@@ -101,6 +101,11 @@ impl HostControl {
         })
     }
 
+    /// Shared capability store for automatic per-pane token injection (ADR 0032 Slice 2).
+    pub fn capability_store(&self) -> crate::control::auth::SharedCapabilityStore {
+        self.server.capability_store()
+    }
+
     /// Publish observed events, complete bounded waits, and dispatch ready clients.
     /// Call after runtime processing and before exited-pane cleanup.
     pub fn poll(
@@ -1128,12 +1133,17 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
+            Self::with_pane_policy(crate::config::PaneTokenPolicy::Off)
+        }
+
+        fn with_pane_policy(policy: crate::config::PaneTokenPolicy) -> Self {
             let turn = host_socket_turn();
             let owner = super::super::auth::new_owner().unwrap();
-            let runtime =
-                SessionRuntime::new(TerminalManager::empty(80, 24), None, (80, 24)).unwrap();
-            let host = HostState::new(runtime, owner.clone(), [80, 24]).unwrap();
             let bridge = HostControl::new(owner.clone()).unwrap();
+            let mut manager = TerminalManager::empty(80, 24);
+            manager.set_pane_token_policy(policy, Some(bridge.capability_store()));
+            let runtime = SessionRuntime::new(manager, None, (80, 24)).unwrap();
+            let host = HostState::new(runtime, owner.clone(), [80, 24]).unwrap();
             let token = read_auth_token(bridge.server.token_path()).unwrap();
             Self {
                 host,
@@ -1594,5 +1604,156 @@ mod tests {
             fixture.send_with_token(&token, send_text("no-shift\n", Some(pane_b), false)),
             ControlResponse::Error { code, .. } if code == SCOPE_DENIED
         ));
+    }
+
+    /// ADR 0032 Slice 2: when `scoped_pane_tokens` is enabled, each newly
+    /// spawned pane automatically receives a pane-scoped `ULTTY_AUTH_TOKEN`
+    /// that can inspect/drive only its own pane and is revoked when closed.
+    #[test]
+    fn test_host_auto_injects_pane_scoped_token_and_revokes_on_close() {
+        use crate::config::PaneTokenPolicy;
+        use crate::control::auth::{CAPABILITY_TOKEN_PREFIX, SCOPE_DENIED};
+        use ultty_protocol::control::{PaneState, PaneStatus};
+
+        const DUMP_TOKEN: &str = "printf '%s\\n' \"$ULTTY_AUTH_TOKEN\" > \"$1\"; sleep 30";
+
+        let dir = tempfile::tempdir().unwrap();
+        let tok_a_path = dir.path().join("tok_a");
+        let tok_b_path = dir.path().join("tok_b");
+        let mut fixture = Fixture::with_pane_policy(PaneTokenPolicy::ReadInput);
+
+        let pane_a = fixture.open(Path::new("/bin/sh"), DUMP_TOKEN, &[&tok_a_path]);
+        let pane_b = fixture.open(Path::new("/bin/sh"), DUMP_TOKEN, &[&tok_b_path]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let tok_a = loop {
+            if let Ok(text) = std::fs::read_to_string(&tok_a_path) {
+                let trimmed = text.trim().to_string();
+                if trimmed.starts_with(CAPABILITY_TOKEN_PREFIX) {
+                    break trimmed;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pane A never wrote ULTTY_AUTH_TOKEN"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let tok_b = loop {
+            if let Ok(text) = std::fs::read_to_string(&tok_b_path) {
+                let trimmed = text.trim().to_string();
+                if trimmed.starts_with(CAPABILITY_TOKEN_PREFIX) {
+                    break trimmed;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "pane B never wrote ULTTY_AUTH_TOKEN"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_ne!(tok_a, tok_b);
+
+        let ControlResponse::Data(ControlData::Panes { panes }) =
+            fixture.send_with_token(&tok_a, ControlRequest::ListPanes)
+        else {
+            panic!("pane A list_panes failed");
+        };
+        assert_eq!(panes.iter().map(|p| p.id).collect::<Vec<_>>(), vec![pane_a]);
+
+        assert_eq!(
+            fixture.send_with_token(
+                &tok_a,
+                ControlRequest::SetPaneStatus {
+                    target: Some(pane_a),
+                    status: Some(PaneStatus {
+                        state: PaneState::Working,
+                        label: "building".into(),
+                        progress: None,
+                        attention: false,
+                    }),
+                },
+            ),
+            ControlResponse::Ok
+        );
+
+        assert!(matches!(
+            fixture.send_with_token(&tok_a, send_text("nope\n", Some(pane_b), false)),
+            ControlResponse::Error { code, .. } if code == SCOPE_DENIED
+        ));
+        assert!(matches!(
+            fixture.send_with_token(&tok_a, ControlRequest::ListTokens),
+            ControlResponse::Error { code, .. } if code == SCOPE_DENIED
+        ));
+
+        let ControlResponse::Data(ControlData::Panes { panes: all_panes }) =
+            fixture.send(ControlRequest::ListPanes)
+        else {
+            panic!("master list_panes failed");
+        };
+        let tab_a = all_panes.iter().find(|p| p.id == pane_a).unwrap().tab_index;
+        assert_eq!(
+            fixture.send(ControlRequest::CloseTab { index: Some(tab_a) }),
+            ControlResponse::Ok
+        );
+        assert!(matches!(
+            fixture.send_with_token(&tok_a, ControlRequest::ListPanes),
+            ControlResponse::Error { code: 403, .. }
+        ));
+        assert!(matches!(
+            fixture.send_with_token(&tok_b, ControlRequest::ListPanes),
+            ControlResponse::Data(ControlData::Panes { .. })
+        ));
+    }
+
+    /// ADR 0032 Slice 3: input to an `ssh` pane whose live OSC title indicates
+    /// a remote multiplexer (`tmux`) is refused with `MULTIPLEXER_TARGET`
+    /// unless `through_multiplexer: true` is set.
+    #[test]
+    fn test_host_refuses_input_to_remote_multiplexer_over_ssh_unless_asked() {
+        const SSH_TMUX_TITLE: &str = "printf '\\033]2;work - tmux\\007'; cat >> \"$1\"";
+
+        let dir = tempfile::tempdir().unwrap();
+        let sink = dir.path().join("ssh.sink");
+        let mut fixture = Fixture::new();
+        let pane = fixture.open(&shell_named(dir.path(), "ssh"), SSH_TMUX_TITLE, &[&sink]);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let _ = fixture.host.step(Instant::now(), false);
+            if let ControlResponse::Data(ControlData::Panes { panes }) =
+                fixture.send(ControlRequest::ListPanes)
+            {
+                if panes
+                    .iter()
+                    .any(|p| p.id == pane && p.title == "work - tmux")
+                {
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "pane never received OSC title");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let response = fixture.send(send_text("blocked\n", Some(pane), false));
+        let ControlResponse::Error { code, message } = response else {
+            panic!("remote tmux over ssh was not refused: {response:?}");
+        };
+        assert_eq!(
+            code,
+            crate::control::common::MULTIPLEXER_TARGET,
+            "{message}"
+        );
+        assert!(
+            message.contains("remote tmux session (via ssh)")
+                && message.contains("--through-multiplexer"),
+            "{message}"
+        );
+
+        assert_eq!(
+            fixture.send(send_text("allowed\n", Some(pane), true)),
+            ControlResponse::Ok
+        );
+        fixture.await_sink(&sink, "allowed\n");
     }
 }

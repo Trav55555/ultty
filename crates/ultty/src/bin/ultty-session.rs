@@ -61,19 +61,14 @@ fn main() -> anyhow::Result<()> {
         }
         Some("host") => {
             let session = args.next().ok_or_else(|| {
-                anyhow::anyhow!("usage: ultty-session host NAME [-e PROGRAM ARGS...]")
+                anyhow::anyhow!(
+                    "usage: ultty-session host NAME [--scoped-pane-tokens off|read|read-input] [-e PROGRAM ARGS...]"
+                )
             })?;
             let remaining: Vec<_> = args.collect();
-            let (program, arguments) = if remaining.is_empty() {
-                (
-                    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
-                    Vec::new(),
-                )
-            } else if remaining.len() >= 2 && remaining[0] == "-e" {
-                (remaining[1].clone(), remaining[2..].to_vec())
-            } else {
-                anyhow::bail!("usage: ultty-session host NAME [-e PROGRAM ARGS...]");
-            };
+            let (scoped_override, program, arguments) = parse_host_args(&remaining)?;
+            let scoped_policy = scoped_override
+                .unwrap_or_else(|| ultty::config::Config::load().behavior.scoped_pane_tokens);
             let shutdown = Arc::new(AtomicBool::new(false));
             let signal_flag = Arc::clone(&shutdown);
             if let Err(error) = ultty::platform::shutdown::on_shutdown_signal(move || {
@@ -91,8 +86,9 @@ fn main() -> anyhow::Result<()> {
             let directory = NativeDirectory(base.join(format!("un-{}", &owner.epoch[..16])));
             ensure_private_dir(&directory.0)?;
             let protocol = ProtocolServer::new(&directory.0)?;
-            let runtime =
-                SessionRuntime::new(TerminalManager::empty(80, 24), Some(protocol), (80, 24))?;
+            let mut manager = TerminalManager::empty(80, 24);
+            manager.set_pane_token_policy(scoped_policy, Some(control.capability_store()));
+            let runtime = SessionRuntime::new(manager, Some(protocol), (80, 24))?;
             let mut host = HostState::new(runtime, owner, [80, 24])?;
             match host.execute(&Command::Spawn {
                 program,
@@ -111,7 +107,7 @@ fn main() -> anyhow::Result<()> {
 
 const USAGE: &str = "usage:
   ultty-session --version
-  ultty-session host NAME [-e PROGRAM ARGS...]
+  ultty-session host NAME [--scoped-pane-tokens off|read|read-input] [-e PROGRAM ARGS...]
   ultty-session grant NAME --caps read,input,spawn,layout --ttl SECONDS --out FILE
   ultty-session revoke NAME GRANT_ID
   ultty-session stop NAME
@@ -123,6 +119,41 @@ const USAGE: &str = "usage:
   ultty-session diagnostics [--ssh HOST] [--tailscale]
   ultty-session attach-stdio
   ultty-session grant-stdio";
+
+fn parse_host_args(
+    args: &[String],
+) -> anyhow::Result<(Option<ultty::config::PaneTokenPolicy>, String, Vec<String>)> {
+    let mut index = 0;
+    let mut scoped_policy = None;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--scoped-pane-tokens" => {
+                if scoped_policy.is_some() {
+                    anyhow::bail!("duplicate argument --scoped-pane-tokens");
+                }
+                let raw = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--scoped-pane-tokens requires a value"))?;
+                scoped_policy = Some(raw.parse().map_err(anyhow::Error::msg)?);
+                index += 2;
+            }
+            "-e" => {
+                let program = args
+                    .get(index + 1)
+                    .ok_or_else(|| anyhow::anyhow!("-e requires a program"))?
+                    .clone();
+                return Ok((scoped_policy, program, args[index + 2..].to_vec()));
+            }
+            _ => {
+                anyhow::bail!(
+                    "usage: ultty-session host NAME [--scoped-pane-tokens off|read|read-input] [-e PROGRAM ARGS...]"
+                );
+            }
+        }
+    }
+    let program = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
+    Ok((scoped_policy, program, Vec::new()))
+}
 
 fn flags(
     args: &[String],

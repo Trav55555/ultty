@@ -884,12 +884,13 @@ impl App {
             server.set_viewport(f32::from(cols), f32::from(rows));
         }
         let control_server = Self::start_control_server();
+        let pane_capabilities = control_server.as_ref().map(ControlServer::capability_store);
 
         let mut terminal_manager = Self::create_terminal_manager_with_session(
             &config,
-            cols,
-            rows,
+            (cols, rows),
             &mut protocol_server,
+            pane_capabilities,
             startup_command,
             options
                 .working_dir
@@ -1951,9 +1952,9 @@ impl App {
         let session = Self::load_startup_session(config, startup_command)?;
         Self::create_terminal_manager_with_session(
             config,
-            cols,
-            rows,
+            (cols, rows),
             protocol_server,
+            None,
             startup_command,
             None,
             session.as_ref(),
@@ -1962,24 +1963,27 @@ impl App {
 
     fn create_terminal_manager_with_session(
         config: &Config,
-        cols: u16,
-        rows: u16,
+        size: (u16, u16),
         protocol_server: &mut Option<ProtocolServer>,
+        pane_capabilities: Option<ultty::control::auth::SharedCapabilityStore>,
         startup_command: Option<&StartupCommand>,
         working_dir: Option<&str>,
         restored_session: Option<&ultty::session::SessionData>,
     ) -> Result<TerminalManager> {
+        let (cols, rows) = size;
+        let pane_policy = config.behavior.scoped_pane_tokens;
         if let Some(command) = startup_command {
             return match command {
-                StartupCommand::Exec { program, args } => TerminalManager::with_command_tab_in_dir(
-                    cols,
-                    rows,
-                    program,
-                    args,
-                    working_dir,
-                    &mut |tab_id| tab_shell_env(protocol_server, &config.terminal, tab_id),
-                )
-                .map_err(|e| anyhow::anyhow!("Failed to start '{}': {}", program, e)),
+                StartupCommand::Exec { program, args } => {
+                    let mut manager = TerminalManager::empty(cols, rows);
+                    manager.set_pane_token_policy(pane_policy, pane_capabilities);
+                    manager
+                        .create_tab_with_command(program, args, working_dir, None, &mut |tab_id| {
+                            tab_shell_env(protocol_server, &config.terminal, tab_id)
+                        })
+                        .map_err(|e| anyhow::anyhow!("Failed to start '{}': {}", program, e))?;
+                    Ok(manager)
+                }
                 StartupCommand::Profile(name) => {
                     let profile = config
                         .profiles
@@ -1988,11 +1992,11 @@ impl App {
                         .ok_or_else(|| anyhow::anyhow!("Unknown launch profile '{name}'"))?;
                     Self::create_manager_from_profile(
                         profile,
-                        &config.terminal,
-                        cols,
-                        rows,
+                        config,
+                        size,
                         working_dir,
                         protocol_server,
+                        pane_capabilities,
                     )
                 }
                 StartupCommand::Workspace(name) => {
@@ -2006,10 +2010,10 @@ impl App {
                     };
                     Self::create_manager_from_session(
                         session,
-                        &config.terminal,
-                        cols,
-                        rows,
+                        config,
+                        size,
                         protocol_server,
+                        pane_capabilities,
                     )
                 }
             };
@@ -2023,10 +2027,10 @@ impl App {
             );
             match Self::create_manager_from_session(
                 session,
-                &config.terminal,
-                cols,
-                rows,
+                config,
+                size,
                 protocol_server,
+                pane_capabilities.clone(),
             ) {
                 Ok(manager) => return Ok(manager),
                 Err(e) => {
@@ -2041,11 +2045,11 @@ impl App {
                 tracing::info!("Using launch profile: {}", profile_name);
                 return Self::create_manager_from_profile(
                     profile,
-                    &config.terminal,
-                    cols,
-                    rows,
+                    config,
+                    size,
                     working_dir,
                     protocol_server,
+                    pane_capabilities,
                 );
             } else {
                 tracing::warn!(
@@ -2055,38 +2059,46 @@ impl App {
             }
         }
 
-        // No profile configured, use default shell
-        TerminalManager::with_tab_env_in_dir(cols, rows, working_dir, &mut |tab_id| {
-            tab_shell_env(protocol_server, &config.terminal, tab_id)
-        })
-        .map_err(|e| anyhow::anyhow!("Failed to create terminal manager: {}", e))
+        let mut manager = TerminalManager::empty(cols, rows);
+        manager.set_pane_token_policy(pane_policy, pane_capabilities);
+        manager
+            .create_tab_in_window_with_dir(
+                ultty::terminal_manager::WindowKey::PRIMARY,
+                working_dir,
+                &mut |tab_id| tab_shell_env(protocol_server, &config.terminal, tab_id),
+            )
+            .map_err(|e| anyhow::anyhow!("Failed to create terminal manager: {}", e))?;
+        Ok(manager)
     }
 
     /// Create terminal manager from a launch profile.
     fn create_manager_from_profile(
         profile: &ultty::config::LaunchProfile,
-        terminal: &TerminalConfig,
-        cols: u16,
-        rows: u16,
+        config: &Config,
+        (cols, rows): (u16, u16),
         default_working_dir: Option<&str>,
         protocol_server: &mut Option<ProtocolServer>,
+        pane_capabilities: Option<ultty::control::auth::SharedCapabilityStore>,
     ) -> Result<TerminalManager> {
+        let terminal = &config.terminal;
         // Validate the complete profile before spawning any process.
         for tab in &profile.tabs {
             for pane in &tab.panes {
                 profile_split_direction(pane.split.as_deref())?;
             }
         }
-        if profile.tabs.is_empty() {
-            return TerminalManager::with_tab_env_in_dir(
-                cols,
-                rows,
-                default_working_dir,
-                &mut |tab_id| tab_shell_env(protocol_server, terminal, tab_id),
-            )
-            .map_err(|e| anyhow::anyhow!("Failed to create terminal manager: {}", e));
-        }
         let mut manager = TerminalManager::empty(cols, rows);
+        manager.set_pane_token_policy(config.behavior.scoped_pane_tokens, pane_capabilities);
+        if profile.tabs.is_empty() {
+            manager
+                .create_tab_in_window_with_dir(
+                    ultty::terminal_manager::WindowKey::PRIMARY,
+                    default_working_dir,
+                    &mut |tab_id| tab_shell_env(protocol_server, terminal, tab_id),
+                )
+                .map_err(|e| anyhow::anyhow!("Failed to create terminal manager: {}", e))?;
+            return Ok(manager);
+        }
         {
             // Get default shell for tabs without explicit command
             let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
@@ -2144,14 +2156,19 @@ impl App {
     /// Create terminal manager from a saved session.
     fn create_manager_from_session(
         session: &ultty::session::SessionData,
-        terminal: &TerminalConfig,
-        cols: u16,
-        rows: u16,
+        config: &Config,
+        (cols, rows): (u16, u16),
         protocol_server: &mut Option<ProtocolServer>,
+        pane_capabilities: Option<ultty::control::auth::SharedCapabilityStore>,
     ) -> Result<TerminalManager> {
-        TerminalManager::from_session(session, cols, rows, &mut |tab_id| {
-            tab_shell_env(protocol_server, terminal, tab_id)
-        })
+        TerminalManager::from_session_with_pane_tokens(
+            session,
+            cols,
+            rows,
+            &mut |tab_id| tab_shell_env(protocol_server, &config.terminal, tab_id),
+            config.behavior.scoped_pane_tokens,
+            pane_capabilities,
+        )
         .map_err(|e| anyhow::anyhow!("Failed to restore session: {}", e))
     }
 
@@ -3498,7 +3515,7 @@ mod tests {
 
     #[test]
     fn test_profile_validation_precedes_spawning_and_restoration() {
-        use ultty::config::{Config, LaunchProfile, PaneConfig, TabConfig, TerminalConfig};
+        use ultty::config::{Config, LaunchProfile, PaneConfig, TabConfig};
 
         let mut config = Config::default();
         config.behavior.restore_session = true;
@@ -3522,11 +3539,11 @@ mod tests {
         };
         let result = super::App::create_manager_from_profile(
             &profile,
-            &TerminalConfig::default(),
-            80,
-            24,
+            &Config::default(),
+            (80, 24),
             None,
             &mut None,
+            None,
         );
         assert!(result
             .err()

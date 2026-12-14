@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ultty_protocol::control::{ControlPermission, ControlScope, TokenGrantInfo};
@@ -47,6 +48,7 @@ pub struct CapabilityGrant {
     token: String,
     expires_at: Option<Instant>,
     revoked: bool,
+    auto_pane: Option<u64>,
 }
 
 impl CapabilityGrant {
@@ -151,10 +153,47 @@ impl CapabilityStore {
             token: token.clone(),
             expires_at: ttl.map(|duration| now + duration),
             revoked: false,
+            auto_pane: None,
         };
         let info = grant.info(now);
         self.grants.insert(id, grant);
         Ok((info, token))
+    }
+
+    /// Issue a pane-scoped grant automatically bound to `pane`'s lifetime
+    /// (ADR 0032 Slice 2).
+    pub fn issue_auto_pane(
+        &mut self,
+        pane: u64,
+        permissions: Vec<ControlPermission>,
+        now: Instant,
+    ) -> Result<(TokenGrantInfo, String), String> {
+        let (info, token) = self.issue(
+            ControlScope::Pane { pane },
+            None,
+            permissions,
+            Some(format!("pane:{pane}")),
+            None,
+            now,
+        )?;
+        if let Some(grant) = self.grants.get_mut(&info.id) {
+            grant.auto_pane = Some(pane);
+        }
+        Ok((info, token))
+    }
+
+    /// Revoke all auto-issued grants belonging to `pane`, returning their IDs.
+    pub fn revoke_auto_pane(&mut self, pane: u64) -> Vec<u64> {
+        let ids: Vec<u64> = self
+            .grants
+            .values()
+            .filter(|grant| grant.auto_pane == Some(pane))
+            .map(|grant| grant.id)
+            .collect();
+        for &id in &ids {
+            self.revoke(id);
+        }
+        ids
     }
 
     /// Immediately revoke grant `id`. Returns `true` if a live grant was revoked.
@@ -201,6 +240,89 @@ impl CapabilityStore {
 
     fn prune_inactive(&mut self, now: Instant) {
         self.grants.retain(|_, grant| grant.is_active(now));
+    }
+}
+
+/// Thread-safe handle to a [`ControlServer`]'s capability store so pane
+/// spawners can issue and revoke per-pane `ULTTY_AUTH_TOKEN` grants (ADR 0032 Slice 2).
+#[derive(Debug, Clone, Default)]
+pub struct SharedCapabilityStore {
+    inner: Arc<Mutex<CapabilityStore>>,
+}
+
+impl SharedCapabilityStore {
+    /// Create an empty shared capability store.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Issue a new scoped capability grant.
+    pub fn issue(
+        &self,
+        scope: ControlScope,
+        resolved_tab_id: Option<usize>,
+        permissions: Vec<ControlPermission>,
+        label: Option<String>,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) -> Result<(TokenGrantInfo, String), String> {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .issue(scope, resolved_tab_id, permissions, label, ttl, now)
+    }
+
+    /// Issue an auto-managed pane-scoped grant bound to `pane`'s lifetime.
+    pub fn issue_auto_pane(
+        &self,
+        pane: u64,
+        permissions: Vec<ControlPermission>,
+    ) -> Result<(TokenGrantInfo, String), String> {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .issue_auto_pane(pane, permissions, Instant::now())
+    }
+
+    /// Revoke grant `id`.
+    pub fn revoke(&self, id: u64) -> bool {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .revoke(id)
+    }
+
+    /// Revoke all auto-managed grants for `pane`.
+    pub fn revoke_auto_pane(&self, pane: u64) -> Vec<u64> {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .revoke_auto_pane(pane)
+    }
+
+    /// Match a presented capability secret in constant time.
+    pub fn match_token(&self, presented: &str, now: Instant) -> Option<u64> {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .match_token(presented, now)
+    }
+
+    /// Return a cloned snapshot of an active grant by ID.
+    pub fn active_grant(&self, id: u64, now: Instant) -> Option<CapabilityGrant> {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .active_grant(id, now)
+            .cloned()
+    }
+
+    /// List all currently active grants without secret tokens.
+    pub fn list(&self, now: Instant) -> Vec<TokenGrantInfo> {
+        self.inner
+            .lock()
+            .expect("capability store mutex poisoned")
+            .list(now)
     }
 }
 

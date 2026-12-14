@@ -622,6 +622,12 @@ impl EventLoop {
         self.foreground_process_name().or_else(|| self.shell_name())
     }
 
+    /// Best-effort command-line arguments of the program input to this pane
+    /// reaches, used for remote multiplexer detection hints (ADR 0032 Slice 3).
+    pub fn input_recipient_cmdline(&self) -> Option<Vec<String>> {
+        foreground_process_cmdline(self.child.pty_fd(), self.child_pid())
+    }
+
     #[cfg(target_os = "linux")]
     fn shell_name(&self) -> Option<String> {
         read_proc_stat(i32::try_from(self.child_pid()).ok()?).map(|stat| stat.name)
@@ -1462,8 +1468,7 @@ fn parse_into(state: &mut State, parser: &mut AnsiParser, data: &[u8]) {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn foreground_process_name(pty_fd: RawFd) -> Option<String> {
-    // SAFETY: `pty_fd` is an open PTY master file descriptor owned by the child
-    // wrapper. `tcgetpgrp` only queries kernel metadata for that terminal.
+    // SAFETY: `pty_fd` is an open PTY master fd owned by the child wrapper; `tcgetpgrp` only queries terminal metadata.
     let pgrp = unsafe { nix::libc::tcgetpgrp(pty_fd) };
     if pgrp <= 0 {
         return None;
@@ -1475,6 +1480,52 @@ fn foreground_process_name(pty_fd: RawFd) -> Option<String> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn foreground_process_name(_pty_fd: RawFd) -> Option<String> {
     None
+}
+
+#[cfg(target_os = "linux")]
+fn foreground_process_cmdline(pty_fd: RawFd, fallback_pid: u32) -> Option<Vec<String>> {
+    use std::io::Read;
+
+    // SAFETY: `pty_fd` is an open PTY master fd owned by the child wrapper; `tcgetpgrp` only queries terminal metadata.
+    let pgrp = unsafe { nix::libc::tcgetpgrp(pty_fd) };
+    let pid = if pgrp > 0 {
+        process_pid_for_group(pgrp).unwrap_or(fallback_pid as i32)
+    } else {
+        fallback_pid as i32
+    };
+    if pid <= 0 {
+        return None;
+    }
+    let mut raw = Vec::new();
+    fs::File::open(format!("/proc/{pid}/cmdline"))
+        .ok()?
+        .take(4096)
+        .read_to_end(&mut raw)
+        .ok()?;
+    let args: Vec<String> = raw
+        .split(|&byte| byte == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect();
+    (!args.is_empty()).then_some(args)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn foreground_process_cmdline(_pty_fd: RawFd, _fallback_pid: u32) -> Option<Vec<String>> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn process_pid_for_group(pgrp: i32) -> Option<i32> {
+    if let Some(leader) = read_proc_stat(pgrp) {
+        if leader.pgrp == pgrp && !is_shell_process(&leader.name) {
+            return Some(leader.pid);
+        }
+    }
+    group_members(pgrp)
+        .into_iter()
+        .find(|process| !is_shell_process(&process.name))
+        .map(|process| process.pid)
 }
 
 #[cfg(target_os = "linux")]
@@ -1520,8 +1571,7 @@ fn child_working_directory(pid: u32) -> Option<String> {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn foreground_working_directory(pty_fd: RawFd) -> Option<String> {
-    // SAFETY: `pty_fd` is an open PTY master file descriptor owned by the child
-    // wrapper. `tcgetpgrp` only queries kernel metadata for that terminal.
+    // SAFETY: `pty_fd` is an open PTY master fd owned by the child wrapper; `tcgetpgrp` only queries terminal metadata.
     let pgrp = unsafe { nix::libc::tcgetpgrp(pty_fd) };
     if pgrp <= 0 {
         return None;
