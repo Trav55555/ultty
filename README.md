@@ -67,17 +67,19 @@ ultty -e nvim -u NONE notes.txt
 
 The tab closes when the program exits, like any other tab. A window opened with `-e` does not restore or save the session, so your saved tabs stay as they were. Launchers that follow the xdg-terminal-exec convention (`dist/ultty.desktop` sets `X-TerminalArgExec=-e`) open programs this way.
 
-Platform status: Ultty is Unix-first. Release builds exist for Linux x86_64 only. Building from source on macOS is expected to work, but there are no macOS release builds and CI does not test macOS. Windows support is future work that requires a native transport and PTY platform boundary.
+Platform status: Ultty is Unix-first. Tagged release builds exist for Linux x86_64 only. GitHub Actions (`macOS CI`) builds, tests, and uploads an Apple Silicon (`aarch64-apple-darwin`) tarball on pushes to `main`; see [Remote macOS workflow](docs/macos-remote-workflow.md) for install steps. Windows support is future work that requires a native transport and PTY platform boundary.
 
 Linux desktop packages install `dist/ultty.desktop` and the Ultty app icon from the hicolor icon set. Brand asset usage is documented in [docs/brand.md](docs/brand.md).
 
 ### Keep a session running after closing its window
 
-`ultty-session host work` starts a persistent owner. Open a viewer with
-`ultty --attach work`, or use `--observe` for read-only access. SSH attachment
-uses a separately granted credential and an installed remote helper. See
-[persistent sessions](docs/SESSION_ATTACHMENT.md) for builds, authority,
-limits, and detach/reconnect behavior. This mode is available from source.
+`ultty-session host work` starts a persistent owner. Open a local viewer with
+`ultty --attach work`, attach over SSH or Tailscale from macOS or Linux with
+`ultty --attach work --ssh <host> --grant-via-ssh`, or add `--observe` for
+read-only access. See [Remote macOS workflow](docs/macos-remote-workflow.md) for
+the end-to-end Apple Silicon + Linux host + agent fleet setup, and
+[persistent sessions](docs/SESSION_ATTACHMENT.md) for authority, grants, limits,
+and reconnect behavior.
 
 ### Installing a release build
 
@@ -362,6 +364,9 @@ examples/           Nine workspace example apps: hello-native, counter-app,
 - [Contributing](CONTRIBUTING.md) — Toolchain, checks, and pull request expectations
 - [Getting Started](docs/GETTING_STARTED.md) — Installation and first app
 - [Configuration](docs/configuration.md) — `TERM`, scrollback, exit, clipboard, paste, and link settings
+- [Remote macOS workflow](docs/macos-remote-workflow.md) — Apple Silicon install, Linux `ultty-session` host, SSH/Tailscale attach, and agent fleet setup
+- [Persistent terminal sessions](docs/SESSION_ATTACHMENT.md) — `ultty-session` authority, scoped grants, SSH transport, and reconnect semantics
+- [Agent status hooks & fleet console](docs/agent-hooks.md) — Claude Code / CLI status hooks and `agent-console fleet`
 - [Drive Ultty from an agent](docs/agents.md) — MCP, shell integration, panes, waits, last command, events
 - [Test your TUI with ulttyctl](docs/testing-tuis.md) — End-to-end tests that press keys and read the screen
 - [Inline cards](docs/inline-cards.md) — Native cards in a command-line program's scrollback, ANSI text elsewhere
