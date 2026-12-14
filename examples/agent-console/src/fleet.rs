@@ -12,7 +12,7 @@ use std::thread;
 use std::time::Duration;
 
 use serde::Deserialize;
-use ulttui::event::{Event, Key};
+use ulttui::event::{Event, Key, MouseEventKind};
 use ulttui::prelude::*;
 
 /// CLI options for `agent-console fleet`.
@@ -375,6 +375,7 @@ impl ControlBridge {
 enum FleetMessage {
     MoveUp,
     MoveDown,
+    SelectOrJump(u64),
     Jump,
     Refresh,
     StartReply,
@@ -482,6 +483,20 @@ impl Application for FleetApp {
                 }
                 Cmd::none()
             }
+            FleetMessage::SelectOrJump(pane_id) => {
+                if let Some(pos) = self.panes.iter().position(|pane| pane.id == pane_id) {
+                    if self.selected == pos {
+                        match self.bridge.focus_pane(pane_id) {
+                            Ok(()) => self.feedback = format!("focused pane #{pane_id}"),
+                            Err(error) => self.feedback = format!("focus failed: {error}"),
+                        }
+                    } else {
+                        self.selected = pos;
+                        self.refresh_preview();
+                    }
+                }
+                Cmd::none()
+            }
             FleetMessage::Jump => {
                 if let Some(pane) = self.selected_pane().cloned() {
                     match self.bridge.focus_pane(pane.id) {
@@ -548,41 +563,73 @@ impl Application for FleetApp {
     }
 
     fn on_event(&mut self, event: &Event) -> Option<FleetMessage> {
-        let Event::Key(key_event) = event else {
-            return None;
-        };
-        if key_event.modifiers.ctrl && key_event.key == Key::Char('c') {
-            return Some(FleetMessage::Quit);
-        }
-        if self.composing {
-            return match key_event.key {
-                Key::Escape => Some(FleetMessage::CancelReply),
-                Key::Enter => Some(FleetMessage::SubmitReply),
-                Key::Backspace => Some(FleetMessage::ReplyBackspace),
-                Key::Char(ch) if !key_event.modifiers.ctrl && !key_event.modifiers.alt => {
-                    Some(FleetMessage::ReplyChar(ch))
+        match event {
+            Event::Click { id } if !self.composing => {
+                if let Some(raw) = id.strip_prefix("fleet-pane-") {
+                    return raw.parse::<u64>().ok().map(FleetMessage::SelectOrJump);
                 }
+                match id.as_str() {
+                    "fleet-focus" => Some(FleetMessage::Jump),
+                    "fleet-reply" => Some(FleetMessage::StartReply),
+                    "fleet-refresh" => Some(FleetMessage::Refresh),
+                    _ => None,
+                }
+            }
+            Event::Mouse(mouse) if !self.composing => match mouse.kind {
+                MouseEventKind::ScrollUp => Some(FleetMessage::MoveUp),
+                MouseEventKind::ScrollDown => Some(FleetMessage::MoveDown),
                 _ => None,
-            };
-        }
-        match key_event.key {
-            Key::Char('q') => Some(FleetMessage::Quit),
-            Key::Char('k') | Key::Up => Some(FleetMessage::MoveUp),
-            Key::Char('j') | Key::Down => Some(FleetMessage::MoveDown),
-            Key::Enter => Some(FleetMessage::Jump),
-            Key::Char('i') => Some(FleetMessage::StartReply),
-            Key::Char('r') => Some(FleetMessage::Refresh),
+            },
+            Event::Key(key_event) => {
+                if key_event.modifiers.ctrl && key_event.key == Key::Char('c') {
+                    return Some(FleetMessage::Quit);
+                }
+                if self.composing {
+                    return match key_event.key {
+                        Key::Escape => Some(FleetMessage::CancelReply),
+                        Key::Enter => Some(FleetMessage::SubmitReply),
+                        Key::Backspace => Some(FleetMessage::ReplyBackspace),
+                        Key::Char(ch) if !key_event.modifiers.ctrl && !key_event.modifiers.alt => {
+                            Some(FleetMessage::ReplyChar(ch))
+                        }
+                        _ => None,
+                    };
+                }
+                match key_event.key {
+                    Key::Char('q') => Some(FleetMessage::Quit),
+                    Key::Char('k') | Key::Up => Some(FleetMessage::MoveUp),
+                    Key::Char('j') | Key::Down => Some(FleetMessage::MoveDown),
+                    Key::Enter => Some(FleetMessage::Jump),
+                    Key::Char('i') => Some(FleetMessage::StartReply),
+                    Key::Char('r') => Some(FleetMessage::Refresh),
+                    _ => None,
+                }
+            }
             _ => None,
         }
     }
 
     fn view(&self) -> impl View {
         let (attention, working, done, total) = summary_counts(&self.panes);
-        let items: Vec<String> = if self.panes.is_empty() {
-            vec!["(no panes found)".to_string()]
+        let mut rail = Column::new().width(Dimension::Percent(40.0));
+        if self.panes.is_empty() {
+            rail = rail.child(Muted::new("(no panes found)"));
         } else {
-            self.panes.iter().map(FleetPane::format_row).collect()
-        };
+            for (index, pane) in self.panes.iter().enumerate() {
+                let mut button =
+                    Button::new(pane.format_row()).id(format!("fleet-pane-{}", pane.id));
+                if index == self.selected {
+                    button = button.primary();
+                } else if pane
+                    .status
+                    .as_ref()
+                    .is_some_and(|status| status.state == FleetState::Error)
+                {
+                    button = button.danger();
+                }
+                rail = rail.child(button);
+            }
+        }
 
         let detail_header = self.selected_pane().map_or_else(
             || "No pane selected".to_string(),
@@ -607,7 +654,7 @@ impl Application for FleetApp {
             )
         } else {
             format!(
-                "j/k navigate · Enter focus · i reply · r refresh · q quit   |   {}",
+                "click / j/k navigate · click again / Enter focus · i reply · r refresh · q quit   |   {}",
                 self.feedback
             )
         };
@@ -624,20 +671,20 @@ impl Application for FleetApp {
             )
             .child(Divider::horizontal())
             .child(
-                Row::new()
-                    .flex_grow(1.0)
-                    .child(
-                        Column::new()
-                            .width(Dimension::Percent(40.0))
-                            .child(List::new().items(items).selected(self.selected)),
-                    )
-                    .child(
-                        Column::new()
-                            .flex_grow(1.0)
-                            .padding(1.0)
-                            .child(Title::new(detail_header))
-                            .child(Text::new(self.preview.clone())),
-                    ),
+                Row::new().flex_grow(1.0).child(rail).child(
+                    Column::new()
+                        .flex_grow(1.0)
+                        .padding(1.0)
+                        .child(Title::new(detail_header))
+                        .child(
+                            Row::new()
+                                .gap(1.0)
+                                .child(Button::new("Focus [Enter]").id("fleet-focus").primary())
+                                .child(Button::new("Reply [i]").id("fleet-reply"))
+                                .child(Button::new("Refresh [r]").id("fleet-refresh")),
+                        )
+                        .child(Text::new(self.preview.clone())),
+                ),
             )
             .child(Divider::horizontal())
             .child(Muted::new(footer))
@@ -695,5 +742,61 @@ mod tests {
             status: None,
         };
         assert_eq!(pane.display_name(), "tui-terminal");
+    }
+
+    #[test]
+    fn test_click_and_scroll_events_map_to_fleet_messages() {
+        let mut app = FleetApp {
+            bridge: ControlBridge {
+                ulttyctl: "ulttyctl".to_string(),
+                pid: None,
+            },
+            interval: Duration::from_secs(2),
+            dirty: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(true)),
+            panes: Vec::new(),
+            selected: 0,
+            preview: String::new(),
+            feedback: String::new(),
+            composing: false,
+            draft: String::new(),
+        };
+
+        assert!(matches!(
+            app.on_event(&Event::Click {
+                id: "fleet-pane-42".to_string(),
+            }),
+            Some(FleetMessage::SelectOrJump(42))
+        ));
+        assert!(matches!(
+            app.on_event(&Event::Click {
+                id: "fleet-focus".to_string(),
+            }),
+            Some(FleetMessage::Jump)
+        ));
+        assert!(matches!(
+            app.on_event(&Event::Click {
+                id: "fleet-reply".to_string(),
+            }),
+            Some(FleetMessage::StartReply)
+        ));
+        assert!(matches!(
+            app.on_event(&Event::Mouse(ulttui::event::MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                x: 2,
+                y: 3,
+                modifiers: ulttui::event::Modifiers::default(),
+            })),
+            Some(FleetMessage::MoveDown)
+        ));
+        assert!(matches!(
+            app.on_event(&Event::Mouse(ulttui::event::MouseEvent {
+                kind: MouseEventKind::ScrollUp,
+                x: 2,
+                y: 3,
+                modifiers: ulttui::event::Modifiers::default(),
+            })),
+            Some(FleetMessage::MoveUp)
+        ));
     }
 }

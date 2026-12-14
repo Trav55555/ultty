@@ -598,9 +598,7 @@ impl NativeBackend {
                     });
                 }
                 TerminalMessage::Input(input) => {
-                    if let Some(event) = self.convert_input_event(input) {
-                        self.pending_events.push_back(event);
-                    }
+                    self.enqueue_input_event(input);
                 }
                 TerminalMessage::Focus(focus) => {
                     if focus.focused {
@@ -651,7 +649,51 @@ impl NativeBackend {
         Ok(())
     }
 
+    fn viewport_coords(&self, region_id: RegionId, local_x: f32, local_y: f32) -> (u16, u16) {
+        let (ox, oy) = self
+            .region_layouts
+            .get(&region_id)
+            .map_or((0.0, 0.0), |layout| (layout.x, layout.y));
+        let x = (ox + local_x).max(0.0).min(f32::from(u16::MAX)) as u16;
+        let y = (oy + local_y).max(0.0).min(f32::from(u16::MAX)) as u16;
+        (x, y)
+    }
+
+    fn click_target_id(&self, region_id: RegionId) -> Option<String> {
+        let mut current = region_id;
+        for _ in 0..=self.retained.regions.len() {
+            let snapshot = self.retained.regions.get(&current)?;
+            if let Some(widget) = &snapshot.widget {
+                return Some(widget.id.clone());
+            }
+            if let Some(key) = &snapshot.key {
+                return Some(key.clone());
+            }
+            if snapshot.parent == current || snapshot.parent == self.root_region {
+                return None;
+            }
+            current = snapshot.parent;
+        }
+        None
+    }
+
+    fn enqueue_input_event(&mut self, input: InputEvent) {
+        let click_id = match input.event_type {
+            InputType::MouseDown {
+                button: ultty_protocol::MouseButton::Left,
+            } => self.click_target_id(input.region_id),
+            _ => None,
+        };
+        if let Some(event) = self.convert_input_event(input) {
+            self.pending_events.push_back(event);
+        }
+        if let Some(id) = click_id {
+            self.pending_events.push_back(Event::Click { id });
+        }
+    }
+
     fn convert_input_event(&mut self, input: InputEvent) -> Option<Event> {
+        let (x, y) = self.viewport_coords(input.region_id, input.x, input.y);
         match input.event_type {
             InputType::KeyDown {
                 key: Key::Char('c' | 'C'),
@@ -664,20 +706,20 @@ impl NativeBackend {
             })),
             InputType::MouseDown { button } => Some(Event::Mouse(crate::event::MouseEvent {
                 kind: crate::event::MouseEventKind::Down(Self::convert_mouse_button(button)),
-                x: input.x as u16,
-                y: input.y as u16,
+                x,
+                y,
                 modifiers: self.convert_modifiers(input.modifiers),
             })),
             InputType::MouseUp { button } => Some(Event::Mouse(crate::event::MouseEvent {
                 kind: crate::event::MouseEventKind::Up(Self::convert_mouse_button(button)),
-                x: input.x as u16,
-                y: input.y as u16,
+                x,
+                y,
                 modifiers: self.convert_modifiers(input.modifiers),
             })),
             InputType::MouseMove => Some(Event::Mouse(crate::event::MouseEvent {
                 kind: crate::event::MouseEventKind::Moved,
-                x: input.x as u16,
-                y: input.y as u16,
+                x,
+                y,
                 modifiers: self.convert_modifiers(input.modifiers),
             })),
             InputType::MouseScroll { delta_y, .. } => {
@@ -688,8 +730,8 @@ impl NativeBackend {
                 };
                 Some(Event::Mouse(crate::event::MouseEvent {
                     kind,
-                    x: input.x as u16,
-                    y: input.y as u16,
+                    x,
+                    y,
                     modifiers: self.convert_modifiers(input.modifiers),
                 }))
             }
@@ -1156,5 +1198,75 @@ mod tests {
         );
         backend.report_focus(Some("missing")).unwrap();
         assert_eq!(drain_messages(&mut reader), vec![AppMessage::Blur]);
+    }
+
+    #[test]
+    fn left_mouse_down_translates_coords_and_emits_click_for_widget() {
+        use crate::event::Event;
+        use ultty_protocol::{ComputedRegionLayout, InputEvent, InputType, Modifiers};
+
+        let (mut backend, mut reader) = backend_over_pair();
+        backend.render(&buttons(&["alpha", "beta"])).unwrap();
+        let ids = button_labels(&drain_messages(&mut reader));
+        let beta_region = ids[1].0;
+        backend.region_layouts.insert(
+            beta_region,
+            ComputedRegionLayout {
+                id: beta_region,
+                x: 12.0,
+                y: 4.0,
+                width: 10.0,
+                height: 1.0,
+                content_x: 12.0,
+                content_y: 4.0,
+                content_width: 10.0,
+                content_height: 1.0,
+                visible: true,
+            },
+        );
+
+        backend.enqueue_input_event(InputEvent {
+            region_id: beta_region,
+            event_type: InputType::MouseDown {
+                button: ultty_protocol::MouseButton::Left,
+            },
+            x: 3.0,
+            y: 0.0,
+            modifiers: Modifiers::NONE,
+        });
+
+        let first = backend.pending_events.pop_front().unwrap();
+        assert!(matches!(
+            first,
+            Event::Mouse(crate::event::MouseEvent {
+                kind: crate::event::MouseEventKind::Down(crate::event::MouseButton::Left),
+                x: 15,
+                y: 4,
+                ..
+            })
+        ));
+        let second = backend.pending_events.pop_front().unwrap();
+        assert!(matches!(second, Event::Click { ref id } if id == "beta"));
+        assert!(backend.pending_events.is_empty());
+
+        backend.enqueue_input_event(InputEvent {
+            region_id: beta_region,
+            event_type: InputType::MouseDown {
+                button: ultty_protocol::MouseButton::Right,
+            },
+            x: 1.0,
+            y: 0.0,
+            modifiers: Modifiers::NONE,
+        });
+        assert!(matches!(
+            backend.pending_events.pop_front(),
+            Some(Event::Mouse(crate::event::MouseEvent {
+                kind: crate::event::MouseEventKind::Down(crate::event::MouseButton::Right),
+                x: 13,
+                y: 4,
+                ..
+            }))
+        ));
+        assert!(backend.pending_events.is_empty());
     }
 }
