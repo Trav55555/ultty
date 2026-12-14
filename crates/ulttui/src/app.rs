@@ -622,6 +622,13 @@ impl<A: Application> App<A> {
     /// Note the focused widget on a key event and apply the user's key
     /// remaps. `None` when a remap moved focus and used up the key.
     fn prepare_event(&mut self, mut event: Event) -> Option<Event> {
+        if let Event::Click { id } = &event {
+            if self.focus.focusable_ids().contains(id) && self.focus.focused_id() != Some(id) {
+                self.focus.focus(id.clone());
+                self.needs_render = true;
+            }
+            return Some(event);
+        }
         if let Event::Paste { focused_id, .. } = &mut event {
             *focused_id = self.focus.focused_id().map(str::to_string);
             return Some(event);
@@ -2838,5 +2845,15 @@ mod semantic_action_tests {
             "a mutable refusing callback also invalidates the presented app state"
         );
         assert_eq!(runner.app.count, 0);
+    }
+
+    #[test]
+    fn test_click_focuses_focusable_widget_and_passes_event() {
+        let mut runner = runner();
+        let event = runner.prepare_event(Event::Click {
+            id: "increment".to_string(),
+        });
+        assert!(matches!(event, Some(Event::Click { ref id }) if id == "increment"));
+        assert_eq!(runner.focus.focused_id(), Some("increment"));
     }
 }

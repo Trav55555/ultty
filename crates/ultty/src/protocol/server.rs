@@ -1121,7 +1121,8 @@ impl ProtocolServer {
     }
 
     /// Forward a mouse event at `(cell_x, cell_y)`, in `pane`'s cells, to
-    /// the shown sessions of `tab` bound to `pane`.
+    /// the shown full-scene sessions of `tab` bound to `pane`. Returns `true`
+    /// when at least one session received the event.
     pub fn send_mouse_to_tab_pane(
         &mut self,
         tab: TabId,
@@ -1130,14 +1131,15 @@ impl ProtocolServer {
         cell_x: f32,
         cell_y: f32,
         modifiers: ultty_protocol::Modifiers,
-    ) {
+    ) -> bool {
         let event_mask = match &event_type {
             ultty_protocol::InputType::MouseScroll { .. } => ultty_protocol::EVENT_SCROLL,
             _ => ultty_protocol::EVENT_MOUSE,
         };
+        let mut delivered = false;
         for session in self
             .tab_sessions_mut(tab)
-            .filter(|session| session.pane() == Some(pane))
+            .filter(|session| session.pane() == Some(pane) && session.is_full_scene())
         {
             let (region_id, local_x, local_y) = session.hit_test(cell_x, cell_y);
             if session.is_subscribed(region_id, event_mask)
@@ -1156,10 +1158,15 @@ impl ProtocolServer {
                         session.session_id(),
                         e
                     );
+                } else {
+                    delivered = true;
                 }
             }
         }
-        self.flush();
+        if delivered {
+            self.flush();
+        }
+        delivered
     }
 
     /// Forward a mouse event at `(cell_x, cell_y)`, in `pane`'s cells, to
@@ -2644,6 +2651,69 @@ mod tests {
         assert!(server.has_key_subscribers(foreground));
         server.broadcast_key(key, mods, foreground);
         assert_eq!(key_downs(&socket_replies(&mut client)), 1);
+    }
+
+    #[test]
+    fn mouse_reaches_full_scene_session_and_reports_delivery() {
+        use std::io::Write;
+        let dir = TempDir::new();
+        let (mut server, path) = server_with_tab(&dir);
+        let mut client = connect(&mut server, &path);
+        for msg in [
+            AppMessage::ClientHello {
+                version: ultty_protocol::PROTOCOL_VERSION,
+                requested_capabilities: ultty_protocol::CLIENT_DEFAULT_CAPABILITIES,
+            },
+            AppMessage::Subscribe {
+                id: ultty_protocol::RegionId::ROOT,
+                events: ultty_protocol::EVENT_MOUSE,
+            },
+        ] {
+            client.write_all(&encode(&msg)).unwrap();
+        }
+        server.poll(Some(Duration::from_millis(100))).unwrap();
+        let _ = socket_replies(&mut client);
+        for session in server.sessions_mut() {
+            session.bind_pane(TerminalId::new(0));
+        }
+
+        let delivered = server.send_mouse_to_tab_pane(
+            TabId::new(0),
+            TerminalId::new(0),
+            ultty_protocol::InputType::MouseDown {
+                button: ultty_protocol::MouseButton::Right,
+            },
+            2.0,
+            1.0,
+            ultty_protocol::Modifiers::NONE,
+        );
+        assert!(!delivered);
+
+        client.write_all(&encode(&root_child())).unwrap();
+        server.poll(Some(Duration::from_millis(100))).unwrap();
+        let _ = socket_replies(&mut client);
+
+        let delivered = server.send_mouse_to_tab_pane(
+            TabId::new(0),
+            TerminalId::new(0),
+            ultty_protocol::InputType::MouseDown {
+                button: ultty_protocol::MouseButton::Right,
+            },
+            2.0,
+            1.0,
+            ultty_protocol::Modifiers::NONE,
+        );
+        assert!(delivered);
+        let replies = socket_replies(&mut client);
+        assert!(replies.iter().any(|msg| matches!(
+            msg,
+            ultty_protocol::TerminalMessage::Input(ultty_protocol::InputEvent {
+                event_type: ultty_protocol::InputType::MouseDown {
+                    button: ultty_protocol::MouseButton::Right
+                },
+                ..
+            })
+        )));
     }
 
     /// What a `cat`ed file holding a hello looks like: the hello and more

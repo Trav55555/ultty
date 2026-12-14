@@ -351,12 +351,11 @@ examples/           Nine workspace example apps: hello-native, counter-app,
 - Flexbox and grid layout (via Taffy)
 - Protocol hardening (bounds checks, size limits)
 - Tabs, splits, vim-style copy mode
+- Mouse event forwarding and region `Click` dispatch for native apps
+- Native `Image` widget rendering and scrollback search in native regions
 
 **Next:**
-- Mouse event forwarding to native apps
 - Animation primitives
-- Image widget (native protocol)
-- Scrollback search in native regions
 - Release builds for macOS and Linux aarch64
 
 ## Documentation

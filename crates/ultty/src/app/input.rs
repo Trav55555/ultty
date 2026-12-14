@@ -235,8 +235,7 @@ impl WindowCtx<'_> {
         let Some((pane, cell_x, cell_y)) = target else {
             return false;
         };
-        server.send_mouse_to_tab_pane(active_tab, pane, event_type, cell_x, cell_y, modifiers);
-        true
+        server.send_mouse_to_tab_pane(active_tab, pane, event_type, cell_x, cell_y, modifiers)
     }
 
     fn winit_to_protocol_mouse_button(button: MouseButton) -> Option<ultty_protocol::MouseButton> {
@@ -543,30 +542,34 @@ impl WindowCtx<'_> {
                     }
                 }
 
-                if button != MouseButton::Left {
-                    return;
-                }
-                if self.begin_native_transcript_selection() {
+                if button == MouseButton::Left && self.begin_native_transcript_selection() {
                     self.win.mouse_pressed = true;
                     return;
                 }
                 self.cancel_native_transcript_selection();
 
-                let (col, row) = self.pixel_to_cell(
-                    self.win.mouse_pos.x,
-                    self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64,
-                );
-
                 if let Some(proto_button) = Self::winit_to_protocol_mouse_button(button) {
                     let event_type = ultty_protocol::InputType::MouseDown {
                         button: proto_button,
                     };
-                    self.forward_mouse_to_native_sessions(
+                    if self.forward_mouse_to_native_sessions(
                         event_type,
                         self.win.mouse_pos.x,
                         self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64,
-                    );
+                    ) {
+                        self.win.mouse_pressed = button == MouseButton::Left;
+                        return;
+                    }
                 }
+
+                if button != MouseButton::Left {
+                    return;
+                }
+
+                let (col, row) = self.pixel_to_cell(
+                    self.win.mouse_pos.x,
+                    self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64,
+                );
 
                 if self.win.modifiers.control_key() && self.win.url_detector.is_enabled() {
                     if let Some(url) = self.win.url_detector.url_at(col, row) {
@@ -629,7 +632,9 @@ impl WindowCtx<'_> {
                 self.win.reported_button = None;
                 self.win.divider_dragging = None;
 
-                if let Some(proto_button) = Self::winit_to_protocol_mouse_button(button) {
+                let native_handled_release = if let Some(proto_button) =
+                    Self::winit_to_protocol_mouse_button(button)
+                {
                     let adjusted_y = self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64;
                     let event_type = ultty_protocol::InputType::MouseUp {
                         button: proto_button,
@@ -638,8 +643,10 @@ impl WindowCtx<'_> {
                         event_type,
                         self.win.mouse_pos.x,
                         adjusted_y.max(0.0),
-                    );
-                }
+                    )
+                } else {
+                    false
+                };
 
                 if let Some(tab_idx) = self.win.tab_bar.dragging_tab {
                     self.win.tab_bar.end_drag();
@@ -675,7 +682,7 @@ impl WindowCtx<'_> {
                     }
                 }
 
-                if self.app.config.behavior.copy_on_select {
+                if !native_handled_release && self.app.config.behavior.copy_on_select {
                     if let Some(text) = self.terminal().and_then(|t| t.selected_text()) {
                         if !text.is_empty() {
                             self.app.copy_to_clipboard(&text);
