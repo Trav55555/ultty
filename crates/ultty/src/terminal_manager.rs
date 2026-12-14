@@ -12,6 +12,8 @@ use std::path::Path;
 
 use std::sync::Arc;
 
+use crate::config::PaneTokenPolicy;
+use crate::control::auth::SharedCapabilityStore;
 use crate::event_loop::{EventLoop as TerminalEventLoop, TerminalEvent, Waker};
 use crate::grid::ThemeColors;
 use crate::pane_layout::{Divider, FocusDirection, PaneLayout, PaneNode, Rect};
@@ -477,6 +479,11 @@ pub struct TerminalManager {
     /// Counts the pane layouts done (`layout_panes`), so a caller can tell
     /// with one compare that pane grids may have changed since it looked.
     layout_generation: u64,
+    /// Policy controlling automatic per-pane `ULTTY_AUTH_TOKEN` injection
+    /// (ADR 0032 Slice 2).
+    pane_token_policy: PaneTokenPolicy,
+    /// Shared control capability store used when `pane_token_policy` is enabled.
+    pane_capabilities: Option<SharedCapabilityStore>,
 }
 
 impl TerminalManager {
@@ -542,6 +549,48 @@ impl TerminalManager {
     /// was made from (the default) or in the directory Ultty started in.
     pub fn set_inherit_working_directory(&mut self, inherit: bool) {
         self.inherit_working_directory = inherit;
+    }
+
+    /// Configure automatic per-pane `ULTTY_AUTH_TOKEN` injection for newly
+    /// spawned panes (ADR 0032 Slice 2).
+    pub fn set_pane_token_policy(
+        &mut self,
+        policy: PaneTokenPolicy,
+        capabilities: Option<SharedCapabilityStore>,
+    ) {
+        self.pane_token_policy = policy;
+        self.pane_capabilities = capabilities;
+    }
+
+    fn with_pane_token_env(
+        &self,
+        id: TerminalId,
+        env: &[(OsString, OsString)],
+    ) -> (Vec<(OsString, OsString)>, bool) {
+        let mut combined = env.to_vec();
+        let Some(permissions) = self.pane_token_policy.permissions() else {
+            return (combined, false);
+        };
+        let Some(ref store) = self.pane_capabilities else {
+            return (combined, false);
+        };
+        match store.issue_auto_pane(id.raw() as u64, permissions) {
+            Ok((_info, token)) => {
+                combined.retain(|(k, _)| k != "ULTTY_AUTH_TOKEN");
+                combined.push(("ULTTY_AUTH_TOKEN".into(), token.into()));
+                (combined, true)
+            }
+            Err(error) => {
+                tracing::warn!(pane = id.raw(), %error, "could not issue scoped pane token");
+                (combined, false)
+            }
+        }
+    }
+
+    fn revoke_pane_tokens(&self, id: TerminalId) {
+        if let Some(ref store) = self.pane_capabilities {
+            store.revoke_auto_pane(id.raw() as u64);
+        }
     }
 
     /// The directory a new pane made from `source` should start in: the
@@ -681,6 +730,8 @@ impl TerminalManager {
             inherit_working_directory: true,
             hostname: crate::inherit_dir::hostname(),
             layout_generation: 0,
+            pane_token_policy: PaneTokenPolicy::Off,
+            pane_capabilities: None,
         }
     }
 
@@ -795,6 +846,7 @@ impl TerminalManager {
                 let tab = self.tabs.remove(tab_pos);
                 for terminal_id in tab.terminals {
                     self.remember_closed_job(terminal_id);
+                    self.revoke_pane_tokens(terminal_id);
                     self.terminals.retain(|t| t.id != terminal_id);
                 }
             }
@@ -951,6 +1003,7 @@ impl TerminalManager {
 
         for terminal_id in tab.terminals {
             self.remember_closed_job(terminal_id);
+            self.revoke_pane_tokens(terminal_id);
             self.terminals.retain(|t| t.id != terminal_id);
         }
 
@@ -1134,11 +1187,27 @@ impl TerminalManager {
         let chosen_dir = explicit_dir
             .map(str::to_owned)
             .or_else(|| self.inherited_directory(source));
+        let (spawn_env, issued_token) = self.with_pane_token_env(terminal_id, env);
         let terminal = match chosen_dir {
-            Some(dir) => {
-                ManagedTerminal::new_with_dir(terminal_id, tab_id, cols, rows, cell_px, &dir, env)?
+            Some(dir) => ManagedTerminal::new_with_dir(
+                terminal_id,
+                tab_id,
+                cols,
+                rows,
+                cell_px,
+                &dir,
+                &spawn_env,
+            ),
+            None => ManagedTerminal::new(terminal_id, tab_id, cols, rows, cell_px, &spawn_env),
+        };
+        let terminal = match terminal {
+            Ok(terminal) => terminal,
+            Err(error) => {
+                if issued_token {
+                    self.revoke_pane_tokens(terminal_id);
+                }
+                return Err(error);
             }
-            None => ManagedTerminal::new(terminal_id, tab_id, cols, rows, cell_px, env)?,
         };
 
         self.push_terminal(terminal, window);
@@ -1604,6 +1673,7 @@ impl TerminalManager {
             }
 
             // Remove the terminal
+            self.revoke_pane_tokens(terminal_id);
             self.terminals.retain(|t| t.id != terminal_id);
         }
 
@@ -1877,6 +1947,7 @@ impl TerminalManager {
         }
 
         self.remember_closed_job(focused_id);
+        self.revoke_pane_tokens(focused_id);
         self.terminals.retain(|t| t.id != focused_id);
         self.relayout_window(window);
 
@@ -2044,15 +2115,31 @@ impl TerminalManager {
         let dir = working_dir
             .map(std::path::PathBuf::from)
             .unwrap_or_else(crate::pty::current_dir);
-        let child = Child::spawn_checked(
+        let (spawn_env, issued_token) = self.with_pane_token_env(terminal_id, env);
+        let child = match Child::spawn_checked(
             command,
             &full_args,
             &dir,
             PtySize::for_cells(cols, rows, cell_px),
-            &pane_env(terminal_id, env),
-        )
-        .map_err(io::Error::other)?;
-        let event_loop = TerminalEventLoop::from_child(child, cols, rows)?;
+            &pane_env(terminal_id, &spawn_env),
+        ) {
+            Ok(child) => child,
+            Err(error) => {
+                if issued_token {
+                    self.revoke_pane_tokens(terminal_id);
+                }
+                return Err(io::Error::other(error));
+            }
+        };
+        let event_loop = match TerminalEventLoop::from_child(child, cols, rows) {
+            Ok(event_loop) => event_loop,
+            Err(error) => {
+                if issued_token {
+                    self.revoke_pane_tokens(terminal_id);
+                }
+                return Err(error);
+            }
+        };
 
         let terminal = ManagedTerminal {
             id: terminal_id,
@@ -2344,16 +2431,40 @@ impl TerminalManager {
         rows: u16,
         tab_env: TabEnvFn,
     ) -> io::Result<Self> {
+        Self::from_session_with_pane_tokens(
+            session,
+            cols,
+            rows,
+            tab_env,
+            PaneTokenPolicy::Off,
+            None,
+        )
+    }
+
+    /// Create a terminal manager from session data while applying `policy` and
+    /// `capabilities` to every restored pane (ADR 0032 Slice 2).
+    pub fn from_session_with_pane_tokens(
+        session: &crate::session::SessionData,
+        cols: u16,
+        rows: u16,
+        tab_env: TabEnvFn,
+        policy: PaneTokenPolicy,
+        capabilities: Option<SharedCapabilityStore>,
+    ) -> io::Result<Self> {
         let non_empty_windows: Vec<_> = session
             .windows
             .iter()
             .filter(|window| !window.tabs.is_empty())
             .collect();
         if non_empty_windows.is_empty() {
-            return Self::with_tab_env(cols, rows, tab_env);
+            let mut manager = Self::empty(cols, rows);
+            manager.set_pane_token_policy(policy, capabilities);
+            manager.create_tab_with_env(tab_env)?;
+            return Ok(manager);
         }
 
         let mut manager = Self::empty(cols, rows);
+        manager.set_pane_token_policy(policy, capabilities);
 
         for (win_idx, win_data) in non_empty_windows.into_iter().enumerate() {
             let window_key = if win_idx == 0 {
@@ -2378,12 +2489,22 @@ impl TerminalManager {
                     let tid = TerminalId(manager.next_terminal_id);
                     manager.next_terminal_id += 1;
 
-                    let mut terminal = if let Some(ref wd) = term_data.working_directory {
-                        ManagedTerminal::new_with_dir(tid, tab_id, cols, rows, None, wd, &env)?
+                    let (spawn_env, issued_token) = manager.with_pane_token_env(tid, &env);
+                    let terminal = if let Some(ref wd) = term_data.working_directory {
+                        ManagedTerminal::new_with_dir(tid, tab_id, cols, rows, None, wd, &spawn_env)
                     } else if let Some(ref wd) = tab_data.working_directory {
-                        ManagedTerminal::new_with_dir(tid, tab_id, cols, rows, None, wd, &env)?
+                        ManagedTerminal::new_with_dir(tid, tab_id, cols, rows, None, wd, &spawn_env)
                     } else {
-                        ManagedTerminal::new(tid, tab_id, cols, rows, None, &env)?
+                        ManagedTerminal::new(tid, tab_id, cols, rows, None, &spawn_env)
+                    };
+                    let mut terminal = match terminal {
+                        Ok(terminal) => terminal,
+                        Err(error) => {
+                            if issued_token {
+                                manager.revoke_pane_tokens(tid);
+                            }
+                            return Err(error);
+                        }
                     };
 
                     terminal.title = term_data.title.clone();
@@ -2398,10 +2519,20 @@ impl TerminalManager {
                 if terminal_ids.is_empty() {
                     let tid = TerminalId(manager.next_terminal_id);
                     manager.next_terminal_id += 1;
-                    let mut terminal = if let Some(ref wd) = tab_data.working_directory {
-                        ManagedTerminal::new_with_dir(tid, tab_id, cols, rows, None, wd, &env)?
+                    let (spawn_env, issued_token) = manager.with_pane_token_env(tid, &env);
+                    let terminal = if let Some(ref wd) = tab_data.working_directory {
+                        ManagedTerminal::new_with_dir(tid, tab_id, cols, rows, None, wd, &spawn_env)
                     } else {
-                        ManagedTerminal::new(tid, tab_id, cols, rows, None, &env)?
+                        ManagedTerminal::new(tid, tab_id, cols, rows, None, &spawn_env)
+                    };
+                    let mut terminal = match terminal {
+                        Ok(terminal) => terminal,
+                        Err(error) => {
+                            if issued_token {
+                                manager.revoke_pane_tokens(tid);
+                            }
+                            return Err(error);
+                        }
                     };
                     terminal.title = tab_data.title.clone();
                     manager.terminals.push(terminal);

@@ -195,6 +195,15 @@ impl App {
             .runtime
             .manager
             .set_inherit_working_directory(new_config.behavior.inherit_working_directory);
+        let pane_capabilities = self
+            .shared
+            .control_server
+            .as_ref()
+            .map(ultty::control::ControlServer::capability_store);
+        self.shared
+            .runtime
+            .manager
+            .set_pane_token_policy(new_config.behavior.scoped_pane_tokens, pane_capabilities);
         self.shared.shortcuts_list = ProcessState::build_shortcuts_list(&new_config.keybindings);
 
         let scheme = ultty::renderer::ColorScheme::from_config(&new_config.colors);

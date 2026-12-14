@@ -312,6 +312,24 @@ normally. Pass `ultty --new-process` to force a new process even when
 `single_instance = true` (`--profile` and `--workspace` always start a new
 process).
 
+## Scoped pane control tokens
+
+```toml
+[behavior]
+scoped_pane_tokens = "off" # "off", "read", or "read-input"
+```
+
+When set to `"read"` or `"read-input"`, Ultty automatically issues an in-memory
+capability grant scoped to each newly spawned pane (`ControlScope::Pane`) and
+passes it to the child process in `ULTTY_AUTH_TOKEN`. Programs inside that pane
+(such as `ulttyctl` or `ultty-agent-status.sh`) then authenticate against that
+pane's grant instead of the process-wide master token file, and the grant is
+revoked automatically when the pane closes. With `"read-input"`, a pane can read
+itself and update its own status (`ulttyctl --pane "$ULTTY_PANE" status ...`)
+while any request targeting another pane or master-only operation is refused
+with `SCOPE_DENIED` (code 18). For `ultty-session host`, pass
+`--scoped-pane-tokens off|read|read-input` to override `config.toml`.
+
 ## Quick terminal
 
 ```toml
