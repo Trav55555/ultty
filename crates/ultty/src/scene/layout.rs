@@ -123,12 +123,18 @@ impl LayoutEngine {
             };
 
             if let Some(&node_id) = self.region_to_node.get(&region.id) {
-                self.taffy.set_style(node_id, style).map_err(|source| {
-                    LayoutEngineError::SetStyle {
-                        region_id: region.id,
-                        source,
-                    }
-                })?;
+                let keeps_layout_cache = self
+                    .taffy
+                    .style(node_id)
+                    .is_ok_and(|current| *current == style);
+                if !keeps_layout_cache {
+                    self.taffy.set_style(node_id, style).map_err(|source| {
+                        LayoutEngineError::SetStyle {
+                            region_id: region.id,
+                            source,
+                        }
+                    })?;
+                }
             } else {
                 let node_id =
                     self.taffy
@@ -374,6 +380,49 @@ mod tests {
         let body = engine.get_layout(RegionId::new(2)).unwrap();
         assert_eq!(body.size.width, 80.0);
         assert_eq!(body.size.height, 21.0); // 24 - 3
+    }
+
+    fn is_dirty(engine: &LayoutEngine, id: RegionId) -> bool {
+        engine.taffy.dirty(engine.region_to_node[&id]).unwrap()
+    }
+
+    #[test]
+    fn resync_of_unchanged_scene_keeps_layout_caches() {
+        let scene = build_scene();
+        let mut engine = LayoutEngine::new();
+        engine.sync(&scene).unwrap();
+        engine.compute(80.0, 24.0).unwrap();
+
+        engine.sync(&scene).unwrap();
+
+        for id in [RegionId::ROOT, RegionId::new(1), RegionId::new(2)] {
+            assert!(!is_dirty(&engine, id), "{id:?} lost its layout cache");
+        }
+    }
+
+    #[test]
+    fn constraint_change_dirties_only_the_changed_region_and_its_ancestors() {
+        let mut scene = build_scene();
+        let mut engine = LayoutEngine::new();
+        engine.sync(&scene).unwrap();
+        engine.compute(80.0, 24.0).unwrap();
+
+        scene.get_mut(RegionId::new(1)).unwrap().constraints.height = ProtoDimension::Cells(5.0);
+        engine.sync(&scene).unwrap();
+
+        assert!(is_dirty(&engine, RegionId::new(1)));
+        assert!(is_dirty(&engine, RegionId::ROOT));
+        assert!(!is_dirty(&engine, RegionId::new(2)));
+
+        engine.compute(80.0, 24.0).unwrap();
+        assert_eq!(
+            engine.get_layout(RegionId::new(1)).unwrap().size.height,
+            5.0
+        );
+        assert_eq!(
+            engine.get_layout(RegionId::new(2)).unwrap().size.height,
+            19.0
+        );
     }
 
     #[test]
