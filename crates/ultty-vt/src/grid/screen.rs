@@ -571,6 +571,12 @@ impl<'a> ScreenRow<'a> {
         })
     }
 
+    /// Whether this row may hold multi-codepoint grapheme extras.
+    #[inline]
+    pub(super) fn has_graphemes(self) -> bool {
+        self.head.flags & RowHead::GRAPHEMES != 0
+    }
+
     /// Check the row's invariants: those of [`Row::check_integrity`], plus
     /// a valid style key in every cell, a uniform row that is uniform, and
     /// grapheme data behind every grapheme bit.

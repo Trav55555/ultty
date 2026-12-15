@@ -185,13 +185,66 @@ impl<'a> RowView<'a> {
     /// Whether `other` shows the same: the same width, cells and grapheme
     /// clusters. Wrapping, marks and anchor tags are not compared.
     pub fn eq_row(&self, other: &Row) -> bool {
-        self.width() == other.width()
-            && self.cells().eq(other.cells().copied())
-            && self
-                .cells()
-                .enumerate()
-                .filter(|(_, cell)| cell.has_flag(CellFlags::HAS_COMBINING))
-                .all(|(col, _)| self.grapheme_extra(col as u16) == other.grapheme_extra(col as u16))
+        if self.width() != other.width() {
+            return false;
+        }
+        let other_cells = other.cells_slice();
+        match &self.inner {
+            Inner::Screen { row, styles } => {
+                let packed_cells = row.cells();
+                if packed_cells.len() != other_cells.len() {
+                    return false;
+                }
+                let check_graphemes = row.has_graphemes();
+                for (col, (&packed, &other_cell)) in
+                    packed_cells.iter().zip(other_cells.iter()).enumerate()
+                {
+                    if packed.char() != other_cell.char() {
+                        return false;
+                    }
+                    if styles.unpack(packed) != other_cell {
+                        return false;
+                    }
+                    if check_graphemes
+                        && packed.has_grapheme()
+                        && row.grapheme_extra(col as u16) != other.grapheme_extra(col as u16)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            Inner::Row(row) => {
+                let cells = row.cells_slice();
+                if cells != other_cells {
+                    return false;
+                }
+                for (col, cell) in cells.iter().enumerate() {
+                    if cell.has_flag(CellFlags::HAS_COMBINING)
+                        && row.grapheme_extra(col as u16) != other.grapheme_extra(col as u16)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+            Inner::History(row) => {
+                for (col, &other_cell) in other_cells.iter().enumerate() {
+                    let Some(cell) = row.cell(col as u16) else {
+                        return false;
+                    };
+                    if cell != other_cell {
+                        return false;
+                    }
+                    if cell.has_flag(CellFlags::HAS_COMBINING)
+                        && row.grapheme_extra(col as u16) != other.grapheme_extra(col as u16)
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
     }
 
     /// An owned copy of the row.
@@ -209,13 +262,26 @@ impl<'a> RowView<'a> {
     /// Make `dst` a copy of the row, reusing `dst`'s allocations.
     pub fn copy_into(&self, dst: &mut Row) {
         match &self.inner {
-            Inner::Screen { row, styles } => dst.assign(
-                row.cells().iter().map(|&cell| styles.unpack(cell)),
-                (0..row.width()).filter_map(|col| Some((col, row.grapheme_extra(col)?))),
-                row.is_wrapped(),
-                row.marks(),
-                row.anchor(),
-            ),
+            Inner::Screen { row, styles } => {
+                let cells = row.cells().iter().map(|&cell| styles.unpack(cell));
+                if row.has_graphemes() {
+                    dst.assign(
+                        cells,
+                        (0..row.width()).filter_map(|col| Some((col, row.grapheme_extra(col)?))),
+                        row.is_wrapped(),
+                        row.marks(),
+                        row.anchor(),
+                    );
+                } else {
+                    dst.assign(
+                        cells,
+                        std::iter::empty::<(u16, &[char])>(),
+                        row.is_wrapped(),
+                        row.marks(),
+                        row.anchor(),
+                    );
+                }
+            }
             Inner::History(row) => row.copy_into(dst),
             Inner::Row(row) => dst.copy_from(row),
         }
