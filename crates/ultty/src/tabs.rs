@@ -188,7 +188,7 @@ pub struct TabMenuItem {
 }
 
 /// Open context menu anchored to a tab in the tab bar.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TabMenuState {
     /// Tab that the menu acts on.
     pub tab_id: TabId,
@@ -259,7 +259,7 @@ pub enum TitleButton {
 }
 
 /// Tab bar visual state for rendering.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TabBarState {
     /// Individual tab states
     pub tabs: Vec<TabState>,
@@ -831,7 +831,7 @@ impl Default for TabBarState {
 }
 
 /// Visual state for a single tab.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TabState {
     /// Tab ID
     pub id: TabId,

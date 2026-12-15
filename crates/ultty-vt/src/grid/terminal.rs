@@ -1765,7 +1765,7 @@ pub enum SelectionMode {
 }
 
 /// Selection state.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     /// Start point of selection
     pub start: SelectionPoint,
