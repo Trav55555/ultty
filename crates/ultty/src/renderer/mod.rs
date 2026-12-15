@@ -7,6 +7,7 @@
 //! - [`ColorScheme`] - Terminal color palette
 
 mod atlas;
+mod bg_cache;
 pub mod block_chars;
 pub mod color;
 mod command_palette;
@@ -318,6 +319,14 @@ pub struct Renderer {
     /// Previous frame vertex/index counts for smarter pre-allocation
     prev_bg_count: (usize, usize),
     prev_text_count: (usize, usize),
+    /// Per-pane cached background, block-character, and powerline GPU buffers.
+    bg_caches: Vec<bg_cache::GridBgCache>,
+    /// Cached tab-bar geometry and shaped title label GPU buffers.
+    tab_bar_cache: bg_cache::TabBarCache,
+    /// Reusable GPU buffers for overlay quads.
+    overlay_buffers: bg_cache::DynamicGpuBuffers,
+    /// Reusable GPU buffers for batched pane borders.
+    pane_border_buffers: bg_cache::DynamicGpuBuffers,
     /// Each full-scene session's scroll adjustments and clip rectangles,
     /// by session id, kept between frames while its scroll state and
     /// placement are unchanged.
@@ -804,6 +813,10 @@ impl Renderer {
             cached_native_panes: Vec::new(),
             prev_bg_count: (0, 0),
             prev_text_count: (0, 0),
+            bg_caches: Vec::new(),
+            tab_bar_cache: bg_cache::TabBarCache::default(),
+            overlay_buffers: bg_cache::DynamicGpuBuffers::default(),
+            pane_border_buffers: bg_cache::DynamicGpuBuffers::default(),
             native_geometry: std::collections::HashMap::new(),
             adapter_info: adapter.get_info(),
         })
@@ -936,6 +949,10 @@ impl Renderer {
             cached_native_panes: Vec::new(),
             prev_bg_count: (0, 0),
             prev_text_count: (0, 0),
+            bg_caches: Vec::new(),
+            tab_bar_cache: bg_cache::TabBarCache::default(),
+            overlay_buffers: bg_cache::DynamicGpuBuffers::default(),
+            pane_border_buffers: bg_cache::DynamicGpuBuffers::default(),
             native_geometry: std::collections::HashMap::new(),
             adapter_info: adapter.get_info(),
         })
@@ -965,6 +982,101 @@ impl Renderer {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_bg_slot(
+        &mut self,
+        slot: usize,
+        label: &str,
+        use_base_cleared_bg: bool,
+        origin: (f32, f32),
+        include_window_border: bool,
+        round_coords: bool,
+        terminal: &Terminal,
+        show_cursor: bool,
+    ) {
+        if self.bg_caches.len() <= slot {
+            self.bg_caches
+                .resize_with(slot + 1, bg_cache::GridBgCache::default);
+        }
+        let scheme = self
+            .color_scheme
+            .for_terminal(terminal.palette(), terminal.modes().reverse_video);
+        let cleared_bg = if use_base_cleared_bg {
+            self.color_scheme.background
+        } else {
+            scheme.background
+        };
+        self.bg_caches[slot].prepare(
+            &self.device,
+            &self.queue,
+            label,
+            &scheme,
+            self.color_scheme.background,
+            cleared_bg,
+            (self.config.width, self.config.height),
+            (self.cell_width, self.cell_height),
+            origin,
+            include_window_border,
+            round_coords,
+            terminal,
+            show_cursor,
+        );
+    }
+
+    pub(super) fn prepare_tab_bar(&mut self, tab_bar: Option<&TabBarState>) {
+        let Some(tab_bar) = tab_bar else {
+            self.tab_bar_cache.clear_active();
+            return;
+        };
+        let cell_size = (self.cell_width, self.cell_height);
+        let atlas_epoch = self.text_renderer.atlas_epoch();
+        let font_generation = self.text_renderer.font_generation();
+        if self.tab_bar_cache.is_valid(
+            tab_bar,
+            &self.color_scheme,
+            cell_size,
+            atlas_epoch,
+            font_generation,
+        ) {
+            return;
+        }
+        let (bg_vertices, bg_indices) = self.build_tab_bar_vertices(tab_bar);
+        let (title_vertices, title_indices) = if tab_bar.visible {
+            self.build_tab_title_vertices(tab_bar)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let post_atlas_epoch = self.text_renderer.atlas_epoch();
+        self.tab_bar_cache.store(
+            &self.device,
+            &self.queue,
+            tab_bar,
+            &self.color_scheme,
+            cell_size,
+            post_atlas_epoch,
+            font_generation,
+            &bg_vertices,
+            &bg_indices,
+            &title_vertices,
+            &title_indices,
+        );
+    }
+
+    fn prepare_overlay(&mut self, terminal: &Terminal, overlay: &OverlayState) {
+        let (overlay_vertices, overlay_indices) = self.build_overlay_vertices(terminal, overlay);
+        if overlay_vertices.is_empty() || overlay_indices.is_empty() {
+            self.overlay_buffers.clear();
+        } else {
+            self.overlay_buffers.upload(
+                &self.device,
+                &self.queue,
+                "overlay_buffers",
+                &overlay_vertices,
+                &overlay_indices,
+            );
+        }
+    }
+
     /// Render one frame into `view` (headless) and wait for the GPU.
     ///
     /// Used by benchmarks; create the target once with
@@ -980,6 +1092,35 @@ impl Renderer {
             .tab_bar
             .map_or(crate::tabs::TERMINAL_TOP_PADDING, |tb| tb.content_top());
         self.text_renderer.begin_frame();
+        self.bg_caches.truncate(1);
+
+        let cursor = terminal.buffer().grid().cursor();
+        let show_cursor = cursor.visible
+            && (!cursor.blinking || overlay.cursor_blink_visible)
+            && !terminal.buffer().is_scrolled();
+        self.prepare_bg_slot(
+            0,
+            "bg_buffers",
+            false,
+            (0.0, self.tab_bar_height),
+            true,
+            false,
+            terminal,
+            show_cursor,
+        );
+        let scheme = self
+            .color_scheme
+            .for_terminal(terminal.palette(), terminal.modes().reverse_video);
+        let text_draw = self.text_renderer.prepare_with_offset(
+            terminal,
+            &scheme,
+            self.cell_width,
+            self.cell_height,
+            0.0,
+            self.tab_bar_height,
+            overlay.cursor_blink_visible,
+        );
+        self.prepare_overlay(terminal, overlay);
 
         let mut encoder = self
             .device
@@ -987,30 +1128,9 @@ impl Renderer {
                 label: Some("bench_render_encoder"),
             });
 
-        // Build vertex data for backgrounds
-        let (bg_vertices, bg_indices) = self.build_background_vertices(terminal, overlay);
-
-        // Create background vertex/index buffers
-        let bg_vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bg_vertex_buffer"),
-                contents: bytemuck::cast_slice(&bg_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        let bg_index_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bg_index_buffer"),
-                contents: bytemuck::cast_slice(&bg_indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
-        // Render pass for backgrounds
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bench_bg_render_pass"),
+                label: Some("bench_render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     resolve_target: None,
@@ -1026,72 +1146,26 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            render_pass.set_pipeline(self.bg_pipeline.pipeline());
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, bg_vertex_buffer.slice(..));
-            render_pass.set_index_buffer(bg_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..bg_indices.len() as u32, 0, 0..1);
+            if !self.bg_caches[0].buffers().is_empty() {
+                render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                self.bg_caches[0].buffers().draw(&mut render_pass);
+            }
+            if let Some((slot, quads)) = text_draw {
+                self.text_renderer.draw_prepared(
+                    &mut render_pass,
+                    slot,
+                    quads,
+                    &self.uniform_bind_group,
+                );
+            }
+            if !self.overlay_buffers.is_empty() {
+                render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                self.overlay_buffers.draw(&mut render_pass);
+            }
         }
 
-        // Render text
-        self.text_renderer.render(
-            &mut encoder,
-            view,
-            terminal,
-            &self
-                .color_scheme
-                .for_terminal(terminal.palette(), terminal.modes().reverse_video),
-            self.cell_width,
-            self.cell_height,
-            self.tab_bar_height,
-            overlay.cursor_blink_visible,
-            &self.uniform_bind_group,
-        );
-
-        // Build and render overlays
-        let (overlay_vertices, overlay_indices) = self.build_overlay_vertices(terminal, overlay);
-        if !overlay_vertices.is_empty() {
-            let overlay_vertex_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("overlay_vertex_buffer"),
-                        contents: bytemuck::cast_slice(&overlay_vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-
-            let overlay_index_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("overlay_index_buffer"),
-                        contents: bytemuck::cast_slice(&overlay_indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
-
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("bench_overlay_render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            render_pass.set_pipeline(self.bg_pipeline.pipeline());
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, overlay_vertex_buffer.slice(..));
-            render_pass.set_index_buffer(overlay_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..overlay_indices.len() as u32, 0, 0..1);
-        }
-
-        // Submit and wait for completion
         self.queue.submit(std::iter::once(encoder.finish()));
         self.device.poll(wgpu::PollType::wait_indefinitely())?;
 
@@ -1272,11 +1346,11 @@ impl Renderer {
         terminal: &Terminal,
         overlay: &OverlayState,
     ) {
-        // Update tab bar height from overlay state
         self.tab_bar_height = overlay
             .tab_bar
             .map_or(crate::tabs::TERMINAL_TOP_PADDING, |tb| tb.content_top());
         self.text_renderer.begin_frame();
+        self.bg_caches.truncate(1);
 
         let mut encoder = self
             .device
@@ -1284,43 +1358,46 @@ impl Renderer {
                 label: Some("render_encoder"),
             });
 
-        // Build tab bar vertices if visible
-        let (tab_bar_vertices, tab_bar_indices) = if let Some(tab_bar) = overlay.tab_bar {
-            self.build_tab_bar_vertices(tab_bar)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let cursor = terminal.buffer().grid().cursor();
+        let show_cursor = cursor.visible
+            && (!cursor.blinking || overlay.cursor_blink_visible)
+            && !terminal.buffer().is_scrolled();
+        self.prepare_bg_slot(
+            0,
+            "bg_buffers",
+            false,
+            (0.0, self.tab_bar_height),
+            true,
+            false,
+            terminal,
+            show_cursor,
+        );
+        self.prepare_tab_bar(overlay.tab_bar);
+        let scheme = self
+            .color_scheme
+            .for_terminal(terminal.palette(), terminal.modes().reverse_video);
+        let text_draw = self.text_renderer.prepare_with_offset(
+            terminal,
+            &scheme,
+            self.cell_width,
+            self.cell_height,
+            0.0,
+            self.tab_bar_height,
+            overlay.cursor_blink_visible,
+        );
+        self.prepare_overlay(terminal, overlay);
 
-        // Build vertex data for backgrounds and text
-        let (bg_vertices, bg_indices) = self.build_background_vertices(terminal, overlay);
+        let has_below_text = self.has_images_in(terminal, image::ImageLayer::BelowText);
+        let has_above_text = self.has_images_in(terminal, image::ImageLayer::AboveText);
+        let bg_load = self.images_under_backgrounds(
+            &mut encoder,
+            view,
+            terminal,
+            (0.0, self.tab_bar_height),
+            wgpu::Color::TRANSPARENT,
+        );
 
-        // Create background vertex/index buffers
-        let bg_vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bg_vertex_buffer"),
-                contents: bytemuck::cast_slice(&bg_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        let bg_index_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bg_index_buffer"),
-                contents: bytemuck::cast_slice(&bg_indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
-        // Render pass
-        {
-            // Convert sRGB colors to linear space for correct rendering in sRGB framebuffer
-            let bg_load = self.images_under_backgrounds(
-                &mut encoder,
-                view,
-                terminal,
-                (0.0, self.tab_bar_height),
-                wgpu::Color::TRANSPARENT,
-            );
+        if !has_below_text && !has_above_text {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("terminal_render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1328,7 +1405,6 @@ impl Renderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        // Pre-multiplied alpha for transparency support
                         load: bg_load,
                         store: wgpu::StoreOp::Store,
                     },
@@ -1339,162 +1415,68 @@ impl Renderer {
                 multiview_mask: None,
             });
 
-            // Draw backgrounds
             render_pass.set_pipeline(self.bg_pipeline.pipeline());
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, bg_vertex_buffer.slice(..));
-            render_pass.set_index_buffer(bg_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..bg_indices.len() as u32, 0, 0..1);
-        }
+            self.bg_caches[0].buffers().draw(&mut render_pass);
+            self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
 
-        // Render images (Sixel, etc.) after backgrounds, before text
-        self.render_images(
-            &mut encoder,
-            view,
-            terminal,
-            (0.0, self.tab_bar_height),
-            None,
-            image::ImageLayer::BelowText,
-        );
-
-        // Render tab bar if visible
-        if !tab_bar_vertices.is_empty() {
-            let tab_bar_vertex_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tab_bar_vertex_buffer"),
-                        contents: bytemuck::cast_slice(&tab_bar_vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-
-            let tab_bar_index_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tab_bar_index_buffer"),
-                        contents: bytemuck::cast_slice(&tab_bar_indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
-
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tab_bar_render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            render_pass.set_pipeline(self.bg_pipeline.pipeline());
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, tab_bar_vertex_buffer.slice(..));
-            render_pass.set_index_buffer(tab_bar_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..tab_bar_indices.len() as u32, 0, 0..1);
-        }
-
-        // Render tab titles if tab bar is visible
-        if let Some(tab_bar) = overlay.tab_bar {
-            if tab_bar.visible {
-                let (title_vertices, title_indices) = self.build_tab_title_vertices(tab_bar);
-
-                if !title_vertices.is_empty() {
-                    let title_vertex_buffer =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("tab_title_vertex_buffer"),
-                                contents: bytemuck::cast_slice(&title_vertices),
-                                usage: wgpu::BufferUsages::VERTEX,
-                            });
-
-                    let title_index_buffer =
-                        self.device
-                            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                label: Some("tab_title_index_buffer"),
-                                contents: bytemuck::cast_slice(&title_indices),
-                                usage: wgpu::BufferUsages::INDEX,
-                            });
-
-                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("tab_title_render_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-
-                    render_pass.set_pipeline(self.text_renderer.pipeline());
-                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
-                    render_pass.set_vertex_buffer(0, title_vertex_buffer.slice(..));
-                    render_pass
-                        .set_index_buffer(title_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                    render_pass.draw_indexed(0..title_indices.len() as u32, 0, 0..1);
-                }
+            if !self.tab_bar_cache.title_buffers().is_empty() {
+                render_pass.set_pipeline(self.text_renderer.pipeline());
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
+                self.tab_bar_cache.title_buffers().draw(&mut render_pass);
             }
-        }
-
-        // Render text (offset by tab bar height)
-        self.text_renderer.render(
-            &mut encoder,
-            view,
-            terminal,
-            &self
-                .color_scheme
-                .for_terminal(terminal.palette(), terminal.modes().reverse_video),
-            self.cell_width,
-            self.cell_height,
-            self.tab_bar_height,
-            overlay.cursor_blink_visible,
-            &self.uniform_bind_group,
-        );
-        self.render_images(
-            &mut encoder,
-            view,
-            terminal,
-            (0.0, self.tab_bar_height),
-            None,
-            image::ImageLayer::AboveText,
-        );
-
-        // Render overlays (vim cursor, URL underlines)
-        let (overlay_vertices, overlay_indices) = self.build_overlay_vertices(terminal, overlay);
-        if !overlay_vertices.is_empty() {
-            let overlay_vertex_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("overlay_vertex_buffer"),
-                        contents: bytemuck::cast_slice(&overlay_vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-
-            let overlay_index_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("overlay_index_buffer"),
-                        contents: bytemuck::cast_slice(&overlay_indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
-
-            // Overlay render pass
+            if let Some((slot, quads)) = text_draw {
+                self.text_renderer.draw_prepared(
+                    &mut render_pass,
+                    slot,
+                    quads,
+                    &self.uniform_bind_group,
+                );
+            }
+            if !self.overlay_buffers.is_empty() {
+                render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                self.overlay_buffers.draw(&mut render_pass);
+            }
+        } else {
             {
                 let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("overlay_render_pass"),
+                    label: Some("terminal_render_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: bg_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+
+                render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                self.bg_caches[0].buffers().draw(&mut render_pass);
+            }
+
+            if has_below_text {
+                self.render_images(
+                    &mut encoder,
+                    view,
+                    terminal,
+                    (0.0, self.tab_bar_height),
+                    None,
+                    image::ImageLayer::BelowText,
+                );
+            }
+
+            {
+                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("terminal_foreground_pass"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                         view,
                         resolve_target: None,
@@ -1510,12 +1492,62 @@ impl Renderer {
                     multiview_mask: None,
                 });
 
-                render_pass.set_pipeline(self.bg_pipeline.pipeline());
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                render_pass.set_vertex_buffer(0, overlay_vertex_buffer.slice(..));
-                render_pass
-                    .set_index_buffer(overlay_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..overlay_indices.len() as u32, 0, 0..1);
+                if !self.tab_bar_cache.bg_buffers().is_empty() {
+                    render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
+                }
+                if !self.tab_bar_cache.title_buffers().is_empty() {
+                    render_pass.set_pipeline(self.text_renderer.pipeline());
+                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
+                    self.tab_bar_cache.title_buffers().draw(&mut render_pass);
+                }
+                if let Some((slot, quads)) = text_draw {
+                    self.text_renderer.draw_prepared(
+                        &mut render_pass,
+                        slot,
+                        quads,
+                        &self.uniform_bind_group,
+                    );
+                }
+                if !has_above_text && !self.overlay_buffers.is_empty() {
+                    render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    self.overlay_buffers.draw(&mut render_pass);
+                }
+            }
+
+            if has_above_text {
+                self.render_images(
+                    &mut encoder,
+                    view,
+                    terminal,
+                    (0.0, self.tab_bar_height),
+                    None,
+                    image::ImageLayer::AboveText,
+                );
+                if !self.overlay_buffers.is_empty() {
+                    let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("overlay_render_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    self.overlay_buffers.draw(&mut render_pass);
+                }
             }
         }
 
@@ -1649,6 +1681,7 @@ impl Renderer {
             .tab_bar
             .map_or(crate::tabs::TERMINAL_TOP_PADDING, |tb| tb.content_top());
         self.text_renderer.begin_frame();
+        self.bg_caches.truncate(1);
 
         let mut encoder = self
             .device
@@ -1656,38 +1689,52 @@ impl Renderer {
                 label: Some("render_encoder"),
             });
 
-        let (tab_bar_vertices, tab_bar_indices) = if let Some(tab_bar) = overlay.tab_bar {
-            self.build_tab_bar_vertices(tab_bar)
+        let sessions: Vec<_> = sessions.collect();
+        let full_scene = sessions.iter().any(|session| session.is_full_scene());
+
+        let cursor = terminal.buffer().grid().cursor();
+        let show_cursor = cursor.visible
+            && (!cursor.blinking || overlay.cursor_blink_visible)
+            && !terminal.buffer().is_scrolled();
+        self.prepare_bg_slot(
+            0,
+            "bg_buffers",
+            false,
+            (0.0, self.tab_bar_height),
+            true,
+            false,
+            terminal,
+            show_cursor,
+        );
+        self.prepare_tab_bar(overlay.tab_bar);
+        let text_draw = if full_scene {
+            None
         } else {
-            (Vec::new(), Vec::new())
+            let scheme = self
+                .color_scheme
+                .for_terminal(terminal.palette(), terminal.modes().reverse_video);
+            self.text_renderer.prepare_with_offset(
+                terminal,
+                &scheme,
+                self.cell_width,
+                self.cell_height,
+                0.0,
+                self.tab_bar_height,
+                overlay.cursor_blink_visible,
+            )
         };
 
-        let (bg_vertices, bg_indices) = self.build_background_vertices(terminal, overlay);
+        let has_below_text =
+            !full_scene && self.has_images_in(terminal, image::ImageLayer::BelowText);
+        let bg_load = self.images_under_backgrounds(
+            &mut encoder,
+            view,
+            terminal,
+            (0.0, self.tab_bar_height),
+            wgpu::Color::TRANSPARENT,
+        );
 
-        let bg_vertex_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bg_vertex_buffer"),
-                contents: bytemuck::cast_slice(&bg_vertices),
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-
-        let bg_index_buffer = self
-            .device
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bg_index_buffer"),
-                contents: bytemuck::cast_slice(&bg_indices),
-                usage: wgpu::BufferUsages::INDEX,
-            });
-
-        {
-            let bg_load = self.images_under_backgrounds(
-                &mut encoder,
-                view,
-                terminal,
-                (0.0, self.tab_bar_height),
-                wgpu::Color::TRANSPARENT,
-            );
+        if !has_below_text {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("terminal_render_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1707,17 +1754,40 @@ impl Renderer {
 
             render_pass.set_pipeline(self.bg_pipeline.pipeline());
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, bg_vertex_buffer.slice(..));
-            render_pass.set_index_buffer(bg_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..bg_indices.len() as u32, 0, 0..1);
-        }
+            self.bg_caches[0].buffers().draw(&mut render_pass);
+            self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
+            if let Some((slot, quads)) = text_draw {
+                self.text_renderer.draw_prepared(
+                    &mut render_pass,
+                    slot,
+                    quads,
+                    &self.uniform_bind_group,
+                );
+            }
+        } else {
+            {
+                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("terminal_render_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: bg_load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
 
-        let sessions: Vec<_> = sessions.collect();
-        // A full-scene session hides the grid; inline surfaces are drawn
-        // over it.
-        let full_scene = sessions.iter().any(|session| session.is_full_scene());
+                render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                self.bg_caches[0].buffers().draw(&mut render_pass);
+            }
 
-        if !full_scene {
             self.render_images(
                 &mut encoder,
                 view,
@@ -1726,62 +1796,42 @@ impl Renderer {
                 None,
                 image::ImageLayer::BelowText,
             );
-        }
 
-        if !tab_bar_vertices.is_empty() {
-            let tab_bar_vertex_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tab_bar_vertex_buffer"),
-                        contents: bytemuck::cast_slice(&tab_bar_vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-            let tab_bar_index_buffer =
-                self.device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tab_bar_index_buffer"),
-                        contents: bytemuck::cast_slice(&tab_bar_indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
+            if !self.tab_bar_cache.bg_buffers().is_empty() || text_draw.is_some() {
+                let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("tab_and_text_render_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
 
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("tab_bar_render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            render_pass.set_pipeline(self.bg_pipeline.pipeline());
-            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-            render_pass.set_vertex_buffer(0, tab_bar_vertex_buffer.slice(..));
-            render_pass.set_index_buffer(tab_bar_index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-            render_pass.draw_indexed(0..tab_bar_indices.len() as u32, 0, 0..1);
+                if !self.tab_bar_cache.bg_buffers().is_empty() {
+                    render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
+                }
+                if let Some((slot, quads)) = text_draw {
+                    self.text_renderer.draw_prepared(
+                        &mut render_pass,
+                        slot,
+                        quads,
+                        &self.uniform_bind_group,
+                    );
+                }
+            }
         }
 
         if !full_scene {
-            self.text_renderer.render(
-                &mut encoder,
-                view,
-                terminal,
-                &self
-                    .color_scheme
-                    .for_terminal(terminal.palette(), terminal.modes().reverse_video),
-                self.cell_width,
-                self.cell_height,
-                self.tab_bar_height,
-                overlay.cursor_blink_visible,
-                &self.uniform_bind_group,
-            );
             self.render_images(
                 &mut encoder,
                 view,

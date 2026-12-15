@@ -4,6 +4,7 @@
 //! without pane offset, for use by the background-vertex builders.
 
 use super::{Renderer, Rgba, Vertex};
+use crate::grid::CursorShape;
 
 const MIN_CURSOR_STROKE: f32 = 2.0;
 const MAX_CURSOR_STROKE: f32 = 3.0;
@@ -69,6 +70,44 @@ fn emit_cursor_rect(
     indices.push(base_idx + 3);
 }
 
+/// Emit cursor geometry for `shape` at `(col, row)` with `(cell_width, cell_height)`
+/// and `origin`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_cursor_geometry(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u32>,
+    shape: CursorShape,
+    col: u16,
+    row: u16,
+    (cell_width, cell_height): (f32, f32),
+    (origin_x, origin_y): (f32, f32),
+    color: Rgba,
+) {
+    match shape {
+        CursorShape::Block => {
+            let x0 = col as f32 * cell_width + origin_x;
+            let x1 = (col + 1) as f32 * cell_width + origin_x;
+            let (y0, y1) = cursor_vertical_bounds(row, cell_height, origin_y);
+            emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
+        }
+        CursorShape::Underline => {
+            let x0 = col as f32 * cell_width + origin_x;
+            let x1 = (col + 1) as f32 * cell_width + origin_x;
+            let underline_height = cursor_stroke(cell_height);
+            let y0 = (row + 1) as f32 * cell_height + origin_y - underline_height;
+            let y1 = (row + 1) as f32 * cell_height + origin_y;
+            emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
+        }
+        CursorShape::Bar => {
+            let bar_width = cursor_stroke(cell_width);
+            let x0 = col as f32 * cell_width + origin_x;
+            let x1 = x0 + bar_width;
+            let (y0, y1) = cursor_vertical_bounds(row, cell_height, origin_y);
+            emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
+        }
+    }
+}
+
 impl Renderer {
     /// Emit a block cursor with a small descent bleed below the cell.
     pub(super) fn emit_cursor_block(
@@ -117,57 +156,6 @@ impl Renderer {
         let x0 = col as f32 * self.cell_width;
         let x1 = x0 + bar_width;
         let (y0, y1) = cursor_vertical_bounds(row, self.cell_height, self.tab_bar_height);
-
-        emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
-    }
-
-    /// Emit a block cursor with a small descent bleed below a pane cell.
-    pub(super) fn emit_cursor_block_with_offset(
-        &self,
-        vertices: &mut Vec<Vertex>,
-        indices: &mut Vec<u32>,
-        col: u16,
-        row: u16,
-        color: Rgba,
-    ) {
-        let x0 = col as f32 * self.cell_width + self.pane_offset_x;
-        let x1 = (col + 1) as f32 * self.cell_width + self.pane_offset_x;
-        let (y0, y1) = cursor_vertical_bounds(row, self.cell_height, self.pane_offset_y);
-
-        emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
-    }
-
-    /// Emit a thin underline cursor with pane offset.
-    pub(super) fn emit_cursor_underline_with_offset(
-        &self,
-        vertices: &mut Vec<Vertex>,
-        indices: &mut Vec<u32>,
-        col: u16,
-        row: u16,
-        color: Rgba,
-    ) {
-        let x0 = col as f32 * self.cell_width + self.pane_offset_x;
-        let x1 = (col + 1) as f32 * self.cell_width + self.pane_offset_x;
-        let underline_height = cursor_stroke(self.cell_height);
-        let y0 = (row + 1) as f32 * self.cell_height + self.pane_offset_y - underline_height;
-        let y1 = (row + 1) as f32 * self.cell_height + self.pane_offset_y;
-
-        emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
-    }
-
-    /// Emit a thin bar cursor with pane offset.
-    pub(super) fn emit_cursor_bar_with_offset(
-        &self,
-        vertices: &mut Vec<Vertex>,
-        indices: &mut Vec<u32>,
-        col: u16,
-        row: u16,
-        color: Rgba,
-    ) {
-        let bar_width = cursor_stroke(self.cell_width);
-        let x0 = col as f32 * self.cell_width + self.pane_offset_x;
-        let x1 = x0 + bar_width;
-        let (y0, y1) = cursor_vertical_bounds(row, self.cell_height, self.pane_offset_y);
 
         emit_cursor_rect(vertices, indices, x0, y0, x1, y1, color);
     }

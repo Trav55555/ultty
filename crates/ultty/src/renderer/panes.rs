@@ -4,11 +4,10 @@
 //! including per-pane backgrounds, text, borders, and the shared
 //! tab bar / vim indicator / shortcuts overlay.
 
-use super::block_chars::block_char_rects;
 use super::native_render::{scissor_for, PaneBounds};
-use super::powerline::powerline_triangle;
 use super::{OverlayState, PaneDraw, PaneInfo, Renderer, Rgba, Vertex};
-use crate::grid::{CellFlags, CursorShape, Terminal};
+#[cfg(test)]
+use crate::grid::Terminal;
 use wgpu::util::DeviceExt;
 
 impl Renderer {
@@ -59,24 +58,22 @@ impl Renderer {
             })
             .collect();
         self.retain_native_images(&live_resources);
-        // Update tab bar height from overlay state
         self.tab_bar_height = overlay
             .tab_bar
             .map_or(crate::tabs::TERMINAL_TOP_PADDING, |tb| tb.content_top());
         self.text_renderer.begin_frame();
+        self.bg_caches.truncate(panes.len().max(1));
+        self.prepare_tab_bar(overlay.tab_bar);
 
-        // Clear screen with background color
-        // Convert sRGB colors to linear space for correct rendering in sRGB framebuffer
         let linear_bg = self.color_scheme.background.to_linear();
         {
-            encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear_pass"),
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear_and_chrome_pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view,
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        // Pre-multiplied alpha for transparency support
                         load: wgpu::LoadOp::Clear(wgpu::Color {
                             r: linear_bg.r as f64 * self.opacity as f64,
                             g: linear_bg.g as f64 * self.opacity as f64,
@@ -91,94 +88,17 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-        }
 
-        // Build tab bar vertices if visible
-        if let Some(tab_bar) = overlay.tab_bar {
-            let (tab_bar_vertices, tab_bar_indices) = self.build_tab_bar_vertices(tab_bar);
-            if !tab_bar_vertices.is_empty() {
-                let vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tab_bar_vb"),
-                        contents: bytemuck::cast_slice(&tab_bar_vertices),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                let ib = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("tab_bar_ib"),
-                        contents: bytemuck::cast_slice(&tab_bar_indices),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
-
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("tab_bar_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-
+            if !self.tab_bar_cache.bg_buffers().is_empty() {
                 rp.set_pipeline(self.bg_pipeline.pipeline());
                 rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                rp.set_vertex_buffer(0, vb.slice(..));
-                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rp.draw_indexed(0..tab_bar_indices.len() as u32, 0, 0..1);
+                self.tab_bar_cache.bg_buffers().draw(&mut rp);
             }
-
-            // Render tab titles
-            if tab_bar.visible {
-                let (tv, ti) = self.build_tab_title_vertices(tab_bar);
-                if !tv.is_empty() {
-                    let vb = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("tab_title_vb"),
-                            contents: bytemuck::cast_slice(&tv),
-                            usage: wgpu::BufferUsages::VERTEX,
-                        });
-                    let ib = self
-                        .device
-                        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                            label: Some("tab_title_ib"),
-                            contents: bytemuck::cast_slice(&ti),
-                            usage: wgpu::BufferUsages::INDEX,
-                        });
-
-                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("tab_title_pass"),
-                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                            view,
-                            resolve_target: None,
-                            depth_slice: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        })],
-                        depth_stencil_attachment: None,
-                        timestamp_writes: None,
-                        occlusion_query_set: None,
-                        multiview_mask: None,
-                    });
-
-                    rp.set_pipeline(self.text_renderer.pipeline());
-                    rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    rp.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
-                    rp.set_vertex_buffer(0, vb.slice(..));
-                    rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                    rp.draw_indexed(0..ti.len() as u32, 0, 0..1);
-                }
+            if !self.tab_bar_cache.title_buffers().is_empty() {
+                rp.set_pipeline(self.text_renderer.pipeline());
+                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+                rp.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
+                self.tab_bar_cache.title_buffers().draw(&mut rp);
             }
         }
 
@@ -219,8 +139,7 @@ impl Renderer {
         }
         let surface = self.surface_size();
 
-        // Render each pane
-        for pane in panes {
+        for (pane_idx, pane) in panes.iter().enumerate() {
             let terminal = pane.terminal;
             let info = &pane.info;
             self.pane_offset_x = info.x;
@@ -228,9 +147,14 @@ impl Renderer {
             let cursor_blink_visible =
                 pane_cursor_blink_visible(overlay.cursor_blink_visible, info.is_focused);
 
-            // Images under cell backgrounds draw first; the frame was
-            // cleared to the default background.
-            if !pane.sessions.iter().any(|session| session.is_full_scene()) {
+            let scenes: Vec<_> = pane
+                .sessions
+                .iter()
+                .copied()
+                .filter(|session| session.is_full_scene())
+                .collect();
+
+            if scenes.is_empty() {
                 if let Some(scissor) = scissor_for(pane_bounds(info), surface) {
                     self.render_images(
                         encoder,
@@ -243,81 +167,124 @@ impl Renderer {
                 }
             }
 
-            // Render pane backgrounds
-            let (bg_v, bg_i) =
-                self.build_background_vertices_with_offset(terminal, cursor_blink_visible);
-            if !bg_v.is_empty() {
-                let vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("pane_bg_vb"),
-                        contents: bytemuck::cast_slice(&bg_v),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                let ib = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("pane_bg_ib"),
-                        contents: bytemuck::cast_slice(&bg_i),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
+            let cursor = terminal.buffer().grid().cursor();
+            let show_cursor = cursor.visible && (!cursor.blinking || cursor_blink_visible);
+            self.prepare_bg_slot(
+                pane_idx,
+                "pane_bg_buffers",
+                true,
+                (self.pane_offset_x, self.pane_offset_y),
+                false,
+                true,
+                terminal,
+                show_cursor,
+            );
 
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("pane_bg_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-
-                rp.set_pipeline(self.bg_pipeline.pipeline());
-                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                rp.set_vertex_buffer(0, vb.slice(..));
-                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rp.draw_indexed(0..bg_i.len() as u32, 0, 0..1);
-            }
-
-            let scenes: Vec<_> = pane
-                .sessions
-                .iter()
-                .copied()
-                .filter(|session| session.is_full_scene())
-                .collect();
             if scenes.is_empty() {
-                if let Some(scissor) = scissor_for(pane_bounds(info), surface) {
-                    self.render_images(
-                        encoder,
-                        view,
-                        terminal,
-                        (self.pane_offset_x, self.pane_offset_y),
-                        Some(scissor),
-                        super::image::ImageLayer::BelowText,
-                    );
-                }
-                // Render pane text
-                self.text_renderer.render_with_offset(
-                    encoder,
-                    view,
+                let scheme = self
+                    .color_scheme
+                    .for_terminal(terminal.palette(), terminal.modes().reverse_video);
+                let text_draw = self.text_renderer.prepare_with_offset(
                     terminal,
-                    &self
-                        .color_scheme
-                        .for_terminal(terminal.palette(), terminal.modes().reverse_video),
+                    &scheme,
                     self.cell_width,
                     self.cell_height,
                     self.pane_offset_x,
                     self.pane_offset_y,
                     cursor_blink_visible,
-                    &self.uniform_bind_group,
                 );
+                let has_below_text =
+                    self.has_images_in(terminal, super::image::ImageLayer::BelowText);
+
+                if !has_below_text {
+                    if !self.bg_caches[pane_idx].buffers().is_empty() || text_draw.is_some() {
+                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("pane_bg_and_text_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        if !self.bg_caches[pane_idx].buffers().is_empty() {
+                            rp.set_pipeline(self.bg_pipeline.pipeline());
+                            rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+                            self.bg_caches[pane_idx].buffers().draw(&mut rp);
+                        }
+                        if let Some((slot, quads)) = text_draw {
+                            self.text_renderer.draw_prepared(
+                                &mut rp,
+                                slot,
+                                quads,
+                                &self.uniform_bind_group,
+                            );
+                        }
+                    }
+                } else {
+                    if !self.bg_caches[pane_idx].buffers().is_empty() {
+                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("pane_bg_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        rp.set_pipeline(self.bg_pipeline.pipeline());
+                        rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        self.bg_caches[pane_idx].buffers().draw(&mut rp);
+                    }
+                    if let Some(scissor) = scissor_for(pane_bounds(info), surface) {
+                        self.render_images(
+                            encoder,
+                            view,
+                            terminal,
+                            (self.pane_offset_x, self.pane_offset_y),
+                            Some(scissor),
+                            super::image::ImageLayer::BelowText,
+                        );
+                    }
+                    if let Some((slot, quads)) = text_draw {
+                        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("pane_text_pass"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                resolve_target: None,
+                                depth_slice: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Load,
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+                        self.text_renderer.draw_prepared(
+                            &mut rp,
+                            slot,
+                            quads,
+                            &self.uniform_bind_group,
+                        );
+                    }
+                }
                 if info.is_focused {
                     if let Some(search_bar) = overlay.search_bar {
                         let (matches, current_match) = search_bar.matches();
@@ -403,28 +370,49 @@ impl Renderer {
                         self.render_native_surfaces(encoder, view, *session, &origins, bounds);
                     }
                 }
-            } else if !native_cached {
-                // The scenes hide the grid: one batch for this pane, drawn
-                // within its rectangle.
-                let bounds = pane_bounds(info);
-                let origin = (bounds.0, bounds.1);
-                let regions: usize = scenes
-                    .iter()
-                    .map(|session| session.scene().iter_depth_first().count())
-                    .sum();
-                let mut native = self.native_vertices_for(regions);
-                for session in scenes {
-                    self.build_native_session_vertices(
-                        session,
-                        origin,
-                        Some(bounds),
-                        (!pane.selection.is_empty()).then_some(pane.selection.as_slice()),
-                        0,
-                        &mut native,
-                    );
+            } else {
+                if !self.bg_caches[pane_idx].buffers().is_empty() {
+                    let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("pane_bg_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view,
+                            resolve_target: None,
+                            depth_slice: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    rp.set_pipeline(self.bg_pipeline.pipeline());
+                    rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+                    self.bg_caches[pane_idx].buffers().draw(&mut rp);
                 }
-                if let Some(scissor) = scissor_for(bounds, surface) {
-                    self.draw_native_vertices(encoder, view, native, Some(scissor));
+                if !native_cached {
+                    let bounds = pane_bounds(info);
+                    let origin = (bounds.0, bounds.1);
+                    let regions: usize = scenes
+                        .iter()
+                        .map(|session| session.scene().iter_depth_first().count())
+                        .sum();
+                    let mut native = self.native_vertices_for(regions);
+                    for session in scenes {
+                        self.build_native_session_vertices(
+                            session,
+                            origin,
+                            Some(bounds),
+                            (!pane.selection.is_empty()).then_some(pane.selection.as_slice()),
+                            0,
+                            &mut native,
+                        );
+                    }
+                    if let Some(scissor) = scissor_for(bounds, surface) {
+                        self.draw_native_vertices(encoder, view, native, Some(scissor));
+                    }
                 }
             }
         }
@@ -437,6 +425,8 @@ impl Renderer {
             self.cached_native_panes = native_panes;
         }
 
+        let mut all_border_v = Vec::with_capacity(panes.len() * 20);
+        let mut all_border_i = Vec::with_capacity(panes.len() * 30);
         for pane in panes {
             let info = &pane.info;
             let (border_color, border_width, accent_pill) = if info.control_input_active {
@@ -456,45 +446,38 @@ impl Renderer {
                 border_width,
                 accent_pill,
             );
-            if !bv.is_empty() {
-                let vb = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("pane_border_vb"),
-                        contents: bytemuck::cast_slice(&bv),
-                        usage: wgpu::BufferUsages::VERTEX,
-                    });
-                let ib = self
-                    .device
-                    .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                        label: Some("pane_border_ib"),
-                        contents: bytemuck::cast_slice(&bi),
-                        usage: wgpu::BufferUsages::INDEX,
-                    });
+            let base = all_border_v.len() as u32;
+            all_border_v.extend(bv);
+            all_border_i.extend(bi.into_iter().map(|idx| idx + base));
+        }
+        if !all_border_v.is_empty() {
+            self.pane_border_buffers.upload(
+                &self.device,
+                &self.queue,
+                "pane_border_buffers",
+                &all_border_v,
+                &all_border_i,
+            );
+            let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pane_border_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
 
-                let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("pane_border_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view,
-                        resolve_target: None,
-                        depth_slice: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                    multiview_mask: None,
-                });
-
-                rp.set_pipeline(self.bg_pipeline.pipeline());
-                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                rp.set_vertex_buffer(0, vb.slice(..));
-                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                rp.draw_indexed(0..bi.len() as u32, 0, 0..1);
-            }
+            rp.set_pipeline(self.bg_pipeline.pipeline());
+            rp.set_bind_group(0, &self.uniform_bind_group, &[]);
+            self.pane_border_buffers.draw(&mut rp);
         }
 
         // Reset pane offset
@@ -619,239 +602,6 @@ impl Renderer {
                 }
             }
         }
-    }
-
-    /// Build background vertices with pane offset.
-    pub(super) fn build_background_vertices_with_offset(
-        &self,
-        terminal: &Terminal,
-        cursor_blink_visible: bool,
-    ) -> (Vec<Vertex>, Vec<u32>) {
-        let buffer = terminal.buffer();
-        let dims = terminal.dimensions();
-        let scheme = self
-            .color_scheme
-            .for_terminal(terminal.palette(), terminal.modes().reverse_video);
-        // Cells in this color need no quad: the frame was cleared to it.
-        // Under reverse video the screen's default background differs from
-        // it, so those cells are drawn too.
-        let cleared = self.color_scheme.background;
-        let selection_bg = scheme.selection_background();
-        let selection = terminal.selection();
-        // Pre-allocate based on terminal size: ~1 bg run per row on average = rows quads
-        let est_quads = dims.rows as usize * 4;
-        let mut vertices = Vec::with_capacity(est_quads * 4);
-        let mut indices = Vec::with_capacity(est_quads * 6);
-
-        for row_idx in 0..dims.rows {
-            let row = match buffer.visible_row(row_idx) {
-                Some(r) => r,
-                None => continue,
-            };
-
-            let mut run_start = 0u16;
-            let mut run_color: Option<Rgba> = None;
-
-            for col_idx in 0..dims.cols {
-                let cell = match row.cell(col_idx) {
-                    Some(c) => c,
-                    None => continue,
-                };
-
-                let is_selected = selection.is_some_and(|sel| sel.contains(col_idx, row_idx));
-                let bg_color = if is_selected {
-                    selection_bg
-                } else if cell.has_flag(CellFlags::REVERSE) {
-                    scheme.resolve(cell.fg(), true)
-                } else {
-                    scheme.resolve(cell.bg(), false)
-                };
-
-                let should_flush = match run_color {
-                    None => false,
-                    Some(rc) => rc != bg_color,
-                };
-
-                if should_flush {
-                    if let Some(color) = run_color {
-                        if color != cleared {
-                            self.emit_quad_with_offset(
-                                &mut vertices,
-                                &mut indices,
-                                run_start,
-                                col_idx,
-                                row_idx,
-                                color,
-                            );
-                        }
-                    }
-                    run_start = col_idx;
-                }
-
-                run_color = Some(bg_color);
-            }
-
-            if let Some(color) = run_color {
-                if color != cleared {
-                    self.emit_quad_with_offset(
-                        &mut vertices,
-                        &mut indices,
-                        run_start,
-                        dims.cols,
-                        row_idx,
-                        color,
-                    );
-                }
-            }
-        }
-
-        // Block characters (U+2580..U+259F) rendered as solid quads for pixel-perfect cell fill
-        for row_idx in 0..dims.rows {
-            let row = match buffer.visible_row(row_idx) {
-                Some(r) => r,
-                None => continue,
-            };
-            for col_idx in 0..dims.cols {
-                let cell = match row.cell(col_idx) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let ch = cell.char();
-                if let Some((rects, count)) = block_char_rects(ch) {
-                    let fg = if cell.has_flag(CellFlags::REVERSE) {
-                        scheme.resolve(cell.bg(), false)
-                    } else {
-                        scheme.resolve(cell.fg(), true)
-                    };
-                    let fg = if cell.has_flag(CellFlags::DIM) {
-                        Rgba::new(fg.r * 0.65, fg.g * 0.65, fg.b * 0.65, fg.a)
-                    } else {
-                        fg
-                    };
-                    let c = fg.to_array();
-                    let cx = (col_idx as f32 * self.cell_width + self.pane_offset_x).round();
-                    let cy = (row_idx as f32 * self.cell_height + self.pane_offset_y).round();
-                    for &(rx, ry, rw, rh) in &rects[..count] {
-                        let x0 = (cx + rx * self.cell_width).round();
-                        let y0 = (cy + ry * self.cell_height).round();
-                        let w = (rw * self.cell_width).round();
-                        let h = (rh * self.cell_height).round();
-                        let base = vertices.len() as u32;
-                        vertices.push(Vertex {
-                            position: [x0, y0],
-                            tex_coord: [0.0, 0.0],
-                            color: c,
-                            is_color: 0,
-                        });
-                        vertices.push(Vertex {
-                            position: [x0 + w, y0],
-                            tex_coord: [0.0, 0.0],
-                            color: c,
-                            is_color: 0,
-                        });
-                        vertices.push(Vertex {
-                            position: [x0 + w, y0 + h],
-                            tex_coord: [0.0, 0.0],
-                            color: c,
-                            is_color: 0,
-                        });
-                        vertices.push(Vertex {
-                            position: [x0, y0 + h],
-                            tex_coord: [0.0, 0.0],
-                            color: c,
-                            is_color: 0,
-                        });
-                        indices.push(base);
-                        indices.push(base + 1);
-                        indices.push(base + 2);
-                        indices.push(base);
-                        indices.push(base + 2);
-                        indices.push(base + 3);
-                    }
-                }
-            }
-        }
-
-        // Full Powerline separators rendered as solid triangles for edge-to-edge
-        // statusline transitions.
-        for row_idx in 0..dims.rows {
-            let row = match buffer.visible_row(row_idx) {
-                Some(r) => r,
-                None => continue,
-            };
-            for col_idx in 0..dims.cols {
-                let cell = match row.cell(col_idx) {
-                    Some(c) => c,
-                    None => continue,
-                };
-                let Some(direction) = powerline_triangle(cell.char()) else {
-                    continue;
-                };
-
-                let fg = if cell.has_flag(CellFlags::REVERSE) {
-                    scheme.resolve(cell.bg(), false)
-                } else {
-                    scheme.resolve(cell.fg(), true)
-                };
-                let fg = if cell.has_flag(CellFlags::DIM) {
-                    Rgba::new(fg.r * 0.65, fg.g * 0.65, fg.b * 0.65, fg.a)
-                } else {
-                    fg
-                };
-                self.emit_powerline_triangle(
-                    &mut vertices,
-                    &mut indices,
-                    (col_idx as f32 * self.cell_width + self.pane_offset_x).round(),
-                    (row_idx as f32 * self.cell_height + self.pane_offset_y).round(),
-                    self.cell_width.round(),
-                    self.cell_height.round(),
-                    direction,
-                    fg,
-                );
-            }
-        }
-
-        // Draw cursor
-        let cursor = terminal.buffer().grid().cursor();
-        let should_show_cursor = cursor.visible && (!cursor.blinking || cursor_blink_visible);
-
-        if should_show_cursor {
-            let cursor_color = scheme.cursor;
-            let col = cursor.position.col;
-            let row = cursor.position.row;
-
-            match cursor.shape {
-                CursorShape::Block => {
-                    self.emit_cursor_block_with_offset(
-                        &mut vertices,
-                        &mut indices,
-                        col,
-                        row,
-                        cursor_color,
-                    );
-                }
-                CursorShape::Underline => {
-                    self.emit_cursor_underline_with_offset(
-                        &mut vertices,
-                        &mut indices,
-                        col,
-                        row,
-                        cursor_color,
-                    );
-                }
-                CursorShape::Bar => {
-                    self.emit_cursor_bar_with_offset(
-                        &mut vertices,
-                        &mut indices,
-                        col,
-                        row,
-                        cursor_color,
-                    );
-                }
-            }
-        }
-
-        (vertices, indices)
     }
 
     /// Emit a quad with pane offset.

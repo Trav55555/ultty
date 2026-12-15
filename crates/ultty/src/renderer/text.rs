@@ -5,7 +5,7 @@ use super::decoration::{strikethrough_quad, underline_quads, DecorationMetrics, 
 use super::emoji::{emoji_presentation, pick_emoji_family};
 use super::pipeline::TextPipeline;
 use super::powerline::is_powerline_triangle;
-use super::text_cache::{GridTextCache, GridTextKey};
+use super::text_cache::{BufferStamp, GridTextCache};
 use super::{ColorScheme, Rgba, Vertex};
 use crate::config::{FontConfig, FontMetricsMode};
 use crate::grid::{
@@ -162,10 +162,17 @@ fn ligature_run_end(row: &RowView<'_>, start: u16, cols: u16, fonts: &FontSelect
     end
 }
 
-/// Programming-font ligatures join punctuation (`=>`, `!=`, `->`), so a run
-/// of letters and digits gains nothing from run shaping.
+/// Programming-font ligatures join adjacent punctuation (`=>`, `!=`, `->`,
+/// `::`, `//`) or specific tokens (`0x`, `www`), so runs with only isolated
+/// punctuation (like timestamps or file paths) skip full run shaping.
 fn could_ligate(text: &str) -> bool {
-    text.bytes().any(|b| b.is_ascii_punctuation())
+    let bytes = text.as_bytes();
+    bytes
+        .windows(2)
+        .any(|w| w[0].is_ascii_punctuation() && w[1].is_ascii_punctuation())
+        || text.contains("0x")
+        || text.contains("0X")
+        || text.contains("www")
 }
 
 /// Decide which requested styles the matched face cannot provide.
@@ -621,13 +628,40 @@ impl FontGridKey {
     }
 }
 
+const ASCII_GLYPH_SLOTS: usize = 94 * 8;
+
+#[inline]
+fn ascii_glyph_slot(ch: char, ligatures: bool, style: CellStyle) -> Option<usize> {
+    let code = ch as u32;
+    if (0x21..=0x7E).contains(&code) {
+        let bits =
+            (ligatures as usize) | ((style.bold as usize) << 1) | ((style.italic as usize) << 2);
+        Some(((code as usize - 0x21) << 3) | bits)
+    } else {
+        None
+    }
+}
+
 struct FontGridState {
     atlas: GlyphAtlas,
     shaping_cache: HashMap<ShapingCacheKey, ShapedGlyph>,
+    ascii_epoch: u64,
+    ascii_glyphs: Box<[Option<(ShapedGlyph, GlyphInfo)>; ASCII_GLYPH_SLOTS]>,
     /// Shaped runs for ligatures; see [`ligature_run_end`].
     run_cache: TextShapeCache<(u16, ShapedGlyph)>,
     /// Shaped multi-codepoint graphemes (combining marks, ZWJ emoji, flags).
     cluster_cache: TextShapeCache<ShapedGlyph>,
+}
+
+impl FontGridState {
+    #[inline]
+    fn ensure_ascii_epoch(&mut self) {
+        let epoch = self.atlas.epoch();
+        if self.ascii_epoch != epoch {
+            self.ascii_glyphs.fill(None);
+            self.ascii_epoch = epoch;
+        }
+    }
 }
 
 /// Shared glyph atlas and shaping caches for one `(font config, physical size)`
@@ -675,6 +709,8 @@ impl FontGrid {
             fonts: fonts.selection.clone(),
             emoji_family: fonts.emoji_family.clone(),
             state: Mutex::new(FontGridState {
+                ascii_epoch: atlas.epoch(),
+                ascii_glyphs: Box::new([None; ASCII_GLYPH_SLOTS]),
                 atlas,
                 shaping_cache: HashMap::with_capacity(256),
                 run_cache: Default::default(),
@@ -861,6 +897,22 @@ struct GridBuffers {
     /// Quads whose indices `index` already holds. The shared index list
     /// only ever grows, so they stay valid for any draw up to that size.
     indexed_quads: usize,
+    uploaded_draw: Option<(usize, u64)>,
+    uploaded_quads: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GridUploadDiff {
+    Unchanged,
+    InPlaceRows {
+        rows: [(usize, u64); 4],
+        count: usize,
+    },
+    TailFrom {
+        start_row: usize,
+        byte_offset: u64,
+    },
+    Full,
 }
 
 /// Smallest buffer the pool allocates, so ordinary frames never regrow.
@@ -1375,8 +1427,9 @@ impl TextRenderer {
     /// staging memory: gathering them into one vector first copied every
     /// vertex of the frame one more time. Indices are uploaded only when the
     /// slot holds fewer than this draw needs.
-    fn upload_grid(&mut self, draw: usize) -> usize {
+    fn upload_grid(&mut self, draw: usize, prev_version: u64, diff: GridUploadDiff) -> usize {
         let quads = self.frame_quads;
+        let version = self.grid_caches[draw].version();
         let vertex_len = (quads * 4 * std::mem::size_of::<Vertex>()) as u64;
         let index_len = (quads * 6 * std::mem::size_of::<u32>()) as u64;
         let slot = self.grid_buffers_used;
@@ -1396,9 +1449,12 @@ impl TextRenderer {
                     index_len,
                 ),
                 indexed_quads: 0,
+                uploaded_draw: None,
+                uploaded_quads: 0,
             });
         }
         let buffers = &mut self.grid_buffers[slot];
+        let mut vertex_reallocated = false;
         if buffers.vertex.size() < vertex_len {
             buffers.vertex = grid_buffer(
                 &self.device,
@@ -1406,6 +1462,8 @@ impl TextRenderer {
                 wgpu::BufferUsages::VERTEX,
                 vertex_len,
             );
+            buffers.uploaded_draw = None;
+            vertex_reallocated = true;
         }
         if buffers.index.size() < index_len {
             buffers.index = grid_buffer(
@@ -1416,16 +1474,72 @@ impl TextRenderer {
             );
             buffers.indexed_quads = 0;
         }
-        if let Some(size) = wgpu::BufferSize::new(vertex_len) {
-            if let Some(mut view) = self.queue.write_buffer_with(&buffers.vertex, 0, size) {
-                let mut offset = 0;
-                for row in self.grid_caches[draw].vertices() {
-                    let bytes: &[u8] = bytemuck::cast_slice(row);
-                    view.slice(offset..offset + bytes.len())
-                        .copy_from_slice(bytes);
-                    offset += bytes.len();
+        let base_matches =
+            !vertex_reallocated && buffers.uploaded_draw == Some((draw, prev_version));
+        let exact_match = !vertex_reallocated
+            && buffers.uploaded_draw == Some((draw, version))
+            && buffers.uploaded_quads == quads;
+        if !exact_match {
+            let effective = if base_matches {
+                diff
+            } else {
+                GridUploadDiff::Full
+            };
+            match effective {
+                GridUploadDiff::Unchanged => {}
+                GridUploadDiff::InPlaceRows { rows, count } => {
+                    for &(row, byte_offset) in &rows[..count] {
+                        let slice = self.grid_caches[draw].row_vertices(row);
+                        if !slice.is_empty() {
+                            self.queue.write_buffer(
+                                &buffers.vertex,
+                                byte_offset,
+                                bytemuck::cast_slice(slice),
+                            );
+                        }
+                    }
+                }
+                GridUploadDiff::TailFrom {
+                    start_row,
+                    byte_offset,
+                } => {
+                    let tail_len = vertex_len.saturating_sub(byte_offset);
+                    if let Some(size) = wgpu::BufferSize::new(tail_len) {
+                        if let Some(mut view) =
+                            self.queue
+                                .write_buffer_with(&buffers.vertex, byte_offset, size)
+                        {
+                            let mut offset = 0;
+                            let row_count = self.grid_caches[draw].row_count();
+                            for row_idx in start_row..row_count {
+                                let bytes: &[u8] = bytemuck::cast_slice(
+                                    self.grid_caches[draw].row_vertices(row_idx),
+                                );
+                                view.slice(offset..offset + bytes.len())
+                                    .copy_from_slice(bytes);
+                                offset += bytes.len();
+                            }
+                        }
+                    }
+                }
+                GridUploadDiff::Full => {
+                    if let Some(size) = wgpu::BufferSize::new(vertex_len) {
+                        if let Some(mut view) =
+                            self.queue.write_buffer_with(&buffers.vertex, 0, size)
+                        {
+                            let mut offset = 0;
+                            for row in self.grid_caches[draw].vertices() {
+                                let bytes: &[u8] = bytemuck::cast_slice(row);
+                                view.slice(offset..offset + bytes.len())
+                                    .copy_from_slice(bytes);
+                                offset += bytes.len();
+                            }
+                        }
+                    }
                 }
             }
+            buffers.uploaded_draw = Some((draw, version));
+            buffers.uploaded_quads = quads;
         }
         if buffers.indexed_quads < quads {
             extend_quad_indices(&mut self.quad_indices, quads);
@@ -1722,6 +1836,58 @@ impl TextRenderer {
         )
     }
 
+    /// Prepare and upload text vertices for `terminal` without opening a render
+    /// pass, returning `(buffer_slot, quad_count)` for [`Self::draw_prepared`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_with_offset(
+        &mut self,
+        terminal: &Terminal,
+        color_scheme: &ColorScheme,
+        cell_width: f32,
+        cell_height: f32,
+        x_offset: f32,
+        y_offset: f32,
+        cursor_blink_visible: bool,
+    ) -> Option<(usize, usize)> {
+        let (draw, prev_version, diff) = self.build_text_vertices_with_offset(
+            terminal,
+            color_scheme,
+            cell_width,
+            cell_height,
+            x_offset,
+            y_offset,
+            cursor_blink_visible,
+        );
+        if self.frame_quads == 0 {
+            return None;
+        }
+        let slot = self.upload_grid(draw, prev_version, diff);
+        Some((slot, self.frame_quads))
+    }
+
+    /// Issue the draw call for a prepared text slot inside an active render pass.
+    pub(super) fn draw_prepared<'a>(
+        &'a self,
+        render_pass: &mut wgpu::RenderPass<'a>,
+        slot: usize,
+        quads: usize,
+        uniform_bind_group: &'a wgpu::BindGroup,
+    ) {
+        let index_count = quads * 6;
+        let vertex_bytes = (quads * 4 * std::mem::size_of::<Vertex>()) as u64;
+        let index_bytes = (index_count * std::mem::size_of::<u32>()) as u64;
+        let buffers = &self.grid_buffers[slot];
+        render_pass.set_pipeline(self.pipeline.pipeline());
+        render_pass.set_bind_group(0, uniform_bind_group, &[]);
+        render_pass.set_bind_group(1, self.atlas_bind_group.as_ref(), &[]);
+        render_pass.set_vertex_buffer(0, buffers.vertex.slice(..vertex_bytes));
+        render_pass.set_index_buffer(
+            buffers.index.slice(..index_bytes),
+            wgpu::IndexFormat::Uint32,
+        );
+        render_pass.draw_indexed(0..index_count as u32, 0, 0..1);
+    }
+
     /// Render text from terminal state with X and Y offset.
     #[allow(clippy::too_many_arguments)]
     pub fn render_with_offset(
@@ -1737,7 +1903,7 @@ impl TextRenderer {
         cursor_blink_visible: bool,
         uniform_bind_group: &wgpu::BindGroup,
     ) {
-        let draw = self.build_text_vertices_with_offset(
+        let Some((slot, quads)) = self.prepare_with_offset(
             terminal,
             color_scheme,
             cell_width,
@@ -1745,17 +1911,9 @@ impl TextRenderer {
             x_offset,
             y_offset,
             cursor_blink_visible,
-        );
-
-        if self.frame_quads == 0 {
+        ) else {
             return;
-        }
-
-        let slot = self.upload_grid(draw);
-        let index_count = self.frame_quads * 6;
-        let vertex_bytes = (self.frame_quads * 4 * std::mem::size_of::<Vertex>()) as u64;
-        let index_bytes = (index_count * std::mem::size_of::<u32>()) as u64;
-        let buffers = &self.grid_buffers[slot];
+        };
 
         // Render pass for text
         {
@@ -1775,23 +1933,14 @@ impl TextRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-
-            render_pass.set_pipeline(self.pipeline.pipeline());
-            render_pass.set_bind_group(0, uniform_bind_group, &[]);
-            render_pass.set_bind_group(1, self.atlas_bind_group.as_ref(), &[]);
-            render_pass.set_vertex_buffer(0, buffers.vertex.slice(..vertex_bytes));
-            render_pass.set_index_buffer(
-                buffers.index.slice(..index_bytes),
-                wgpu::IndexFormat::Uint32,
-            );
-            render_pass.draw_indexed(0..index_count as u32, 0, 0..1);
+            self.draw_prepared(&mut render_pass, slot, quads, uniform_bind_group);
         }
     }
 
     /// Bring this draw's cached grid rows up to date, rebuilding only the
     /// rows whose content, cursor, or drawing parameters changed since the
-    /// same draw in the previous frame. Returns the draw's index into
-    /// `grid_caches` and sets `frame_quads` to its number of quads.
+    /// same draw in the previous frame. Returns `(draw, prev_version, diff)`
+    /// and sets `frame_quads` to its number of quads.
     #[allow(clippy::too_many_arguments)]
     fn build_text_vertices_with_offset(
         &mut self,
@@ -1802,7 +1951,7 @@ impl TextRenderer {
         x_offset: f32,
         y_offset: f32,
         cursor_blink_visible: bool,
-    ) -> usize {
+    ) -> (usize, u64, GridUploadDiff) {
         let draw = self.grid_draws;
         self.grid_draws += 1;
         if self.grid_caches.len() <= draw {
@@ -1810,53 +1959,88 @@ impl TextRenderer {
                 .resize_with(draw + 1, GridTextCache::default);
         }
         let mut cache = std::mem::take(&mut self.grid_caches[draw]);
+        let prev_version = cache.version();
 
         let term_buffer = terminal.buffer();
         let dims = terminal.dimensions();
         let atlas_epoch = self.grid.state_lock().atlas.epoch();
-        cache.begin(
-            GridTextKey {
-                scheme: color_scheme.clone(),
-                cell_size: (cell_width, cell_height),
-                origin: (x_offset, y_offset),
-                atlas_epoch,
-                ligatures: self.ligatures,
-                font_generation: self.font_generation,
-            },
+        let invalidated = cache.begin_ref(
+            color_scheme,
+            (cell_width, cell_height),
+            (x_offset, y_offset),
+            atlas_epoch,
+            self.ligatures,
+            self.font_generation,
             dims.rows,
         );
+        let stamp = BufferStamp::of(terminal);
         let block_cursor = block_cursor_cell(terminal, cursor_blink_visible);
         let selection = terminal.selection();
+        if !invalidated && cache.matches_unchanged(stamp, block_cursor, selection) {
+            self.frame_quads = cache.vertices().map(<[Vertex]>::len).sum::<usize>() / 4;
+            self.grid_caches[draw] = cache;
+            return (draw, prev_version, GridUploadDiff::Unchanged);
+        }
+        let prev_version_filter = if !invalidated {
+            cache
+                .last_stamp()
+                .filter(|&prev| stamp.can_use_row_versions(prev))
+                .map(|prev| prev.content_version)
+        } else {
+            None
+        };
+        let shifted = !invalidated
+            && prev_version_filter.is_none()
+            && cache.try_shift_scroll(term_buffer, dims.rows, cell_height);
         let grid = Arc::clone(&self.grid);
         let font_system = self.font_grids.font_system().clone();
         let mut grid_state: Option<MutexGuard<'_, FontGridState>> = None;
         let mut buffers: Option<(Buffer, Buffer)> = None;
+        let mut first_dirty: Option<usize> = None;
+        let mut dirty_count = 0usize;
+        let mut in_place_rows = [0usize; 4];
+        let mut len_changed = invalidated || shifted;
 
         for row_idx in 0..dims.rows {
-            let Some(row) = term_buffer.visible_row(row_idx) else {
-                cache.store_empty(row_idx);
-                continue;
-            };
             let cursor_col = block_cursor
                 .filter(|&(_, cursor_row)| cursor_row == row_idx)
                 .map(|(col, _)| col);
             let selected = selection.and_then(|sel| selected_span(sel, row_idx, dims.cols));
+            if let Some(prev_cv) = prev_version_filter {
+                if !term_buffer
+                    .grid()
+                    .rows_changed_since(prev_cv, row_idx..=row_idx)
+                    && cache.row_matches_meta(row_idx, cursor_col, selected)
+                {
+                    continue;
+                }
+            }
+            let Some(row) = term_buffer.visible_row(row_idx) else {
+                let old_len = cache.row_vertex_len(row_idx);
+                cache.store_empty(row_idx);
+                if old_len != 0 {
+                    first_dirty.get_or_insert(row_idx as usize);
+                    dirty_count += 1;
+                    len_changed = true;
+                }
+                continue;
+            };
             if cache.is_current(row_idx, &row, cursor_col, selected) {
                 continue;
             }
-            let state = grid_state.get_or_insert_with(|| grid.state_lock());
-            let (buffer, run_buffer) = buffers.get_or_insert_with(|| {
-                let mut fs = font_system.lock();
-                shaping_buffers(&mut fs, self.metrics, cell_width, cell_height, dims.cols)
+            let state = grid_state.get_or_insert_with(|| {
+                let mut locked = grid.state_lock();
+                locked.ensure_ascii_epoch();
+                locked
             });
+            let old_len = cache.row_vertex_len(row_idx);
             let mut vertices = cache.take_vertices(row_idx);
             self.build_row_vertices(
                 &grid,
                 state,
                 &font_system,
                 &mut vertices,
-                buffer,
-                run_buffer,
+                &mut buffers,
                 &row,
                 row_idx,
                 cursor_col,
@@ -1867,12 +2051,50 @@ impl TextRenderer {
                 dims.cols,
             );
             debug_assert_eq!(vertices.len() % 4, 0, "grid geometry is quads");
+            if vertices.len() != old_len {
+                len_changed = true;
+            } else if dirty_count < in_place_rows.len() {
+                in_place_rows[dirty_count] = row_idx as usize;
+            }
+            first_dirty.get_or_insert(row_idx as usize);
+            dirty_count += 1;
             cache.store(row_idx, &row, cursor_col, selected, vertices);
         }
 
+        cache.record_stamp(stamp, block_cursor, selection);
+
         self.frame_quads = cache.vertices().map(<[Vertex]>::len).sum::<usize>() / 4;
+        let diff = if invalidated || shifted {
+            GridUploadDiff::Full
+        } else if dirty_count == 0 {
+            GridUploadDiff::Unchanged
+        } else if !len_changed && dirty_count <= in_place_rows.len() {
+            let mut rows = [(0usize, 0u64); 4];
+            let mut running_verts = 0usize;
+            let mut prev_row = 0usize;
+            for (slot_idx, &row) in in_place_rows[..dirty_count].iter().enumerate() {
+                for r in prev_row..row {
+                    running_verts += cache.row_vertices(r).len();
+                }
+                let byte_offset = (running_verts * std::mem::size_of::<Vertex>()) as u64;
+                rows[slot_idx] = (row, byte_offset);
+                prev_row = row;
+            }
+            GridUploadDiff::InPlaceRows {
+                rows,
+                count: dirty_count,
+            }
+        } else {
+            let start_row = first_dirty.unwrap_or(0);
+            let prefix_verts: usize = (0..start_row).map(|r| cache.row_vertices(r).len()).sum();
+            let byte_offset = (prefix_verts * std::mem::size_of::<Vertex>()) as u64;
+            GridUploadDiff::TailFrom {
+                start_row,
+                byte_offset,
+            }
+        };
         self.grid_caches[draw] = cache;
-        draw
+        (draw, prev_version, diff)
     }
 
     /// Append the glyph and decoration quads of screen row `row_idx`.
@@ -1883,8 +2105,7 @@ impl TextRenderer {
         state: &mut FontGridState,
         font_system: &SharedFontSystem,
         vertices: &mut Vec<Vertex>,
-        buffer: &mut Buffer,
-        run_buffer: &mut Buffer,
+        buffers: &mut Option<(Buffer, Buffer)>,
         row: &RowView<'_>,
         row_idx: u16,
         cursor_col: Option<u16>,
@@ -1901,6 +2122,7 @@ impl TextRenderer {
         let mut cluster_inks: Vec<Option<GlyphInfo>> = Vec::new();
         // Cells before this column had their glyphs drawn by a run.
         let mut run_drawn_until = 0u16;
+        let mut ligature_checked_until = 0u16;
 
         for col_idx in 0..cols {
             let cell = match row.cell(col_idx) {
@@ -1963,7 +2185,7 @@ impl TextRenderer {
             // With ligatures on, shape a run of ASCII cells together so
             // the font can join them (`=>`, `!=`). Each glyph is drawn
             // at, and in the color of, the cell its cluster starts at.
-            if self.ligatures {
+            if self.ligatures && col_idx >= ligature_checked_until {
                 let mut end = ligature_run_end(row, col_idx, cols, &grid.fonts);
                 // The block cursor's cell is drawn on its own, in the
                 // inverted color, so a ligature never straddles it.
@@ -1987,6 +2209,15 @@ impl TextRenderer {
                         } else {
                             let glyphs = {
                                 let mut fs = font_system.lock();
+                                let (_, run_buffer) = buffers.get_or_insert_with(|| {
+                                    shaping_buffers(
+                                        &mut fs,
+                                        self.metrics,
+                                        cell_width,
+                                        cell_height,
+                                        cols,
+                                    )
+                                });
                                 shape_run_glyphs(
                                     &mut fs,
                                     run_buffer,
@@ -2025,9 +2256,11 @@ impl TextRenderer {
                         }
                         self.run_glyphs = glyphs;
                         run_drawn_until = end;
+                        ligature_checked_until = end;
                         continue;
                     }
                 }
+                ligature_checked_until = end;
             }
 
             // Multi-codepoint graphemes (combining marks, ZWJ emoji,
@@ -2044,6 +2277,9 @@ impl TextRenderer {
                 } else {
                     let shaped = {
                         let mut fs = font_system.lock();
+                        let (buffer, _) = buffers.get_or_insert_with(|| {
+                            shaping_buffers(&mut fs, self.metrics, cell_width, cell_height, cols)
+                        });
                         shape_text_with_fs(
                             &mut fs,
                             buffer,
@@ -2071,6 +2307,26 @@ impl TextRenderer {
                 }
                 &cluster_glyphs
             } else {
+                if let Some(slot) = ascii_glyph_slot(ch, self.ligatures, style) {
+                    if let Some((shaped, glyph_info)) = state.ascii_glyphs[slot] {
+                        if glyph_info.width > 0.0 && glyph_info.height > 0.0 {
+                            let (x, y) = cell_glyph_origin(
+                                (col_idx, row_idx),
+                                (cell_width, cell_height),
+                                (x_offset, y_offset),
+                                shaped,
+                                &glyph_info,
+                            );
+                            let color = if shaped.synthetic_bold && !under_block_cursor {
+                                emphasize(base_color, color_scheme.background)
+                            } else {
+                                base_color
+                            };
+                            Self::push_glyph_vertices(vertices, x, y, &glyph_info, color);
+                        }
+                        continue;
+                    }
+                }
                 let cache_key_lookup = shaping_cache_key(ch, self.ligatures, style);
                 single_glyph = match state.shaping_cache.get(&cache_key_lookup) {
                     Some(&cached) => Some(cached),
@@ -2079,6 +2335,15 @@ impl TextRenderer {
                         let ch_str = ch.encode_utf8(&mut ch_buf);
                         let shaped = {
                             let mut fs = font_system.lock();
+                            let (buffer, _) = buffers.get_or_insert_with(|| {
+                                shaping_buffers(
+                                    &mut fs,
+                                    self.metrics,
+                                    cell_width,
+                                    cell_height,
+                                    cols,
+                                )
+                            });
                             shape_cell_with_fs(
                                 &mut fs,
                                 buffer,
@@ -2094,6 +2359,34 @@ impl TextRenderer {
                         shaped
                     }
                 };
+                if let (Some(slot), Some(shaped)) =
+                    (ascii_glyph_slot(ch, self.ligatures, style), single_glyph)
+                {
+                    if let Some(glyph_info) =
+                        state.atlas.get_glyph_with(shaped.cache_key, |swash, key| {
+                            swash.get_image_uncached(&mut font_system.lock(), key)
+                        })
+                    {
+                        state.ensure_ascii_epoch();
+                        state.ascii_glyphs[slot] = Some((shaped, glyph_info));
+                        if glyph_info.width > 0.0 && glyph_info.height > 0.0 {
+                            let (x, y) = cell_glyph_origin(
+                                (col_idx, row_idx),
+                                (cell_width, cell_height),
+                                (x_offset, y_offset),
+                                shaped,
+                                &glyph_info,
+                            );
+                            let color = if shaped.synthetic_bold && !under_block_cursor {
+                                emphasize(base_color, color_scheme.background)
+                            } else {
+                                base_color
+                            };
+                            Self::push_glyph_vertices(vertices, x, y, &glyph_info, color);
+                        }
+                        continue;
+                    }
+                }
                 single_glyph.as_slice()
             };
 
@@ -2364,6 +2657,11 @@ impl TextRenderer {
         self.grid.state_lock().atlas.epoch()
     }
 
+    /// Font generation: increments whenever families, size, or features change.
+    pub fn font_generation(&self) -> u64 {
+        self.font_generation
+    }
+
     /// Get the atlas bind group for rendering labels.
     pub fn atlas_bind_group(&self) -> &wgpu::BindGroup {
         &self.atlas_bind_group
@@ -2379,9 +2677,14 @@ impl TextRenderer {
         {
             let mut state = self.grid.state_lock();
             state.atlas.clear();
+            state.ascii_glyphs.fill(None);
+            state.ascii_epoch = state.atlas.epoch();
             self.atlas_bind_group = state.atlas.bind_group_arc();
         }
         self.grid_caches.iter_mut().for_each(GridTextCache::clear);
+        for buffers in &mut self.grid_buffers {
+            buffers.uploaded_draw = None;
+        }
     }
 
     /// Get cache statistics, including the active atlas count in the shared
@@ -3172,6 +3475,36 @@ mod tests {
         assert!(is_procedural_cell_symbol('\u{E0B2}'));
         assert!(!is_procedural_cell_symbol('\u{E0B1}'));
         assert!(!is_procedural_cell_symbol('A'));
+    }
+
+    #[test]
+    fn could_ligate_skips_isolated_punctuation_and_catches_ligature_runs() {
+        assert!(!could_ligate("2026-12-15"));
+        assert!(!could_ligate("/home/user/foo.rs"));
+        assert!(!could_ligate("hello_world"));
+        assert!(could_ligate("a=>b"));
+        assert!(could_ligate("a!=b"));
+        assert!(could_ligate("0x10"));
+        assert!(could_ligate("www.example"));
+    }
+
+    #[test]
+    fn ascii_glyph_slot_maps_printable_ascii_and_separates_styles() {
+        let regular = CellStyle {
+            bold: false,
+            italic: false,
+        };
+        let bold = CellStyle {
+            bold: true,
+            italic: false,
+        };
+        assert_eq!(ascii_glyph_slot(' ', false, regular), None);
+        assert_eq!(ascii_glyph_slot('é', false, regular), None);
+        let a_reg = ascii_glyph_slot('A', false, regular).unwrap();
+        let a_bold = ascii_glyph_slot('A', false, bold).unwrap();
+        let a_lig = ascii_glyph_slot('A', true, regular).unwrap();
+        assert_ne!(a_reg, a_bold);
+        assert_ne!(a_reg, a_lig);
     }
 
     #[test]
