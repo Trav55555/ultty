@@ -275,11 +275,15 @@ impl SnapshotBudget {
 
 impl std::io::Write for SnapshotBudget {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.0 = self
             .0
             .checked_sub(bytes.len())
             .ok_or_else(|| std::io::Error::other("snapshot exceeds attachment byte limit"))?;
-        Ok(bytes.len())
+        Ok(())
     }
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
