@@ -179,7 +179,57 @@ impl Bench {
     }
 }
 
+/// The visible text of a native scene: lines that differ from one another,
+/// as in a log or chat view, some bold, a few beyond ASCII.
+fn native_lines() -> Vec<(String, bool)> {
+    (0..200)
+        .map(|i| {
+            let text = match i % 4 {
+                0 => format!("{i:>4} INFO  request {} served in {} ms", i * 7, i % 13),
+                1 => format!("{i:>4} WARN  retrying upload of part {} of {}", i % 9, 9),
+                2 => format!("{i:>4} user{}: did the build on item #{} pass?", i % 5, i),
+                _ => format!("{i:>4} résumé → naïve café {} ✓", i),
+            };
+            (text, i % 5 == 0)
+        })
+        .collect()
+}
+
 impl Bench {
+    /// One native scene frame's text when the frame is rebuilt but its text
+    /// is not new: every line laid out again, as each region's label or
+    /// rich text is whenever any scene in the batch changed.
+    fn run_native_text(&self, c: &mut Criterion) {
+        let mut group = c.benchmark_group(format!("render_native_text@{}", self.class));
+        let lines = native_lines();
+        let mut renderer = self.renderer(120, 60);
+        let white = ultty::renderer::Rgba::new(1.0, 1.0, 1.0, 1.0);
+        for cells in [false, true] {
+            let name = if cells {
+                "200_lines_cells"
+            } else {
+                "200_lines"
+            };
+            let text = renderer.text_renderer_mut();
+            group.bench_function(name, |b| {
+                b.iter(|| {
+                    let mut quads = 0;
+                    for (row, (line, bold)) in lines.iter().enumerate() {
+                        let y = row as f32 * 20.0;
+                        let (vertices, _, _) = if cells {
+                            text.build_cell_text_vertices(line, 0.0, y, white, *bold, false)
+                        } else {
+                            text.build_styled_text_vertices(line, 0.0, y, white, *bold, false)
+                        };
+                        quads += vertices.len();
+                    }
+                    black_box(quads)
+                })
+            });
+        }
+        group.finish();
+    }
+
     /// Output streaming past: each frame draws the next screen of a
     /// scrolling corpus, so every row is rebuilt every frame. This is the
     /// renderer's share of live throughput (`ubench-feed` into a tab).
@@ -289,6 +339,7 @@ fn bench_render(c: &mut Criterion) {
     );
     bench.run_one_dirty_row(c);
     bench.run_scrolling(c);
+    bench.run_native_text(c);
 }
 
 criterion_group!(benches, bench_render);

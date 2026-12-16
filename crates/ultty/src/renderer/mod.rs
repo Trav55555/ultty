@@ -963,6 +963,12 @@ impl Renderer {
         &self.adapter_info
     }
 
+    /// The text renderer native scenes lay their labels and rich text out
+    /// with, for measuring that path on its own.
+    pub fn text_renderer_mut(&mut self) -> &mut crate::renderer::TextRenderer {
+        &mut self.text_renderer
+    }
+
     /// An offscreen render target the size and format of this renderer's
     /// configuration, for [`Renderer::render_to_view`].
     pub fn create_offscreen_target(&self) -> wgpu::Texture {

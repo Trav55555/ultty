@@ -75,11 +75,11 @@ const MAX_TEXT_CACHE_ENTRIES: usize = 4096;
 /// Shaping a text costs tens of microseconds (font fallback, building a
 /// shape plan), so text seen again, as in output scrolling past, must not
 /// be shaped again.
-struct TextShapeCache<G> {
-    faces: [HashMap<String, Vec<G>>; 4],
+struct TextShapeCache<V> {
+    faces: [HashMap<String, V>; 4],
 }
 
-impl<G> Default for TextShapeCache<G> {
+impl<V> Default for TextShapeCache<V> {
     fn default() -> Self {
         Self {
             faces: Default::default(),
@@ -87,12 +87,12 @@ impl<G> Default for TextShapeCache<G> {
     }
 }
 
-impl<G> TextShapeCache<G> {
-    fn get(&self, style: CellStyle, text: &str) -> Option<&[G]> {
-        self.faces[style.face()].get(text).map(Vec::as_slice)
+impl<V> TextShapeCache<V> {
+    fn get(&self, style: CellStyle, text: &str) -> Option<&V> {
+        self.faces[style.face()].get(text)
     }
 
-    fn insert(&mut self, style: CellStyle, text: String, glyphs: Vec<G>) {
+    fn insert(&mut self, style: CellStyle, text: String, glyphs: V) {
         let cache = &mut self.faces[style.face()];
         if cache.len() >= MAX_TEXT_CACHE_ENTRIES {
             cache.clear();
@@ -100,10 +100,24 @@ impl<G> TextShapeCache<G> {
         cache.insert(text, glyphs);
     }
 
-    #[cfg(test)]
     fn clear(&mut self) {
         self.faces.iter_mut().for_each(HashMap::clear);
     }
+}
+
+/// A glyph of native text laid out on cells: the cell its cluster starts
+/// at, and its offset down from the top of the text.
+#[derive(Clone, Copy)]
+struct TextGlyph {
+    column: usize,
+    cache_key: CacheKey,
+    y: f32,
+}
+
+/// Native text shaped once: its glyphs and its width in cells.
+struct ShapedText {
+    cells: usize,
+    glyphs: Vec<TextGlyph>,
 }
 
 /// Shaped glyphs of a run, each with the index (from the run's first cell)
@@ -648,9 +662,9 @@ struct FontGridState {
     ascii_epoch: u64,
     ascii_glyphs: Box<[Option<(ShapedGlyph, GlyphInfo)>; ASCII_GLYPH_SLOTS]>,
     /// Shaped runs for ligatures; see [`ligature_run_end`].
-    run_cache: TextShapeCache<(u16, ShapedGlyph)>,
+    run_cache: TextShapeCache<RunGlyphs>,
     /// Shaped multi-codepoint graphemes (combining marks, ZWJ emoji, flags).
-    cluster_cache: TextShapeCache<ShapedGlyph>,
+    cluster_cache: TextShapeCache<Vec<ShapedGlyph>>,
 }
 
 impl FontGridState {
@@ -873,6 +887,11 @@ pub struct TextRenderer {
     cluster_text: String,
     styled_text_buffer: Buffer,
     byte_to_char_offsets: Vec<usize>,
+    /// Native text already shaped with this renderer's grid and ligature
+    /// setting, laid out one cell per `char` (`[0]`) or per grapheme
+    /// cluster (`[1]`). Native scenes lay all their text out again whenever
+    /// a frame is rebuilt, mostly text that has not changed.
+    native_text: [TextShapeCache<ShapedText>; 2],
     queue: Arc<wgpu::Queue>,
     /// Vertex/index buffers for the grid draws of the current frame, reused
     /// across frames. Each draw in a frame gets its own slot: writes land at
@@ -1336,6 +1355,7 @@ impl TextRenderer {
             cluster_text: String::new(),
             styled_text_buffer,
             byte_to_char_offsets: Vec::with_capacity(256),
+            native_text: Default::default(),
             queue,
             grid_buffers: Vec::new(),
             grid_buffers_used: 0,
@@ -1404,6 +1424,7 @@ impl TextRenderer {
         self.grid = grid;
         self.font_generation += 1;
         self.grid_caches.iter_mut().for_each(GridTextCache::clear);
+        self.native_text.iter_mut().for_each(TextShapeCache::clear);
     }
 
     /// Start a frame. Must precede any quad that samples the glyph atlas,
@@ -1578,6 +1599,7 @@ impl TextRenderer {
         self.ligatures = enabled;
         self.config.ligatures = enabled;
         self.grid_caches.iter_mut().for_each(GridTextCache::clear);
+        self.native_text.iter_mut().for_each(TextShapeCache::clear);
     }
 
     /// Check if ligatures are enabled.
@@ -1753,29 +1775,57 @@ impl TextRenderer {
         vertices: &mut Vec<Vertex>,
         indices: &mut Vec<u32>,
     ) -> f32 {
-        self.styled_text_buffer
-            .set_size(Some(10000.0), Some(self.cell_height * 2.0));
+        let style = CellStyle { bold, italic };
+        let layout = usize::from(by_cluster);
+        if self.native_text[layout].get(style, text).is_none() {
+            let shaped = self.shape_native_text(text, style, by_cluster);
+            self.native_text[layout].insert(style, text.to_owned(), shaped);
+        }
+        let Some(shaped) = self.native_text[layout].get(style, text) else {
+            return 0.0;
+        };
 
-        let shaping = self.get_shaping();
-        let attrs = self.grid.fonts.attrs(bold, italic);
         let font_system = self.font_grids.font_system();
         let mut state = self.grid.state_lock();
         let mut fs = font_system.lock();
+        for glyph in &shaped.glyphs {
+            let Some(glyph_info) = state.atlas.get_glyph(&mut fs, glyph.cache_key) else {
+                continue;
+            };
+            if glyph_info.width == 0.0 || glyph_info.height == 0.0 {
+                continue;
+            }
+            let glyph_x = x + glyph.column as f32 * self.cell_width;
+            let gx = (glyph_x + glyph_info.left).round();
+            let gy = (y + glyph.y - glyph_info.top).round();
+            Self::emit_glyph_quad(vertices, indices, gx, gy, &glyph_info, fg);
+        }
+        shaped.cells as f32 * self.cell_width
+    }
 
+    /// Shape `text` with the reused styled-text buffer and place each glyph
+    /// on the cell its cluster starts at: one cell per `char`, or with
+    /// `by_cluster` the cells of each grapheme cluster's width.
+    fn shape_native_text(&mut self, text: &str, style: CellStyle, by_cluster: bool) -> ShapedText {
+        self.styled_text_buffer
+            .set_size(Some(10000.0), Some(self.cell_height * 2.0));
+        let shaping = self.get_shaping();
+        let attrs = self.grid.fonts.attrs(style.bold, style.italic);
+        let font_system = self.font_grids.font_system();
+        let mut fs = font_system.lock();
         self.styled_text_buffer
             .set_text(text, &attrs, shaping, None);
         self.styled_text_buffer.shape_until_scroll(&mut fs, false);
 
         let clusters = by_cluster.then(|| cluster_columns(text));
-        let total_cells = match &clusters {
+        let cells = match &clusters {
             Some((_, _, total)) => *total,
             None => {
                 fill_byte_to_char_offsets(text, &mut self.byte_to_char_offsets);
                 self.byte_to_char_offsets.len()
             }
         };
-        let total_advance = total_cells as f32 * self.cell_width;
-
+        let mut glyphs = Vec::new();
         for run in self.styled_text_buffer.layout_runs() {
             for glyph in run.glyphs.iter() {
                 let column = match &clusters {
@@ -1784,24 +1834,15 @@ impl TextRenderer {
                     }
                     None => byte_offset_to_char_index(&self.byte_to_char_offsets, glyph.start),
                 };
-                let glyph_x = x + column as f32 * self.cell_width;
-
                 let physical = glyph.physical((0.0, 0.0), 1.0);
-
-                if let Some(glyph_info) = state.atlas.get_glyph(&mut fs, physical.cache_key) {
-                    if glyph_info.width == 0.0 || glyph_info.height == 0.0 {
-                        continue;
-                    }
-
-                    let gx = (glyph_x + glyph_info.left).round();
-                    let gy = (y + run.line_y + physical.y as f32 - glyph_info.top).round();
-
-                    Self::emit_glyph_quad(vertices, indices, gx, gy, &glyph_info, fg);
-                }
+                glyphs.push(TextGlyph {
+                    column,
+                    cache_key: physical.cache_key,
+                    y: run.line_y + physical.y as f32,
+                });
             }
         }
-
-        total_advance
+        ShapedText { cells, glyphs }
     }
 
     /// Render text from terminal state.
@@ -3028,6 +3069,52 @@ mod tests {
     }
 
     #[test]
+    fn test_native_text_from_the_shape_cache_matches_shaping_it_again() {
+        let Ok(mut renderer) = pollster::block_on(super::super::Renderer::new_headless(400, 200))
+        else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let text = &mut renderer.text_renderer;
+        let color = Rgba::new(1.0, 1.0, 1.0, 1.0);
+        let build = |text: &mut TextRenderer, line: &str, bold: bool, cells: bool| {
+            let (vertices, indices, advance) = if cells {
+                text.build_cell_text_vertices(line, 3.0, 7.0, color, bold, false)
+            } else {
+                text.build_styled_text_vertices(line, 3.0, 7.0, color, bold, false)
+            };
+            let bytes: Vec<u8> = bytemuck::cast_slice(&vertices).to_vec();
+            (bytes, indices, advance)
+        };
+        let cached = |text: &TextRenderer| {
+            text.native_text
+                .iter()
+                .flat_map(|cache| &cache.faces)
+                .map(|face| face.len())
+                .sum::<usize>()
+        };
+        for line in ["plain ascii", "résumé → café ✓", "e\u{301}🙂 漢字 ok"] {
+            for (bold, cells) in [(false, false), (true, false), (false, true), (true, true)] {
+                let shaped = build(text, line, bold, cells);
+                assert!(!shaped.0.is_empty(), "{line:?} drew nothing");
+                let entries = cached(text);
+                assert_eq!(
+                    build(text, line, bold, cells),
+                    shaped,
+                    "{line:?} from cache"
+                );
+                assert_eq!(cached(text), entries, "{line:?} shaped again");
+                text.native_text.iter_mut().for_each(TextShapeCache::clear);
+                assert_eq!(build(text, line, bold, cells), shaped, "{line:?} reshaped");
+            }
+        }
+        assert!(cached(text) > 0);
+        let ligatures = text.ligatures();
+        text.set_ligatures(!ligatures);
+        assert_eq!(cached(text), 0, "a ligature change shapes text again");
+    }
+
+    #[test]
     fn test_native_text_matches_grid_baseline_for_underscores() {
         let Ok(mut renderer) = pollster::block_on(super::super::Renderer::new_headless(400, 200))
         else {
@@ -3159,10 +3246,10 @@ mod tests {
         ];
         let mut cache = TextShapeCache::default();
         for (glyph, style) in styles.into_iter().enumerate() {
-            cache.insert(style, "é̃".to_string(), vec![glyph]);
+            cache.insert(style, "é̃".to_string(), glyph);
         }
         for (glyph, style) in styles.into_iter().enumerate() {
-            assert_eq!(cache.get(style, "é̃"), Some(&[glyph][..]));
+            assert_eq!(cache.get(style, "é̃"), Some(&glyph));
         }
         assert_eq!(cache.get(plain, "x̧̌"), None);
 
@@ -3178,20 +3265,16 @@ mod tests {
             ..plain
         };
         let mut cache = TextShapeCache::default();
-        cache.insert(bold, "kept".to_string(), vec![0u8]);
+        cache.insert(bold, "kept".to_string(), 0u8);
         for i in 0..MAX_TEXT_CACHE_ENTRIES {
-            cache.insert(plain, i.to_string(), vec![0u8]);
+            cache.insert(plain, i.to_string(), 0u8);
         }
-        assert_eq!(cache.get(plain, "0"), Some(&[0u8][..]));
+        assert_eq!(cache.get(plain, "0"), Some(&0));
 
-        cache.insert(plain, "next".to_string(), vec![1]);
+        cache.insert(plain, "next".to_string(), 1);
         assert_eq!(cache.get(plain, "0"), None, "the full face starts over");
-        assert_eq!(cache.get(plain, "next"), Some(&[1u8][..]));
-        assert_eq!(
-            cache.get(bold, "kept"),
-            Some(&[0u8][..]),
-            "other faces stay"
-        );
+        assert_eq!(cache.get(plain, "next"), Some(&1));
+        assert_eq!(cache.get(bold, "kept"), Some(&0), "other faces stay");
     }
 
     #[test]
