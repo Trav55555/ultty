@@ -497,9 +497,7 @@ proptest! {
     /// view of that earlier snapshot, shows exactly what a complete snapshot
     /// of the same moment hydrates to: every row, history length, eviction
     /// origin and cursor. Publications fall at random steps, so a base can
-    /// be many evictions, rewrites, reflows or resets old. A moment whose
-    /// complete snapshot does not hydrate is skipped: a viewer refuses it and
-    /// starts over from a complete snapshot.
+    /// be many evictions, rewrites, reflows or resets old.
     #[test]
     fn view_snapshots_since_a_base_hydrate_like_complete_ones(
         cols in 1u16..=40,
@@ -524,7 +522,6 @@ proptest! {
             let full = View::capture(&terminal).and_then(|full| full.to_view());
             let (since, mut full) = match (since, full) {
                 (Ok(since), Ok(full)) => (since, full),
-                (_, Err(_)) => continue,
                 (since, full) => {
                     prop_assert!(
                         false,
@@ -551,6 +548,50 @@ proptest! {
             );
             prop_assert_eq!(got.main_buffer().evicted_lines(), full.main_buffer().evicted_lines());
             held = Some((got, TerminalBase::of(&terminal)));
+        }
+    }
+
+    /// Every state the terminal reaches, inline anchors included, has a
+    /// complete view snapshot that hydrates: a viewer never has to refuse
+    /// an honest owner. Anchors that lost rows since the last sweep are
+    /// left out as that sweep will drop them, so sweeping first changes
+    /// nothing in the snapshot.
+    #[test]
+    fn complete_view_snapshots_always_hydrate(
+        cols in 1u16..=40,
+        rows in 1u16..=12,
+        scrollback in 0usize..=40,
+        ops in prop::collection::vec((op(), any::<bool>()), 1..64),
+    ) {
+        use crate::grid::snapshot::TerminalSnapshot as View;
+
+        let mut terminal = Terminal::new(Dimensions::new(cols, rows));
+        let mut parser = AnsiParser::new();
+        terminal.set_inline_anchors(true);
+        terminal.set_scrollback_limit(scrollback);
+        for (index, (op, sweep)) in ops.iter().enumerate() {
+            apply(&mut terminal, &mut parser, op, false);
+            let view = match View::capture(&terminal) {
+                Ok(view) => view,
+                Err(error) => {
+                    prop_assert!(false, "step {index} ({op:?}): capture: {error}");
+                    unreachable!();
+                }
+            };
+            if let Err(error) = view.to_view() {
+                prop_assert!(false, "step {index} ({op:?}): {error}");
+            }
+            if *sweep {
+                terminal.take_anchor_events();
+                let swept = View::capture(&terminal).map(|swept| format!("{swept:?}"));
+                prop_assert_eq!(
+                    swept,
+                    Ok(format!("{view:?}")),
+                    "step {} ({:?}): sweeping changed the snapshot",
+                    index,
+                    op
+                );
+            }
         }
     }
 

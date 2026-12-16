@@ -1077,6 +1077,24 @@ impl Buffer {
         (1..usize::from(rows)).all(|offset| self.anchor_at(first + offset) == Some(rest))
     }
 
+    /// Whether `entry`, tagged `tag` with its first row at `line`, still
+    /// holds every row it reserved, so a sweep keeps it.
+    fn keeps_anchor(&self, entry: &AnchorEntry, tag: u16, line: usize) -> bool {
+        entry.settled || self.run_intact(line, tag, entry.anchor.rows)
+    }
+
+    /// The first row (as for [`Buffer::anchor_line`]) of live anchor `tag`
+    /// if it still holds every row it reserved, so that the next
+    /// [`Buffer::sweep_anchors`] keeps it; `None` if that sweep drops it.
+    /// Rows can be lost between sweeps, so this is what a reader that
+    /// cannot sweep sees as live.
+    pub fn intact_anchor_line(&self, tag: u16) -> Option<usize> {
+        let index = usize::from(tag).checked_sub(1)?;
+        let entry = self.anchors.get(index)?.as_ref()?;
+        let line = self.anchor_line(tag)?;
+        self.keeps_anchor(entry, tag, line).then_some(line)
+    }
+
     /// Find every live anchor's first row, refreshing where it was seen.
     /// Anchors that lost a reserved row (erased, evicted, cleared, moved
     /// apart by insert or delete line, pushed out of scrollback by reflow)
@@ -1095,11 +1113,7 @@ impl Buffer {
             let tag = index as u16 + 1;
             let rows = entry.anchor.rows;
             let found = self.anchor_line(tag);
-            let intact = match found {
-                Some(_) if entry.settled => true,
-                Some(line) => self.run_intact(line, tag, rows),
-                None => false,
-            };
+            let intact = found.is_some_and(|line| self.keeps_anchor(&entry, tag, line));
             if intact {
                 let line = found.unwrap_or_default();
                 let settled = line + usize::from(rows) <= self.history.len();
