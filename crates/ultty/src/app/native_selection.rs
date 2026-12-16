@@ -240,9 +240,7 @@ impl WindowCtx<'_> {
                         .clone()
                         .or_else(|| self.win.native_selection.selection.url_at(position))
                     {
-                        if let Err(error) = ultty::url::UrlDetector::open_url(&url) {
-                            tracing::warn!("Failed to open URL: {error}");
-                        }
+                        self.open_link(self.win.native_selection.pane, &url);
                     }
                 }
             }
