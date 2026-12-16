@@ -13,7 +13,7 @@ use crate::grid::{
 };
 
 /// The wire version of the explicit terminal-view schema.
-pub const VIEW_VERSION: u16 = 3;
+pub const VIEW_VERSION: u16 = 4;
 /// Maximum rows retained by a single viewer snapshot, including both screens.
 pub const MAX_VIEW_ROWS: usize = 20_000;
 /// Maximum cells expanded when accepting a snapshot.
@@ -49,6 +49,10 @@ impl std::hash::Hasher for StyleHasher {
 
 type StyleIndex =
     std::collections::HashMap<CellStyle, u32, std::hash::BuildHasherDefault<StyleHasher>>;
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
+}
 
 fn charge(budget: &mut usize, cost: usize) -> Result<(), String> {
     *budget = budget
@@ -104,6 +108,10 @@ pub struct BufferSnapshot {
     pub cols: u16,
     /// Canonical viewport rows.
     pub screen_rows: u16,
+    /// Leading history rows carried over from the base snapshot's screen;
+    /// `rows` holds only the rows after them. Zero for a complete screen.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retained_history: usize,
     /// Distinct cell styles, referenced by index from each row's runs.
     pub styles: Vec<CellStyle>,
     /// Rows, oldest first. Default trailing cells are implicit.
@@ -156,6 +164,51 @@ pub struct CursorSnapshot {
     pub blinking: bool,
     /// Cursor at a right-margin wrap boundary.
     pub wrap_pending: bool,
+}
+
+/// What one screen's history was when a snapshot was taken: enough to tell
+/// whether its rows are still the leading rows of the history now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HistoryBase {
+    dims: Dimensions,
+    epoch: u64,
+    /// Absolute line after the last history row.
+    end: usize,
+    /// No images, Kitty placements or anchors, which are sent whole.
+    plain: bool,
+}
+
+impl HistoryBase {
+    fn of(buffer: &Buffer) -> Self {
+        Self {
+            dims: buffer.dimensions(),
+            epoch: buffer.history_epoch(),
+            end: buffer.evicted_lines() + buffer.history_len(),
+            plain: is_plain(buffer),
+        }
+    }
+
+    fn with_end(self, end: usize) -> Self {
+        Self { end, ..self }
+    }
+}
+
+/// Both screens' [`HistoryBase`] at one snapshot, for
+/// [`TerminalSnapshot::capture_since`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalBase {
+    main: HistoryBase,
+    alternate: HistoryBase,
+}
+
+impl TerminalBase {
+    /// The base a snapshot of `terminal` captured now would leave a viewer.
+    pub fn of(terminal: &Terminal) -> Self {
+        Self {
+            main: HistoryBase::of(&terminal.main),
+            alternate: HistoryBase::of(&terminal.alternate),
+        }
+    }
 }
 
 /// A semantic row, independent of packed cell/history representation.
@@ -395,6 +448,13 @@ fn validate_virtual_placements(
 impl TerminalSnapshot {
     /// Capture both screens under the caller's terminal lock, with fixed bounds.
     pub fn capture(terminal: &Terminal) -> Result<Self, String> {
+        Self::capture_since(terminal, None)
+    }
+
+    /// Capture `terminal`, leaving out the history rows a viewer holding the
+    /// snapshot taken at `base` already has. A screen whose history was
+    /// rewritten, resized or carries images or anchors since is sent whole.
+    pub fn capture_since(terminal: &Terminal, base: Option<&TerminalBase>) -> Result<Self, String> {
         let rows = terminal
             .main
             .total_lines()
@@ -438,8 +498,9 @@ impl TerminalSnapshot {
             &mut image_ids,
             &mut budget,
         )?;
-        let main = BufferSnapshot::capture(&terminal.main, &mut budget)?;
-        let alternate = BufferSnapshot::capture(&terminal.alternate, &mut budget)?;
+        let main = BufferSnapshot::capture(&terminal.main, base.map(|b| &b.main), &mut budget)?;
+        let alternate =
+            BufferSnapshot::capture(&terminal.alternate, base.map(|b| &b.alternate), &mut budget)?;
         let mut counted_textures = std::collections::HashSet::new();
         validate_virtual_placements(
             &main.virtual_placements,
@@ -490,24 +551,37 @@ impl TerminalSnapshot {
     /// Validate and construct a render/copy model. It has no parser, processes,
     /// transport, pending responses or authority to execute the captured state.
     pub fn to_view(&self) -> Result<Terminal, String> {
+        self.to_view_onto(None)
+    }
+
+    /// Like [`Self::to_view`], continuing `previous`'s screens where this
+    /// snapshot retains their history (see [`BufferSnapshot::retained_history`]).
+    /// `previous` must be the view hydrated from the base snapshot.
+    pub fn to_view_onto(&self, previous: Option<Terminal>) -> Result<Terminal, String> {
+        self.prepare(previous.as_ref())?.hydrate(previous)
+    }
+
+    /// Whether this snapshot continues the history of the terminal it was
+    /// captured against (see [`BufferSnapshot::retained_history`]), so
+    /// hydrating it needs that terminal.
+    pub fn retains_history(&self) -> bool {
+        self.main.retained_history > 0 || self.alternate.retained_history > 0
+    }
+
+    /// Check and decode everything [`Self::to_view_onto`] needs without
+    /// touching `previous`, so a caller replacing several views can refuse
+    /// the whole set before changing any of them.
+    pub fn prepare(&self, previous: Option<&Terminal>) -> Result<PreparedView<'_>, String> {
         if self.version != VIEW_VERSION {
             return Err("unsupported terminal snapshot version".into());
         }
-        let rows = self
-            .main
-            .rows
-            .len()
-            .saturating_add(self.alternate.rows.len());
-        let cells = self
-            .main
-            .rows
-            .len()
+        let lines =
+            |buffer: &BufferSnapshot| buffer.rows.len().saturating_add(buffer.retained_history);
+        let rows = lines(&self.main).saturating_add(lines(&self.alternate));
+        let cells = lines(&self.main)
             .saturating_mul(usize::from(self.main.cols))
             .saturating_add(
-                self.alternate
-                    .rows
-                    .len()
-                    .saturating_mul(usize::from(self.alternate.cols)),
+                lines(&self.alternate).saturating_mul(usize::from(self.alternate.cols)),
             );
         if rows > MAX_VIEW_ROWS
             || cells > MAX_VIEW_CELLS
@@ -564,60 +638,109 @@ impl TerminalSnapshot {
             &mut counted_textures,
             &mut budget,
         )?;
+        let mut links = std::collections::HashSet::new();
+        if self
+            .hyperlinks
+            .iter()
+            .any(|(id, uri)| *id == 0 || uri.len() > 65536 || !links.insert(*id))
+        {
+            return Err("invalid snapshot hyperlink identity".into());
+        }
+        Ok(PreparedView {
+            main: self
+                .main
+                .decode(previous.map(|previous| &previous.main), &mut budget)?,
+            alternate: self
+                .alternate
+                .decode(previous.map(|previous| &previous.alternate), &mut budget)?,
+            next_image_id: image_ids
+                .iter()
+                .map(|id| id.0)
+                .max()
+                .map_or(0, |id| id.saturating_add(1)),
+            snapshot: self,
+        })
+    }
+}
+
+/// A [`TerminalSnapshot`] checked and decoded by [`TerminalSnapshot::prepare`].
+///
+/// [`PreparedView::hydrate`] fails only if hydration breaks an invariant of
+/// the buffer, which no snapshot `prepare` accepts should cause.
+pub struct PreparedView<'a> {
+    snapshot: &'a TerminalSnapshot,
+    main: DecodedBuffer,
+    alternate: DecodedBuffer,
+    next_image_id: u32,
+}
+
+impl PreparedView<'_> {
+    /// Build the view, continuing `previous`, the terminal it was prepared
+    /// against.
+    pub fn hydrate(self, previous: Option<Terminal>) -> Result<Terminal, String> {
+        let snapshot = self.snapshot;
+        let (previous_main, previous_alternate) = match previous {
+            Some(previous) => (Some(previous.main), Some(previous.alternate)),
+            None => (None, None),
+        };
         let mut terminal = Terminal::new(Dimensions::new(1, 1));
-        terminal.main = self.main.to_view(&mut budget)?;
-        terminal.alternate = self.alternate.to_view(&mut budget)?;
-        terminal.using_alternate = self.using_alternate;
-        terminal.modes = self.modes;
-        terminal.title = self.title.clone();
-        terminal.palette.set_theme(self.theme.clone());
-        for &(index, rgb) in &self.palette {
+        terminal.main = snapshot.main.build(self.main, previous_main)?;
+        terminal.alternate = snapshot
+            .alternate
+            .build(self.alternate, previous_alternate)?;
+        let next_image_id = self.next_image_id;
+        terminal.using_alternate = snapshot.using_alternate;
+        terminal.modes = snapshot.modes;
+        terminal.title = snapshot.title.clone();
+        terminal.palette.set_theme(snapshot.theme.clone());
+        for &(index, rgb) in &snapshot.palette {
             terminal.palette.set(index, rgb);
         }
         for (color, rgb) in [
             (
                 crate::ansi::DynamicColor::Foreground,
-                self.dynamic_colors[0],
+                snapshot.dynamic_colors[0],
             ),
             (
                 crate::ansi::DynamicColor::Background,
-                self.dynamic_colors[1],
+                snapshot.dynamic_colors[1],
             ),
-            (crate::ansi::DynamicColor::Cursor, self.dynamic_colors[2]),
+            (
+                crate::ansi::DynamicColor::Cursor,
+                snapshot.dynamic_colors[2],
+            ),
         ] {
             if let Some(rgb) = rgb {
                 terminal.palette.set_dynamic(color, rgb);
             }
         }
         terminal.share_image_ids();
-        terminal.image_ids.set_next(
-            image_ids
-                .iter()
-                .map(|id| id.0)
-                .max()
-                .map_or(0, |id| id.saturating_add(1)),
-        );
-        for (id, uri) in &self.hyperlinks {
-            if *id == 0
-                || uri.len() > 65536
-                || terminal.hyperlinks.insert(*id, uri.clone()).is_some()
-            {
-                return Err("invalid snapshot hyperlink identity".into());
-            }
+        terminal.image_ids.set_next(next_image_id);
+        for (id, uri) in &snapshot.hyperlinks {
+            terminal.hyperlinks.insert(*id, uri.clone());
         }
-        terminal.shell_integration = self.shell.clone();
-        terminal.check_integrity()?;
+        terminal.shell_integration = snapshot.shell.clone();
         Ok(terminal)
     }
 }
 
 impl BufferSnapshot {
-    fn capture(buffer: &Buffer, budget: &mut usize) -> Result<Self, String> {
+    fn capture(
+        buffer: &Buffer,
+        base: Option<&HistoryBase>,
+        budget: &mut usize,
+    ) -> Result<Self, String> {
         let dims = buffer.dimensions();
-        let mut rows = Vec::with_capacity(buffer.total_lines());
+        let retained = base
+            .filter(|base| **base == HistoryBase::of(buffer).with_end(base.end))
+            .filter(|base| base.plain)
+            .and_then(|base| base.end.checked_sub(buffer.evicted_lines()))
+            .filter(|&kept| kept <= buffer.history_len())
+            .unwrap_or(0);
+        let mut rows = Vec::with_capacity(buffer.total_lines() - retained);
         let mut styles = Vec::new();
         let mut style_index = StyleIndex::default();
-        for index in 0..buffer.total_lines() {
+        for index in retained..buffer.total_lines() {
             let row = buffer.row_at(index).ok_or("missing snapshot row")?;
             let used = (0..row.width())
                 .rev()
@@ -725,6 +848,7 @@ impl BufferSnapshot {
             relative_virtual_placements,
             cols: dims.cols,
             screen_rows: dims.rows,
+            retained_history: retained,
             styles,
             rows,
             scroll_offset: buffer.scroll_offset(),
@@ -743,7 +867,13 @@ impl BufferSnapshot {
         })
     }
 
-    fn to_view(&self, budget: &mut usize) -> Result<Buffer, String> {
+    /// Check and decode this screen. With `retained_history`, it must
+    /// continue `previous`, the screen hydrated from its base snapshot.
+    fn decode(
+        &self,
+        previous: Option<&Buffer>,
+        budget: &mut usize,
+    ) -> Result<DecodedBuffer, String> {
         if self.cols == 0
             || self.screen_rows == 0
             || self.rows.len() < usize::from(self.screen_rows)
@@ -755,8 +885,9 @@ impl BufferSnapshot {
             return Err("invalid snapshot grid dimensions or cursor".into());
         }
         let history = self.rows.len() - usize::from(self.screen_rows);
-        let mut buffer =
-            Buffer::with_scrollback(Dimensions::new(self.cols, self.screen_rows), history);
+        if self.retained_history > 0 {
+            self.check_continues(previous)?;
+        }
         charge(
             budget,
             self.styles
@@ -833,26 +964,6 @@ impl BufferSnapshot {
             restored.push(row);
         }
         let screen = restored.split_off(history);
-        buffer.push_to_history(restored);
-        buffer.restore_view_line_origin(self.evicted_lines);
-        for (index, row) in screen.iter().enumerate() {
-            buffer
-                .grid_mut()
-                .row_mut(index as u16)
-                .ok_or("missing viewer row")?
-                .assign(row);
-        }
-        let cursor = buffer.grid_mut().cursor_mut();
-        cursor.position.col = self.cursor.position[0];
-        cursor.position.row = self.cursor.position[1];
-        cursor.visible = self.cursor.visible;
-        cursor.blinking = self.cursor.blinking;
-        cursor.wrap_pending = self.cursor.wrap_pending;
-        cursor.shape = match self.cursor.shape {
-            1 => CursorShape::Underline,
-            2 => CursorShape::Bar,
-            _ => CursorShape::Block,
-        };
         let mut seen = std::collections::HashSet::new();
         let mut anchors = Vec::new();
         for saved in &self.anchors {
@@ -883,6 +994,64 @@ impl BufferSnapshot {
                     .ok_or("snapshot anchor line overflow")?,
             ));
         }
+        let first_rows = self
+            .rows
+            .iter()
+            .filter(|row| row.anchor != 0 && row.anchor_first)
+            .count();
+        if first_rows != anchors.len() {
+            return Err("snapshot row starts an anchor no entry has".into());
+        }
+        Ok(DecodedBuffer {
+            history: restored,
+            screen,
+            anchors,
+        })
+    }
+
+    /// Build the screen [`Self::decode`] checked, continuing `previous`.
+    fn build(&self, decoded: DecodedBuffer, previous: Option<Buffer>) -> Result<Buffer, String> {
+        let DecodedBuffer {
+            history: restored,
+            screen,
+            anchors,
+        } = decoded;
+        let history = restored.len();
+        let mut buffer = if self.retained_history == 0 {
+            Buffer::with_scrollback(Dimensions::new(self.cols, self.screen_rows), history)
+        } else {
+            let mut previous =
+                previous.ok_or("snapshot retains history this viewer does not hold")?;
+            self.check_continues(Some(&previous))?;
+            previous.scroll_to_bottom();
+            previous.set_max_history(self.retained_history);
+            previous
+        };
+        if self.retained_history == 0 {
+            buffer.push_to_history(restored);
+            buffer.restore_view_line_origin(self.evicted_lines);
+        } else if history > 0 {
+            buffer.set_max_history(self.retained_history + history);
+            buffer.push_to_history(restored);
+        }
+        for (index, row) in screen.iter().enumerate() {
+            buffer
+                .grid_mut()
+                .row_mut(index as u16)
+                .ok_or("missing viewer row")?
+                .assign(row);
+        }
+        let cursor = buffer.grid_mut().cursor_mut();
+        cursor.position.col = self.cursor.position[0];
+        cursor.position.row = self.cursor.position[1];
+        cursor.visible = self.cursor.visible;
+        cursor.blinking = self.cursor.blinking;
+        cursor.wrap_pending = self.cursor.wrap_pending;
+        cursor.shape = match self.cursor.shape {
+            1 => CursorShape::Underline,
+            2 => CursorShape::Bar,
+            _ => CursorShape::Block,
+        };
         buffer.restore_view_anchors(&anchors);
         for vp in &self.virtual_placements {
             if buffer.kitty_images().get(vp.placement.image).is_none() {
@@ -935,10 +1104,54 @@ impl BufferSnapshot {
             }
             buffer.images_mut().add(image.clone());
         }
-        buffer.scroll_up(self.scroll_offset.min(history));
-        buffer.check_integrity()?;
+        buffer.scroll_up(self.scroll_offset.min(buffer.history_len()));
+        buffer.check_integrity_from(self.retained_history)?;
         Ok(buffer)
     }
+
+    /// Refuse a snapshot retaining history unless it continues exactly
+    /// where `previous` ended, on a screen without images, placements or
+    /// anchors.
+    fn check_continues(&self, previous: Option<&Buffer>) -> Result<(), String> {
+        let previous = previous.ok_or("snapshot retains history this viewer does not hold")?;
+        let kept = self.retained_history;
+        let continues = previous
+            .evicted_lines()
+            .checked_add(previous.history_len())
+            .is_some_and(|end| Some(end) == self.evicted_lines.checked_add(kept));
+        if !continues
+            || kept > previous.history_len()
+            || previous.dimensions() != Dimensions::new(self.cols, self.screen_rows)
+            || !self.images.is_empty()
+            || !self.virtual_placements.is_empty()
+            || !self.relative_virtual_placements.is_empty()
+            || !self.anchors.is_empty()
+            || !is_plain(previous)
+        {
+            return Err("snapshot history does not continue the viewer's".into());
+        }
+        Ok(())
+    }
+}
+
+/// A screen's rows and anchors, checked and decoded.
+struct DecodedBuffer {
+    history: Vec<Row>,
+    screen: Vec<Row>,
+    anchors: Vec<(u16, u64, Anchor, usize)>,
+}
+
+/// Whether `buffer` has no images, Kitty placements or inline anchors, so its
+/// history rows alone describe its scrollback.
+fn is_plain(buffer: &Buffer) -> bool {
+    buffer.images().is_empty()
+        && buffer.anchors().next().is_none()
+        && buffer.kitty_images().virtual_placements().next().is_none()
+        && buffer
+            .kitty_images()
+            .relative_virtual_placements()
+            .next()
+            .is_none()
 }
 
 #[cfg(test)]
@@ -1248,6 +1461,84 @@ mod tests {
             corrupt(&mut bad.main.rows[row]);
             assert!(bad.to_view().is_err(), "corruption {case} was accepted");
         }
+    }
+
+    #[test]
+    fn test_prepare_refuses_a_row_starting_an_anchor_no_entry_has() {
+        let mut terminal = Terminal::new(Dimensions::new(6, 2));
+        let mut parser = AnsiParser::new();
+        feed(&mut terminal, &mut parser, b"a\r\nb");
+        let mut snapshot = TerminalSnapshot::capture(&terminal).unwrap();
+        assert!(snapshot.prepare(None).is_ok());
+        snapshot.main.rows[0].anchor = 1;
+        snapshot.main.rows[0].anchor_first = true;
+        assert!(snapshot.prepare(None).is_err());
+    }
+
+    #[test]
+    fn test_snapshot_since_base_carries_only_rows_added_since() {
+        let mut terminal = Terminal::new(Dimensions::new(10, 3));
+        terminal.main.set_max_history(20);
+        let mut parser = AnsiParser::new();
+        for line in 0..30 {
+            feed(&mut terminal, &mut parser, format!("{line}\r\n").as_bytes());
+        }
+        let first = TerminalSnapshot::capture(&terminal).unwrap();
+        let base = TerminalBase::of(&terminal);
+        let view = first.to_view().unwrap();
+
+        feed(&mut terminal, &mut parser, b"30\r\n31\r\n");
+        let since = TerminalSnapshot::capture_since(&terminal, Some(&base)).unwrap();
+        assert_eq!(since.main.retained_history, 18, "two of twenty evicted");
+        assert_eq!(
+            since.main.rows.len(),
+            2 + 3,
+            "two new history rows, the screen"
+        );
+
+        let continued = since.to_view_onto(Some(view)).unwrap();
+        let complete = TerminalSnapshot::capture(&terminal)
+            .unwrap()
+            .to_view()
+            .unwrap();
+        assert_eq!(
+            continued.main.evicted_lines(),
+            complete.main.evicted_lines()
+        );
+        assert_eq!(continued.main.total_lines(), complete.main.total_lines());
+        for index in 0..complete.main.total_lines() {
+            let want = complete.main.row_at(index).unwrap().to_row();
+            assert!(continued.main.row_at(index).unwrap().eq_row(&want));
+        }
+        assert!(since.to_view().is_err(), "a delta needs its base");
+    }
+
+    #[test]
+    fn test_history_epoch_holds_across_appends_and_evictions_only() {
+        let mut terminal = Terminal::new(Dimensions::new(10, 2));
+        terminal.main.set_max_history(4);
+        let mut parser = AnsiParser::new();
+        feed(&mut terminal, &mut parser, b"1\r\n2\r\n3\r\n");
+        let epoch = terminal.main.history_epoch();
+        feed(&mut terminal, &mut parser, b"4\r\n5\r\n6\r\n7\r\n8\r\n");
+        assert!(terminal.main.evicted_lines() > 0, "rows were evicted");
+        assert_eq!(terminal.main.history_epoch(), epoch);
+
+        let mut epochs = vec![epoch];
+        terminal.resize(Dimensions::new(4, 2));
+        epochs.push(terminal.main.history_epoch());
+        feed(&mut terminal, &mut parser, b"\x1b[3J");
+        epochs.push(terminal.main.history_epoch());
+        feed(&mut terminal, &mut parser, b"9\r\na\r\n\x1bc");
+        epochs.push(terminal.main.history_epoch());
+        epochs.push(Terminal::new(Dimensions::new(10, 2)).main.history_epoch());
+        epochs.push(terminal.main.clone().history_epoch());
+        let distinct: std::collections::HashSet<_> = epochs.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            epochs.len(),
+            "an epoch repeated: {epochs:?}"
+        );
     }
 
     #[test]

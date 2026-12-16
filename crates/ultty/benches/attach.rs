@@ -6,7 +6,7 @@ use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion
 use ultty::attach::model::{PaneSnapshot, SessionSnapshot, TabSnapshot, SNAPSHOT_VERSION};
 use ultty::attach::view::SessionView;
 use ultty::attach::wire;
-use ultty::grid::snapshot::TerminalSnapshot;
+use ultty::grid::snapshot::{TerminalBase, TerminalSnapshot};
 use ultty::grid::{Dimensions, Terminal, TerminalHandler};
 use ultty::protocol::ansi::{AnsiOutput, AnsiParser};
 use ultty_bench::corpus::{self, Corpus};
@@ -64,6 +64,7 @@ fn session(terminal: TerminalSnapshot, sequence: u64) -> SessionSnapshot {
             epoch: "a".repeat(64),
         },
         sequence,
+        base_sequence: None,
         viewport: [COLS, ROWS],
         cell_pixels: [8, 16],
         active_tab: Some(1),
@@ -147,5 +148,72 @@ fn bench_attach_round_trip(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_attach_round_trip);
+/// One publication of a busy pane that printed two lines since the viewer's
+/// last one: the snapshot since the viewer's base, and the full one the host
+/// sent before deltas, for each stage.
+fn bench_attach_tick(c: &mut Criterion) {
+    let mut group = c.benchmark_group("attach_tick");
+    group.sample_size(20);
+
+    let history = 10_000;
+    let mut term = pane_with_history(history);
+    let base = TerminalBase::of(&term);
+    let first = session(TerminalSnapshot::capture(&term).unwrap(), 1);
+    let mut parser = AnsiParser::new();
+    let mut handler = TerminalHandler::new(&mut term);
+    parser.feed(b"\x1b[32mtwo\x1b[0m new\r\nlines\r\n", |action| {
+        handler.handle(action)
+    });
+    let mut since = session(
+        TerminalSnapshot::capture_since(&term, Some(&base)).unwrap(),
+        2,
+    );
+    since.base_sequence = Some(1);
+    assert!(since.panes[0].terminal.main.retained_history > 0);
+    let full = session(TerminalSnapshot::capture(&term).unwrap(), 2);
+
+    for (name, snapshot) in [("since_base", &since), ("complete", &full)] {
+        let frame = wire::encode(snapshot, wire::MAX_RESPONSE_BYTES).unwrap();
+        group.throughput(Throughput::Bytes(frame.len() as u64));
+        group.bench_function(format!("capture/{name}"), |b| {
+            b.iter(|| {
+                if snapshot.base_sequence.is_some() {
+                    TerminalSnapshot::capture_since(black_box(&term), Some(&base)).unwrap()
+                } else {
+                    TerminalSnapshot::capture(black_box(&term)).unwrap()
+                }
+            })
+        });
+        group.bench_function(format!("encode/{name}"), |b| {
+            b.iter(|| wire::encode(black_box(snapshot), wire::MAX_RESPONSE_BYTES).unwrap())
+        });
+        group.bench_function(format!("decode/{name}"), |b| {
+            b.iter(|| {
+                wire::read::<SessionSnapshot>(
+                    &mut black_box(frame.as_slice()),
+                    wire::MAX_RESPONSE_BYTES,
+                )
+                .unwrap()
+            })
+        });
+        group.bench_function(format!("hydrate/{name}"), |b| {
+            b.iter_batched(
+                || {
+                    let mut view = SessionView::default();
+                    view.replace(first.clone()).unwrap();
+                    (view, snapshot.clone())
+                },
+                |(mut view, next)| {
+                    view.replace(next).unwrap();
+                    view
+                },
+                BatchSize::LargeInput,
+            )
+        });
+    }
+
+    group.finish();
+}
+
+criterion_group!(benches, bench_attach_round_trip, bench_attach_tick);
 criterion_main!(benches);

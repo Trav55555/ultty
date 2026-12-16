@@ -3,11 +3,11 @@
 //! calling owner thread. No parser bytes, pending frames or credentials cross
 //! this boundary. A publication sequence identifies a snapshot, not a PTY event.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use ultty_protocol::control::{OwnerRef, PaneStatus};
-use ultty_vt::grid::snapshot::TerminalSnapshot;
+use ultty_vt::grid::snapshot::{TerminalBase, TerminalSnapshot};
 
 use super::native::NativeSnapshot;
 use crate::runtime::SessionRuntime;
@@ -28,6 +28,11 @@ pub struct SessionSnapshot {
     pub owner: OwnerRef,
     /// Strictly increasing publication sequence for this owner.
     pub sequence: u64,
+    /// Earlier publication this one continues: its panes keep the history
+    /// rows a viewer holding that publication already has. None for a
+    /// complete replacement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_sequence: Option<u64>,
     /// Canonical viewport columns and rows, controlled by one attachment.
     pub viewport: [u16; 2],
     /// Controller's canonical pixel width and height per cell.
@@ -76,17 +81,23 @@ pub struct PaneSnapshot {
     pub native: Vec<NativeSnapshot>,
 }
 
+/// Each pane's [`TerminalBase`] at one publication, by pane id.
+pub type PaneBases = HashMap<u64, TerminalBase>;
+
 impl SessionSnapshot {
-    /// Copy a consistent cut of all pane screens and committed native scenes.
-    /// Call on the runtime owner thread, between mutation passes. All terminal
-    /// locks are dropped before encoding or writing to any viewer.
+    /// Copy a consistent cut of all pane screens and committed native scenes,
+    /// leaving out history rows a viewer holding publication `base` has.
+    /// Returns the bases this publication leaves its viewers. Call on the
+    /// runtime owner thread, between mutation passes. All terminal locks are
+    /// dropped before encoding or writing to any viewer.
     pub fn capture(
         runtime: &SessionRuntime,
         owner: OwnerRef,
         sequence: u64,
         viewport: [u16; 2],
         cell_pixels: [u16; 2],
-    ) -> Result<Self, String> {
+        base: Option<(u64, &PaneBases)>,
+    ) -> Result<(Self, PaneBases), String> {
         let manager = runtime.manager();
         let managed: Vec<_> = manager
             .tabs()
@@ -124,6 +135,7 @@ impl SessionSnapshot {
         let mut budget = SnapshotBudget(MAX_SNAPSHOT_BYTES);
         budget.account(&tabs)?;
         let mut panes = Vec::with_capacity(managed.len());
+        let mut bases = PaneBases::with_capacity(managed.len());
         for (managed, terminal) in managed.iter().zip(&guards) {
             let tab = manager
                 .tabs()
@@ -146,11 +158,14 @@ impl SessionSnapshot {
                     native.push(captured);
                 }
             }
+            let id = managed.id.raw() as u64;
             let revision = terminal.snapshot_generation();
-            let terminal = TerminalSnapshot::capture(terminal)?;
+            let pane_base = base.and_then(|(_, bases)| bases.get(&id));
+            bases.insert(id, TerminalBase::of(terminal));
+            let terminal = TerminalSnapshot::capture_since(terminal, pane_base)?;
             budget.account(&terminal)?;
             panes.push(PaneSnapshot {
-                id: managed.id.raw() as u64,
+                id,
                 tab: managed.tab_id.raw() as u64,
                 pid: managed.event_loop.child_pid(),
                 revision,
@@ -161,10 +176,14 @@ impl SessionSnapshot {
                 native,
             });
         }
+        let retains = panes.iter().any(|pane| {
+            pane.terminal.main.retained_history > 0 || pane.terminal.alternate.retained_history > 0
+        });
         let snapshot = Self {
             version: SNAPSHOT_VERSION,
             owner,
             sequence,
+            base_sequence: base.map(|(sequence, _)| sequence).filter(|_| retains),
             viewport,
             cell_pixels,
             active_tab: manager.active_tab().map(|tab| tab.id.raw() as u64),
@@ -172,7 +191,7 @@ impl SessionSnapshot {
             panes,
         };
         snapshot.validate()?;
-        Ok(snapshot)
+        Ok((snapshot, bases))
     }
 
     /// Validate identity, layout and size metadata before hydrating any models.
@@ -192,6 +211,7 @@ impl SessionSnapshot {
             || self.tabs.len() > MAX_ATTACH_PANES
             || self.owner.epoch.len() != 64
             || !self.owner.epoch.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.base_sequence.is_some_and(|base| base >= self.sequence)
         {
             return Err("invalid attachment snapshot header".into());
         }
@@ -223,7 +243,8 @@ impl SessionSnapshot {
                 let cells = buffer
                     .rows
                     .len()
-                    .checked_mul(usize::from(buffer.cols))
+                    .checked_add(buffer.retained_history)
+                    .and_then(|rows| rows.checked_mul(usize::from(buffer.cols)))
                     .ok_or("snapshot cell count overflow")?;
                 remaining_cells = remaining_cells
                     .checked_sub(cells)

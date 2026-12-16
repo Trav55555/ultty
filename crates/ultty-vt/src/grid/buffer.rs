@@ -531,6 +531,12 @@ impl Buffer {
     /// [`Grid::check_integrity`]), scrollback within its limit, a viewport
     /// offset that points into history, and consistent history rows.
     pub fn check_integrity(&self) -> Result<(), String> {
+        self.check_integrity_from(0)
+    }
+
+    /// [`Buffer::check_integrity`], taking history rows before `first` as
+    /// checked when they were added.
+    pub fn check_integrity_from(&self, first: usize) -> Result<(), String> {
         self.grid.check_integrity()?;
         self.check_image_integrity()?;
         if self.history.len() > self.max_history {
@@ -548,8 +554,8 @@ impl Buffer {
             ));
         }
         self.history
-            .check_integrity(super::MAX_COMBINING_PER_CELL)?;
-        for index in 0..self.history.len() {
+            .check_integrity(first, super::MAX_COMBINING_PER_CELL)?;
+        for index in first..self.history.len() {
             let row = self
                 .history
                 .row(index)
@@ -1305,6 +1311,13 @@ impl Buffer {
     /// Get history length.
     pub fn history_len(&self) -> usize {
         self.history.len()
+    }
+
+    /// Unchanged while history only grows at the back and loses rows at the
+    /// front, so a row at the same absolute line still holds what it held.
+    /// Never repeats across buffers, resets or reflows.
+    pub fn history_epoch(&self) -> u64 {
+        self.history.epoch()
     }
 
     /// How many lines of history the buffer keeps.

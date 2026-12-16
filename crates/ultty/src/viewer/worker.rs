@@ -11,6 +11,9 @@ use crate::attach::transport::AttachmentClient;
 use crate::attach::wire::{Command, ErrorCode, Reply};
 
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
+/// Undelivered continuing snapshots after which the next request asks for a
+/// complete one, which replaces them all.
+const MAX_PENDING_DELIVERIES: usize = 16;
 const AUTO_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(15);
 
@@ -37,7 +40,9 @@ pub(super) struct Request {
 /// Last complete replacement and connection state, coalesced for the GUI.
 #[derive(Default)]
 pub(super) struct Delivery {
-    pub(super) snapshot: Option<SessionSnapshot>,
+    /// Snapshots the GUI has not taken, oldest first. Each continuing one
+    /// builds on the one before; a complete one replaces all before it.
+    pub(super) snapshots: Vec<SessionSnapshot>,
     pub(super) error: Option<String>,
     pub(super) controller: bool,
     pub(super) state: ConnectionState,
@@ -55,6 +60,34 @@ fn fatal(error: &io::Error) -> bool {
             | io::ErrorKind::InvalidInput
             | io::ErrorKind::Unsupported
     )
+}
+
+/// Queue `snapshot` for the GUI behind the ones it continues, where
+/// `delivered` is the last sequence queued. A complete snapshot replaces
+/// everything still pending, even a chain ending at its own sequence;
+/// otherwise a sequence already queued is dropped. Returns whether it queued.
+fn queue_delivery(
+    pending: &mut Vec<SessionSnapshot>,
+    delivered: &mut Option<u64>,
+    snapshot: SessionSnapshot,
+) -> bool {
+    let complete = snapshot.base_sequence.is_none();
+    if *delivered == Some(snapshot.sequence) && !(complete && !pending.is_empty()) {
+        return false;
+    }
+    if complete {
+        pending.clear();
+    }
+    *delivered = Some(snapshot.sequence);
+    pending.push(snapshot);
+    true
+}
+
+/// Whether `snapshot` is complete or continues `requested`, the publication
+/// the request named. Anything else would grow the queue past the bound
+/// that requesting a complete snapshot sets.
+fn continues_request(requested: Option<u64>, snapshot: &SessionSnapshot) -> bool {
+    snapshot.base_sequence.is_none() || snapshot.base_sequence == requested
 }
 
 fn advance_generation(generation: &mut u64) -> bool {
@@ -250,19 +283,24 @@ fn spawn_with_backoff(
                             }
                             Action::Command(command) => command,
                         },
-                        Ok(_) => continue,
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            Command::Snapshot { after_sequence }
-                        }
+                        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 };
                 if closing.load(Ordering::Acquire) {
                     break;
                 }
+                let backlog = output
+                    .lock()
+                    .is_ok_and(|state| state.snapshots.len() >= MAX_PENDING_DELIVERIES);
+                let requested = if fresh_snapshot || backlog {
+                    None
+                } else {
+                    after_sequence
+                };
                 let command = match command {
                     Command::Snapshot { .. } => Command::Snapshot {
-                        after_sequence: if fresh_snapshot { None } else { after_sequence },
+                        after_sequence: requested,
                     },
                     other => other,
                 };
@@ -275,6 +313,7 @@ fn spawn_with_backoff(
                     if let Reply::Snapshot { snapshot } = &response.reply {
                         if snapshot.owner != *client.owner()
                             || after_sequence.is_some_and(|last| snapshot.sequence < last)
+                            || !continues_request(requested, snapshot)
                         {
                             result = Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -296,11 +335,11 @@ fn spawn_with_backoff(
                     Ok(response) => match response.reply {
                         Reply::Snapshot { snapshot } => {
                             fresh_snapshot = false;
-                            if after_sequence != Some(snapshot.sequence) {
-                                after_sequence = Some(snapshot.sequence);
-                                state.snapshot = Some(*snapshot);
-                                changed = true;
-                            }
+                            changed = queue_delivery(
+                                &mut state.snapshots,
+                                &mut after_sequence,
+                                *snapshot,
+                            );
                             changed |= state.state != ConnectionState::Connected
                                 || state.controller != client.controller();
                             state.state = ConnectionState::Connected;
@@ -391,6 +430,7 @@ mod tests {
             version: SNAPSHOT_VERSION,
             owner: owner(),
             sequence,
+            base_sequence: None,
             viewport: [80, 24],
             cell_pixels: [8, 16],
             active_tab: None,
@@ -514,6 +554,47 @@ mod tests {
         (client, server, directory)
     }
 
+    #[test]
+    fn test_continuing_snapshots_queue_and_a_complete_one_replaces_them() {
+        let continuing = |sequence: u64| SessionSnapshot {
+            base_sequence: Some(sequence - 1),
+            ..snapshot(sequence)
+        };
+        let (mut pending, mut delivered) = (Vec::new(), None);
+        assert!(queue_delivery(&mut pending, &mut delivered, snapshot(1)));
+        assert!(queue_delivery(&mut pending, &mut delivered, continuing(2)));
+        assert!(queue_delivery(&mut pending, &mut delivered, continuing(3)));
+        assert!(!queue_delivery(&mut pending, &mut delivered, continuing(3)));
+        let sequences = |pending: &[SessionSnapshot]| -> Vec<u64> {
+            pending.iter().map(|snapshot| snapshot.sequence).collect()
+        };
+        assert_eq!(sequences(&pending), [1, 2, 3]);
+        assert!(
+            queue_delivery(&mut pending, &mut delivered, snapshot(3)),
+            "a complete snapshot collapses a backlog ending at its sequence"
+        );
+        assert_eq!(sequences(&pending), [3]);
+        pending.clear();
+        assert!(
+            !queue_delivery(&mut pending, &mut delivered, snapshot(3)),
+            "the GUI already took sequence 3"
+        );
+        assert!(queue_delivery(&mut pending, &mut delivered, snapshot(4)));
+        assert_eq!((sequences(&pending), delivered), (vec![4], Some(4)));
+    }
+
+    #[test]
+    fn test_only_complete_snapshots_or_continuations_of_the_request_are_accepted() {
+        let continuing = SessionSnapshot {
+            base_sequence: Some(2),
+            ..snapshot(3)
+        };
+        assert!(continues_request(Some(2), &continuing));
+        assert!(!continues_request(None, &continuing));
+        assert!(!continues_request(Some(1), &continuing));
+        assert!(continues_request(None, &snapshot(3)));
+    }
+
     fn flood(sender: &mpsc::SyncSender<Request>) {
         for byte in 0..128u8 {
             sender
@@ -597,7 +678,7 @@ mod tests {
             "a second snapshot must precede input queue exhaustion"
         );
         let state = delivery.lock().unwrap();
-        assert_eq!(state.snapshot.as_ref().unwrap().sequence, 2);
+        assert_eq!(state.snapshots.last().unwrap().sequence, 2);
         assert!(
             !state.controller,
             "connection loss must remove local controller affordances"
@@ -635,7 +716,7 @@ mod tests {
             "only the initial snapshot and connection loss wake the GUI"
         );
         assert_eq!(
-            delivery.lock().unwrap().snapshot.as_ref().unwrap().sequence,
+            delivery.lock().unwrap().snapshots.last().unwrap().sequence,
             1
         );
     }
@@ -752,7 +833,7 @@ mod tests {
             disconnected(&delivery);
             let generation = {
                 let mut state = delivery.lock().unwrap();
-                assert_eq!(state.snapshot.take().unwrap().sequence, 7);
+                assert_eq!(state.snapshots.pop().unwrap().sequence, 7);
                 state.generation
             };
             sender
@@ -776,7 +857,7 @@ mod tests {
                 if state.state == ConnectionState::Connected && state.generation > generation {
                     assert_eq!(state.controller, controller);
                     assert!(
-                        state.snapshot.is_none(),
+                        state.snapshots.is_empty(),
                         "equal revision need not replace the retained GUI replica"
                     );
                     break;
