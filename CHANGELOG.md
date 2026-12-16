@@ -223,6 +223,10 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Fixed
 
+- Erasing in the line (EL 0, 1, 2) or erasing characters (ECH) with a wrap
+  pending now clears it, as Ghostty (following xterm) does. Before, EL 0
+  erased the last column but kept the wrap, so the next character wrapped
+  and left that column blank, which no other terminal does.
 - `ulttyctl screenshot` draws the copy-mode status line (mode, search prompt,
   `[n/m]`) for a single-pane tab, as it already did for splits.
 - A Luau override file with a `widget` hook panicked every `ulttui` app
