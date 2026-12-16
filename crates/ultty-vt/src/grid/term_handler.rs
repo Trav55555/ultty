@@ -187,13 +187,19 @@ impl<'a> TerminalHandler<'a> {
                 3 => self.terminal.buffer_mut().clear_history(),
                 _ => {}
             },
-            Action::EraseInLine(mode) => match mode {
-                0 => self.terminal.buffer_mut().erase_line_right(),
-                1 => self.terminal.buffer_mut().erase_line_left(),
-                2 => self.terminal.buffer_mut().erase_line(),
-                _ => {}
-            },
-            Action::EraseCharacters(n) => self.terminal.buffer_mut().erase_characters(n),
+            Action::EraseInLine(mode) => {
+                match mode {
+                    0 => self.terminal.buffer_mut().erase_line_right(),
+                    1 => self.terminal.buffer_mut().erase_line_left(),
+                    2 => self.terminal.buffer_mut().erase_line(),
+                    _ => return,
+                }
+                self.terminal.grid_mut().cursor_mut().wrap_pending = false;
+            }
+            Action::EraseCharacters(n) => {
+                self.terminal.buffer_mut().erase_characters(n);
+                self.terminal.grid_mut().cursor_mut().wrap_pending = false;
+            }
 
             Action::InsertLines(n) => {
                 self.terminal.buffer_mut().insert_lines(n);
@@ -1873,6 +1879,36 @@ mod tests {
         // CHA to column 999 — should clamp to rightmost column
         process(&mut term, b"\x1b[999G");
         assert_eq!(term.grid().cursor().position.col, 9);
+    }
+
+    /// As in Ghostty (xterm's model) and, except for EL 0, VTE: an erase
+    /// clears a pending wrap, so the next character lands in the last column
+    /// instead of wrapping and leaving that column blank.
+    #[test]
+    fn erasing_in_the_line_clears_a_pending_wrap() {
+        for (erase, row) in [
+            (&b"\x1b[0K"[..], "ABCDX"),
+            (b"\x1b[1K", "    X"),
+            (b"\x1b[2K", "    X"),
+            (b"\x1b[X", "ABCDX"),
+        ] {
+            let mut term = Terminal::new(Dimensions::new(5, 3));
+            process(&mut term, b"ABCDE");
+            process(&mut term, erase);
+            process(&mut term, b"X");
+            let escaped = String::from_utf8_lossy(erase);
+            assert_eq!(
+                term.grid().row(0).unwrap().text_trimmed(),
+                row,
+                "{escaped:?}"
+            );
+            assert_eq!(
+                term.grid().row(1).unwrap().text_trimmed(),
+                "",
+                "{escaped:?}"
+            );
+            assert_eq!(term.grid().cursor().position.row, 0, "{escaped:?}");
+        }
     }
 
     #[test]

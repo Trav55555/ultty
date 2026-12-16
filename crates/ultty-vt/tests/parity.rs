@@ -29,10 +29,10 @@ const KNOWN_DIVERGENCES: &[KnownDivergence] = &[KnownDivergence {
     reason: "REFERENCES: on 1x1 an out-of-bounds DECSTBM is ignored and IND at the bottom scrolls ! away; tmux agrees with Ultty, vt100 ignores IND",
 }, KnownDivergence {
     bytes: b"!\x1b[0K",
-    reason: "UNTRIAGED: on 1x1 with wrap pending, EL 0 erases ! in Ultty as Ghostty's erase-right-resets-pending-wrap does; vt100, Alacritty and tmux keep it; needs xterm",
+    reason: "REFERENCES: with a wrap pending, EL 0 erases the last column and clears the wrap in Ultty and Ghostty (xterm's model); vt100, Alacritty, tmux and VTE keep both",
 }, KnownDivergence {
     bytes: b"          \n ",
-    reason: "UNTRIAGED: on 10x4, LF clears pending wrap in Ultty; vt100, Alacritty and tmux keep it, wrapping the next space onto row 2; needs xterm",
+    reason: "REFERENCES: on 10x4, LF clears a pending wrap in Ultty, Ghostty and VTE; vt100, Alacritty and tmux keep it, wrapping the next space onto row 2",
 }, KnownDivergence {
     bytes: b" !\r\x1bD\x1b[1J\x1b[A",
     reason: "REFERENCES: ED 1 after IND clears row 0; tmux agrees with Ultty, vt100 ignores IND and Alacritty stops ED 1 a row short",
