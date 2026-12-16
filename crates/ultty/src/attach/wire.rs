@@ -389,6 +389,10 @@ struct LimitedWriter {
 }
 impl Write for LimitedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.write_all(bytes)?;
+        Ok(bytes.len())
+    }
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
         if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -396,7 +400,7 @@ impl Write for LimitedWriter {
             ));
         }
         self.bytes.extend_from_slice(bytes);
-        Ok(bytes.len())
+        Ok(())
     }
     fn flush(&mut self) -> io::Result<()> {
         Ok(())
