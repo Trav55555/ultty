@@ -176,6 +176,8 @@ pub struct HistoryBase {
     end: usize,
     /// No images, Kitty placements or anchors, which are sent whole.
     plain: bool,
+    /// No anchors; image overlays do not affect history rows.
+    plain_without_images: bool,
 }
 
 impl HistoryBase {
@@ -185,6 +187,7 @@ impl HistoryBase {
             epoch: buffer.history_epoch(),
             end: buffer.evicted_lines() + buffer.history_len(),
             plain: is_plain(buffer),
+            plain_without_images: buffer.anchors().next().is_none(),
         }
     }
 
@@ -455,6 +458,26 @@ impl TerminalSnapshot {
     /// snapshot taken at `base` already has. A screen whose history was
     /// rewritten, resized or carries images or anchors since is sent whole.
     pub fn capture_since(terminal: &Terminal, base: Option<&TerminalBase>) -> Result<Self, String> {
+        Self::capture_with_images_since(terminal, base, true)
+    }
+
+    /// Capture cells and anchors without image overlays or Kitty placements.
+    /// Screens without anchors can retain history despite owner-side images;
+    /// hydrate continuations onto a previous image-less view.
+    /// Existing snapshot versions already represent empty image lists, so their
+    /// readers need no version change for this projection.
+    pub fn capture_without_images_since(
+        terminal: &Terminal,
+        base: Option<&TerminalBase>,
+    ) -> Result<Self, String> {
+        Self::capture_with_images_since(terminal, base, false)
+    }
+
+    fn capture_with_images_since(
+        terminal: &Terminal,
+        base: Option<&TerminalBase>,
+        images: bool,
+    ) -> Result<Self, String> {
         let rows = terminal
             .main
             .total_lines()
@@ -471,51 +494,61 @@ impl TerminalSnapshot {
             );
         if rows > MAX_VIEW_ROWS
             || cells > MAX_VIEW_CELLS
-            || terminal
-                .main
-                .images()
-                .len()
-                .saturating_add(terminal.alternate.images().len())
-                > 1024
+            || images
+                && terminal
+                    .main
+                    .images()
+                    .len()
+                    .saturating_add(terminal.alternate.images().len())
+                    > 1024
         {
             return Err("terminal exceeds viewer snapshot bounds".into());
         }
         let mut budget = MAX_VIEW_BYTES;
         let mut image_ids = std::collections::HashSet::new();
-        validate_images(
-            terminal.main.images().images(),
-            terminal.main.evicted_lines(),
-            terminal.main.total_lines(),
-            terminal.main.dimensions().cols,
-            &mut image_ids,
+        if images {
+            validate_images(
+                terminal.main.images().images(),
+                terminal.main.evicted_lines(),
+                terminal.main.total_lines(),
+                terminal.main.dimensions().cols,
+                &mut image_ids,
+                &mut budget,
+            )?;
+            validate_images(
+                terminal.alternate.images().images(),
+                terminal.alternate.evicted_lines(),
+                terminal.alternate.total_lines(),
+                terminal.alternate.dimensions().cols,
+                &mut image_ids,
+                &mut budget,
+            )?;
+        }
+        let main =
+            BufferSnapshot::capture(&terminal.main, base.map(|b| &b.main), &mut budget, images)?;
+        let alternate = BufferSnapshot::capture(
+            &terminal.alternate,
+            base.map(|b| &b.alternate),
             &mut budget,
+            images,
         )?;
-        validate_images(
-            terminal.alternate.images().images(),
-            terminal.alternate.evicted_lines(),
-            terminal.alternate.total_lines(),
-            terminal.alternate.dimensions().cols,
-            &mut image_ids,
-            &mut budget,
-        )?;
-        let main = BufferSnapshot::capture(&terminal.main, base.map(|b| &b.main), &mut budget)?;
-        let alternate =
-            BufferSnapshot::capture(&terminal.alternate, base.map(|b| &b.alternate), &mut budget)?;
-        let mut counted_textures = std::collections::HashSet::new();
-        validate_virtual_placements(
-            &main.virtual_placements,
-            &main.relative_virtual_placements,
-            &mut image_ids,
-            &mut counted_textures,
-            &mut budget,
-        )?;
-        validate_virtual_placements(
-            &alternate.virtual_placements,
-            &alternate.relative_virtual_placements,
-            &mut image_ids,
-            &mut counted_textures,
-            &mut budget,
-        )?;
+        if images {
+            let mut counted_textures = std::collections::HashSet::new();
+            validate_virtual_placements(
+                &main.virtual_placements,
+                &main.relative_virtual_placements,
+                &mut image_ids,
+                &mut counted_textures,
+                &mut budget,
+            )?;
+            validate_virtual_placements(
+                &alternate.virtual_placements,
+                &alternate.relative_virtual_placements,
+                &mut image_ids,
+                &mut counted_textures,
+                &mut budget,
+            )?;
+        }
         Ok(Self {
             version: VIEW_VERSION,
             main,
@@ -729,11 +762,18 @@ impl BufferSnapshot {
         buffer: &Buffer,
         base: Option<&HistoryBase>,
         budget: &mut usize,
+        images: bool,
     ) -> Result<Self, String> {
         let dims = buffer.dimensions();
         let retained = base
             .filter(|base| **base == HistoryBase::of(buffer).with_end(base.end))
-            .filter(|base| base.plain)
+            .filter(|base| {
+                if images {
+                    base.plain
+                } else {
+                    base.plain_without_images
+                }
+            })
             .and_then(|base| base.end.checked_sub(buffer.evicted_lines()))
             .filter(|&kept| kept <= buffer.history_len())
             .unwrap_or(0);
@@ -822,35 +862,47 @@ impl BufferSnapshot {
             });
         }
         let cursor = buffer.grid().cursor();
-        let virtual_placements = buffer
-            .kitty_images()
-            .virtual_placements()
-            .filter_map(|vp| {
-                let image = buffer.kitty_images().get(vp.image)?;
-                Some(VirtualPlacementSnapshot {
-                    placement: vp.clone(),
-                    width: image.width,
-                    height: image.height,
-                    data: std::sync::Arc::clone(&image.rgba),
+        let virtual_placements = if images {
+            buffer
+                .kitty_images()
+                .virtual_placements()
+                .filter_map(|vp| {
+                    let image = buffer.kitty_images().get(vp.image)?;
+                    Some(VirtualPlacementSnapshot {
+                        placement: vp.clone(),
+                        width: image.width,
+                        height: image.height,
+                        data: std::sync::Arc::clone(&image.rgba),
+                    })
                 })
-            })
-            .collect();
-        let relative_virtual_placements = buffer
-            .kitty_images()
-            .relative_virtual_placements()
-            .filter_map(|rvp| {
-                let image = buffer.kitty_images().get(rvp.image)?;
-                Some(RelativeVirtualPlacementSnapshot {
-                    placement: rvp.clone(),
-                    width: image.width,
-                    height: image.height,
-                    data: std::sync::Arc::clone(&image.rgba),
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let relative_virtual_placements = if images {
+            buffer
+                .kitty_images()
+                .relative_virtual_placements()
+                .filter_map(|rvp| {
+                    let image = buffer.kitty_images().get(rvp.image)?;
+                    Some(RelativeVirtualPlacementSnapshot {
+                        placement: rvp.clone(),
+                        width: image.width,
+                        height: image.height,
+                        data: std::sync::Arc::clone(&image.rgba),
+                    })
                 })
-            })
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(Self {
             evicted_lines: buffer.evicted_lines(),
-            images: buffer.images().images().cloned().collect(),
+            images: if images {
+                buffer.images().images().cloned().collect()
+            } else {
+                Vec::new()
+            },
             virtual_placements,
             relative_virtual_placements,
             cols: dims.cols,
@@ -1188,6 +1240,55 @@ mod tests {
     }
 
     #[test]
+    fn test_capture_without_images_preserves_cells_and_continues_history() {
+        let mut terminal = Terminal::new(Dimensions::new(10, 3));
+        let mut parser = AnsiParser::new();
+        for line in 0..8 {
+            feed(&mut terminal, &mut parser, format!("{line}\r\n").as_bytes());
+        }
+        let id = terminal.allocate_image_id();
+        terminal.images_mut().add(image(id, 0, [255; 4], 1));
+        let full = TerminalSnapshot::capture(&terminal).unwrap();
+        let first = TerminalSnapshot::capture_without_images_since(&terminal, None).unwrap();
+        assert!(!full.main.images.is_empty());
+        assert!(first.main.images.is_empty());
+        assert!(first.main.virtual_placements.is_empty());
+        assert!(first.main.relative_virtual_placements.is_empty());
+        assert_eq!(
+            format!("{:?}", first.main.rows),
+            format!("{:?}", full.main.rows)
+        );
+        assert_eq!(
+            format!("{:?}", first.main.cursor),
+            format!("{:?}", full.main.cursor)
+        );
+        assert_eq!(
+            format!("{:?}", first.main.anchors),
+            format!("{:?}", full.main.anchors)
+        );
+        first.prepare(None).unwrap();
+        let view = first.to_view().unwrap();
+        let base = TerminalBase::of(&terminal);
+        feed(&mut terminal, &mut parser, b"next\r\n");
+        assert!(!terminal.images().is_empty());
+        let delta = TerminalSnapshot::capture_without_images_since(&terminal, Some(&base)).unwrap();
+        assert!(delta.main.retained_history > 0);
+        let continued = delta.to_view_onto(Some(view)).unwrap();
+        let complete = TerminalSnapshot::capture_without_images_since(&terminal, None)
+            .unwrap()
+            .to_view()
+            .unwrap();
+        assert_eq!(continued.main.total_lines(), complete.main.total_lines());
+        for index in 0..complete.main.total_lines() {
+            assert!(continued
+                .main
+                .row_at(index)
+                .unwrap()
+                .eq_row(&complete.main.row_at(index).unwrap().to_row()));
+        }
+    }
+
+    #[test]
     fn test_screen_images_hydrate_with_evicted_origin_and_history_anchor() {
         let mut terminal = Terminal::new(Dimensions::new(8, 3));
         terminal.main.set_max_history(1);
@@ -1224,6 +1325,30 @@ mod tests {
         let snapshot = TerminalSnapshot::capture(&terminal).unwrap();
         assert_eq!(snapshot.main.images.len(), 1);
         assert_eq!(snapshot.alternate.images.len(), 1);
+        let without = TerminalSnapshot::capture_without_images_since(&terminal, None).unwrap();
+        for (omitted, original) in [
+            (&without.main, &snapshot.main),
+            (&without.alternate, &snapshot.alternate),
+        ] {
+            assert!(omitted.images.is_empty());
+            assert_eq!(
+                format!("{:?}", omitted.rows),
+                format!("{:?}", original.rows)
+            );
+            assert_eq!(
+                format!("{:?}", omitted.cursor),
+                format!("{:?}", original.cursor)
+            );
+            assert_eq!(
+                format!("{:?}", omitted.anchors),
+                format!("{:?}", original.anchors)
+            );
+            assert_eq!(omitted.scroll_offset, original.scroll_offset);
+            assert_eq!(omitted.evicted_lines, original.evicted_lines);
+        }
+        let omitted_view = without.to_view().unwrap();
+        assert_eq!(omitted_view.main.anchor_line(tag), Some(0));
+        assert_eq!(omitted_view.main.anchor_serial(tag), Some(serial));
         let mut view = snapshot.to_view().unwrap();
         assert_ne!(view.uid(), terminal.uid());
         assert!(view.is_alternate_screen());
@@ -1389,6 +1514,12 @@ mod tests {
             });
         }
         assert!(TerminalSnapshot::capture(&terminal).is_err());
+        assert!(
+            TerminalSnapshot::capture_without_images_since(&terminal, None)
+                .unwrap()
+                .to_view()
+                .is_ok()
+        );
     }
 
     #[test]
@@ -1705,6 +1836,22 @@ mod tests {
         let snapshot = TerminalSnapshot::capture(&terminal).unwrap();
         assert_eq!(snapshot.main.virtual_placements.len(), 1);
         assert_eq!(snapshot.main.relative_virtual_placements.len(), 1);
+
+        let without = TerminalSnapshot::capture_without_images_since(&terminal, None).unwrap();
+        assert!(without.main.images.is_empty());
+        assert!(without.main.virtual_placements.is_empty());
+        assert!(without.main.relative_virtual_placements.is_empty());
+        assert_eq!(
+            format!("{:?}", without.main.rows),
+            format!("{:?}", snapshot.main.rows)
+        );
+        let empty_view = without.to_view().unwrap();
+        assert!(resolve_visible_placeholders(empty_view.buffer(), |_| true).is_empty());
+        assert!(without
+            .main
+            .rows
+            .iter()
+            .any(|row| row.text.contains(PLACEHOLDER_CHAR)));
 
         let hydrated = snapshot.to_view().unwrap();
         let view_quads = resolve_visible_placeholders(hydrated.buffer(), |_| true);

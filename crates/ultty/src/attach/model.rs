@@ -97,6 +97,7 @@ impl SessionSnapshot {
         viewport: [u16; 2],
         cell_pixels: [u16; 2],
         base: Option<(u64, &PaneBases)>,
+        no_images: bool,
     ) -> Result<(Self, PaneBases), String> {
         let manager = runtime.manager();
         let managed: Vec<_> = manager
@@ -162,7 +163,11 @@ impl SessionSnapshot {
             let revision = terminal.snapshot_generation();
             let pane_base = base.and_then(|(_, bases)| bases.get(&id));
             bases.insert(id, TerminalBase::of(terminal));
-            let terminal = TerminalSnapshot::capture_since(terminal, pane_base)?;
+            let terminal = if no_images {
+                TerminalSnapshot::capture_without_images_since(terminal, pane_base)?
+            } else {
+                TerminalSnapshot::capture_since(terminal, pane_base)?
+            };
             budget.account(&terminal)?;
             panes.push(PaneSnapshot {
                 id,

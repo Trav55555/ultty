@@ -13,7 +13,7 @@ use crate::attach::remote::{
 use crate::attach::transport::{read_admin_token, AttachmentClient};
 use crate::attach::wire::{valid_session_name, Capability};
 
-const HELP: &str = "Usage: ultty --attach SESSION [--observe] [--token-file PATH | --grant-via-ssh] [--ttl SECONDS] [--ssh HOST] [--no-auto-reconnect]\n\nClose the window to detach; terminate the host explicitly with ultty-session.\nAlt+1..9 (or Cmd+1..9 on macOS) selects a tab. Cmd+T / Ctrl+Shift+N opens a shell tab.\nCmd+D / Cmd+Shift+D splits right/down. Ctrl+Shift+T / Cmd+Shift+T claims a vacant controller lease.\nCtrl+Shift+R / Cmd+Shift+R reconnects immediately; clean disconnects auto-retry unless --no-auto-reconnect is set.\nUnconfirmed input is never replayed; some failures require reopening to resume control.\nCtrl+Shift+C/V (or Cmd+C/V on macOS) copies/pastes through the viewer clipboard. Shift-drag selects text.\nSSH requires either --token-file or --grant-via-ssh and an installed remote ultty-session.\n";
+const HELP: &str = "Usage: ultty --attach SESSION [--observe] [--no-images] [--token-file PATH | --grant-via-ssh] [--ttl SECONDS] [--ssh HOST] [--no-auto-reconnect]\n\nClose the window to detach; terminate the host explicitly with ultty-session.\nAlt+1..9 (or Cmd+1..9 on macOS) selects a tab. Cmd+T / Ctrl+Shift+N opens a shell tab.\nCmd+D / Cmd+Shift+D splits right/down. Ctrl+Shift+T / Cmd+Shift+T claims a vacant controller lease.\nCtrl+Shift+R / Cmd+Shift+R reconnects immediately; clean disconnects auto-retry unless --no-auto-reconnect is set.\nUnconfirmed input is never replayed; some failures require reopening to resume control.\nCtrl+Shift+C/V (or Cmd+C/V on macOS) copies/pastes through the viewer clipboard. Shift-drag selects text.\n--no-images omits image overlays to save bandwidth.\nSSH requires either --token-file or --grant-via-ssh and an installed remote ultty-session.\n";
 
 /// Parse attachment options, authenticate once, then run the replica viewer.
 pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
@@ -65,6 +65,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
             screenshot: parsed.screenshot,
             exit_after: parsed.exit_after,
             auto_reconnect: parsed.auto_reconnect,
+            no_images: parsed.no_images,
         },
         client,
     )
@@ -73,6 +74,7 @@ pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
 struct Parsed {
     name: String,
     observe: bool,
+    no_images: bool,
     token_file: Option<PathBuf>,
     grant_via_ssh: bool,
     ttl_seconds: u64,
@@ -94,6 +96,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Parsed>> {
     let mut parsed = Parsed {
         name,
         observe: false,
+        no_images: false,
         token_file: None,
         grant_via_ssh: false,
         ttl_seconds: DEFAULT_SSH_GRANT_TTL_SECONDS,
@@ -104,6 +107,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Parsed>> {
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--no-images" => parsed.no_images = true,
             "--observe" => parsed.observe = true,
             "--grant-via-ssh" => parsed.grant_via_ssh = true,
             "--no-auto-reconnect" => parsed.auto_reconnect = false,
@@ -154,6 +158,22 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Option<Parsed>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_parse_no_images() {
+        assert!(
+            parse(["work", "--no-images"].map(str::to_owned))
+                .unwrap()
+                .unwrap()
+                .no_images
+        );
+        assert!(
+            !parse(["work"].map(str::to_owned))
+                .unwrap()
+                .unwrap()
+                .no_images
+        );
+    }
+
     #[test]
     fn test_remote_viewer_cannot_default_to_local_admin_token() {
         assert!(parse(["work", "--ssh", "host"].map(str::to_owned)).is_err());

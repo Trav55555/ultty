@@ -87,7 +87,12 @@ pub enum Command {
         controller: bool,
     },
     /// Full replacement; an old/equal sequence does not imply unchanged state.
-    Snapshot { after_sequence: Option<u64> },
+    Snapshot {
+        after_sequence: Option<u64>,
+        /// Omit image overlays and Kitty placements from this replacement.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_images: bool,
+    },
     /// Queue literal PTY bytes.
     Input { pane: u64, data: Vec<u8> },
     /// Exactly one native TerminalMessage::Input frame.
@@ -455,6 +460,33 @@ pub fn write<T: Serialize>(writer: &mut impl Write, value: &T, limit: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_snapshot_no_images_wire_compatibility() {
+        let old = r#"{"type":"snapshot","after_sequence":null}"#;
+        let command: Command = serde_json::from_str(old).unwrap();
+        assert!(matches!(
+            command,
+            Command::Snapshot {
+                no_images: false,
+                after_sequence: None
+            }
+        ));
+        assert_eq!(serde_json::to_string(&command).unwrap(), old);
+        let command = Command::Snapshot {
+            after_sequence: Some(7),
+            no_images: true,
+        };
+        let json = serde_json::to_string(&command).unwrap();
+        assert!(json.contains(r#""no_images":true"#));
+        assert!(matches!(
+            serde_json::from_str::<Command>(&json).unwrap(),
+            Command::Snapshot {
+                no_images: true,
+                after_sequence: Some(7)
+            }
+        ));
+    }
+
     #[test]
     fn test_resize_pixel_metrics_defaults_and_overflow_boundary() {
         let legacy: Command =

@@ -367,6 +367,7 @@ fn operational(command: &str, args: &[String]) -> anyhow::Result<()> {
             let mut client = connect(session, &options, controller, command != "snapshot")?;
             match command {
                 "snapshot" => print_response(&client.request(Command::Snapshot {
+                    no_images: false,
                     after_sequence: None,
                 })?),
                 "input" => print_response(

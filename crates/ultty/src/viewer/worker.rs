@@ -109,7 +109,7 @@ pub(super) fn spawn(
     closing: Arc<AtomicBool>,
     wake: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
-    spawn_with_options(client, receiver, output, closing, false, wake)
+    spawn_with_options(client, receiver, output, closing, false, false, wake)
 }
 
 /// Spawn the viewer I/O worker with explicit `auto_reconnect` policy.
@@ -119,6 +119,7 @@ pub(super) fn spawn_with_options(
     output: Arc<Mutex<Delivery>>,
     closing: Arc<AtomicBool>,
     auto_reconnect: bool,
+    no_images: bool,
     wake: impl Fn() -> bool + Send + 'static,
 ) -> io::Result<JoinHandle<()>> {
     spawn_with_backoff(
@@ -127,6 +128,7 @@ pub(super) fn spawn_with_options(
         output,
         closing,
         auto_reconnect,
+        no_images,
         AUTO_RECONNECT_INITIAL_BACKOFF,
         AUTO_RECONNECT_MAX_BACKOFF,
         wake,
@@ -140,6 +142,7 @@ fn spawn_with_backoff(
     output: Arc<Mutex<Delivery>>,
     closing: Arc<AtomicBool>,
     auto_reconnect: bool,
+    no_images: bool,
     initial_backoff: Duration,
     max_backoff: Duration,
     wake: impl Fn() -> bool + Send + 'static,
@@ -264,7 +267,10 @@ fn spawn_with_backoff(
                     continue;
                 }
                 let command = if Instant::now() >= snapshot_due {
-                    Command::Snapshot { after_sequence }
+                    Command::Snapshot {
+                        after_sequence,
+                        no_images,
+                    }
                 } else {
                     match receiver
                         .recv_timeout(snapshot_due.saturating_duration_since(Instant::now()))
@@ -300,6 +306,7 @@ fn spawn_with_backoff(
                 };
                 let command = match command {
                     Command::Snapshot { .. } => Command::Snapshot {
+                        no_images,
                         after_sequence: requested,
                     },
                     other => other,
@@ -496,7 +503,7 @@ mod tests {
                 assert_eq!(request.owner, Some(owner()));
                 assert_eq!(request.grant_id, Some(1));
                 let reply = match &request.command {
-                    Command::Snapshot { after_sequence } => {
+                    Command::Snapshot { after_sequence, .. } => {
                         snapshots += 1;
                         if snapshots == 1 {
                             if let Some(ready) = &first_snapshot {
@@ -618,6 +625,52 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn test_worker_requests_without_images() {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (client, server, _directory) = fixture(
+            Some(ready_tx),
+            Some(release_rx),
+            Duration::ZERO,
+            None,
+            false,
+        );
+        let (sender, receiver) = mpsc::sync_channel(128);
+        let closing = Arc::new(AtomicBool::new(false));
+        let delivery = Arc::new(Mutex::new(Delivery::default()));
+        let worker = spawn_with_options(
+            client,
+            receiver,
+            delivery,
+            Arc::clone(&closing),
+            false,
+            true,
+            || true,
+        )
+        .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        closing.store(true, Ordering::Release);
+        drop(sender);
+        release_tx.send(()).unwrap();
+        worker.join().unwrap();
+        let commands = server.join().unwrap();
+        assert!(matches!(
+            commands[0],
+            Command::Snapshot {
+                no_images: true,
+                ..
+            }
+        ));
+        assert!(commands.iter().all(|command| !matches!(
+            command,
+            Command::Snapshot {
+                no_images: false,
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -760,7 +813,7 @@ mod tests {
                     let request: wire::Request =
                         wire::read(stream, wire::MAX_REQUEST_BYTES).unwrap();
                     assert!(
-                        matches!(request.command, Command::Snapshot { after_sequence } if after_sequence == cursor)
+                        matches!(request.command, Command::Snapshot { after_sequence, no_images: false } if after_sequence == cursor)
                     );
                     wire::write(
                         stream,
@@ -798,6 +851,7 @@ mod tests {
                         matches!(
                             request.command,
                             Command::Snapshot {
+                                no_images: false,
                                 after_sequence: Some(7)
                             }
                         ),
@@ -955,6 +1009,7 @@ mod tests {
             Arc::clone(&delivery),
             Arc::clone(&closing),
             true,
+            false,
             Duration::from_millis(20),
             Duration::from_millis(100),
             || true,

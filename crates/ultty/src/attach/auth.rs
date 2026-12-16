@@ -760,6 +760,7 @@ mod tests {
             999,
             reader_id,
             Command::Snapshot {
+                no_images: false,
                 after_sequence: None,
             },
         );

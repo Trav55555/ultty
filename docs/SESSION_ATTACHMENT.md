@@ -171,6 +171,19 @@ operating-system privileges of an SSH account.
 
 ## Rendering contract
 
+Pass `ultty --attach NAME --no-images` to save bandwidth, including over SSH.
+The host omits sixel and Kitty images, virtual placements and relative virtual
+placements from every snapshot for that viewer. Cells (including placeholder
+cells and their styles), cursor, anchors, scroll position and history are
+unchanged; only the image overlay is absent. History continuations still work
+when the host has images. Unicode image placeholders draw no glyph without a
+placement. Other viewers can continue receiving images from the same publication.
+
+The snapshot request adds `"no_images":true`, for example
+`{"type":"snapshot","after_sequence":null,"no_images":true}`. The default
+request omits this field and preserves the existing wire encoding. An older host
+refuses the unknown field; omit `--no-images` when connecting to it.
+
 The host retains parsers, partial escape sequences, both VT screens, process state, native transports and pending native frames. Attachments receive validated semantic snapshots: VT display/history/modes and images, pane/tab identities, status, committed native trees, scroll state and inline anchors. A partial native frame never replaces its previous committed frame.
 
 VT snapshot version 2 stores images separately for the main and alternate screens. Each screen carries its evicted-line count, preserving absolute image positions and inline anchors through scrollback and reflow. Image count and byte limits apply across both screens. Version 3 encodes each row as its text, one base character per cell, plus runs into a per-screen style table and a sparse list of grapheme clusters. A full default scrollback of styled output therefore fits one frame; version 2's one JSON object per cell did not. Version 4 adds `retained_history`, described below, so a version 3 viewer refuses a continuation rather than reading it as a whole screen. Host and viewer must support the same VT snapshot version; an incompatible snapshot is refused before replacing the displayed state.
