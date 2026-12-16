@@ -13,6 +13,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   many milliseconds of starting keeps its pane open with its last output and
   exit status, even with `close_on_exit`, so a failed launch can be read. A
   quick exit with status 0 still closes the pane; `0` turns this off.
+- `behavior.remote_url_forwarding = "on"` (off by default): Ctrl+clicking a
+  `localhost`, `127.x` or `[::1]` link with a port in a pane running `ssh`
+  opens it on this machine through an `ssh -N -L` forward to the pane's ssh
+  destination, bound to `127.0.0.1`, reused per host and port and ended with
+  the pane. If the forward fails nothing opens. See `docs/configuration.md`.
 - A persistent log file, `~/.local/state/ultty/ultty.log` (`$XDG_STATE_HOME`
   honoured; mode 0600), rotated at 10 MiB with three old files kept, shared
   safely by several Ultty processes (each line starts with `pid=`), and

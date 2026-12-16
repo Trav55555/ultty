@@ -59,6 +59,7 @@ input, as of the changes listed under Unreleased in
 | Pasted text closing bracketed paste early (`ESC[201~` in the clipboard) and running as typed input | Bracketed pastes drop every ESC and C1 control (U+0080 to U+009F). |
 | Output setting or reading the clipboard (OSC 52) | Reads are refused. Writes can be turned off with `behavior.clipboard_write = "deny"`. OSC 52 is never written to Ultty's own stdout. |
 | A link whose text and target differ (OSC 8) starting a local program | Ctrl+click opens only `http`, `https`, `mailto` and `ftp`; `file:` and other schemes are refused and logged. |
+| A remote host steering where a forwarded `localhost` link connects (`behavior.remote_url_forwarding`) | Off by default. Only an explicit Ctrl+click on a loopback link with a port starts a forward; the ssh destination comes only from the pane's local `ssh` command line and must pass `valid_host`; the forward runs `ssh` without a shell, agent forwarding or prompts and listens on `127.0.0.1` only; a failed forward opens nothing. |
 | A background process reading keys through an inherited `ULTTY_SOCKET` | Keys reach a socket session only while its process group (from `SO_PEERCRED`, or `LOCAL_PEERPID` on macOS) is the foreground group of the focused pane's PTY, checked on every delivery. |
 | Another local user, or a second Ultty, using the control socket | Each process has its own `ultty-ctl-<pid>.sock` (mode 0600) and token in the private `ultty-<uid>` directory, removed on exit (also on SIGTERM, SIGHUP and SIGINT; a later instance sweeps files a killed one left). Authentication fails closed. |
 | Terminal output making Ultty read, delete or map local files (Kitty graphics `t=f`, `t=t`, `t=s`) | Only direct transmission (`t=d`) is accepted; the other media get one fixed `EBADF` reply whatever the path, and no path is ever opened, unlinked or mapped. |
@@ -70,6 +71,7 @@ input, as of the changes listed under Unreleased in
 | Another local user planting scripts that a spawned shell would run (shell integration files) | The scripts are built into the binary and written to a fresh 0700 directory (files 0600, `O_NOFOLLOW`), moved into place with one rename under `$XDG_RUNTIME_DIR` (or `<temp>/ultty-<uid>`, which must be a 0700 directory of ours). An existing directory is used only if it is owned by us, 0700, not a symlink, and holds exactly the expected content; otherwise injection is skipped. |
 | A window larger than the GPU texture limit aborting the process | The surface is clamped to `max_texture_dimension_2d`. |
 
-These rules are in the code, not in configuration, except `clipboard_write`.
+These rules are in the code, not in configuration, except `clipboard_write`
+and `remote_url_forwarding`.
 
 When any ignored advisory becomes directly reachable in Ultty code, remove the ignore and update or replace the dependency instead.

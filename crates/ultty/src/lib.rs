@@ -74,6 +74,7 @@ pub mod terminal_manager;
 pub mod testing;
 pub mod themes;
 pub mod url;
+pub mod url_forward;
 pub mod vim;
 
 #[cfg(feature = "gui")]

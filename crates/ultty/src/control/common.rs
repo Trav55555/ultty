@@ -112,15 +112,29 @@ pub fn remote_multiplexer_hint(
 }
 
 fn remote_multiplexer_from_cmdline(program: &str, args: &[String]) -> Option<&'static str> {
+    let command = transport_destination_index(program, args)? + 1;
+    if command >= args.len() {
+        return None;
+    }
+    let joined = args[command..].join(" ");
+    multiplexer_in_remote_command(&joined)
+}
+
+/// Index in `args` (a whole argv, program name first) of the destination a
+/// remote login `program` connects to: the first argument that is neither an
+/// option nor an option's value, or the one after `--`. Whatever follows it
+/// is the remote command.
+///
+/// Options are parsed as `ssh` parses them (the letters that take a value,
+/// alone or clustered last, consume the next argument); `mosh-client` takes
+/// none. `None` when there is no destination.
+pub fn transport_destination_index(program: &str, args: &[String]) -> Option<usize> {
     const SSH_VALUE_OPTS: &str = "BbcDEeFIiJLlmOopQRSWw";
     let mut index = 1;
     while index < args.len() {
         let arg = args[index].as_str();
         if arg == "--" {
             index += 1;
-            if index < args.len() {
-                index += 1;
-            }
             break;
         }
         if program != "mosh-client" && arg.starts_with('-') && arg.len() > 1 {
@@ -135,14 +149,9 @@ fn remote_multiplexer_from_cmdline(program: &str, args: &[String]) -> Option<&'s
             index += if needs_value { 2 } else { 1 };
             continue;
         }
-        index += 1;
         break;
     }
-    if index >= args.len() {
-        return None;
-    }
-    let joined = args[index..].join(" ");
-    multiplexer_in_remote_command(&joined)
+    (index < args.len()).then_some(index)
 }
 
 fn multiplexer_in_remote_command(raw: &str) -> Option<&'static str> {

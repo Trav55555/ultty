@@ -11,8 +11,9 @@ use ultty::grid::{
 };
 use ultty::keys::{self, KeyAction, KeyInput, KeyModes, Mods};
 use ultty::search_bar::SearchBarKey;
-use ultty::terminal_manager::SplitDirection;
+use ultty::terminal_manager::{SplitDirection, TerminalId};
 use ultty::url::UrlDetector;
+use ultty::url_forward::{self, LinkRoute};
 use ultty::vim::CopyModeResult;
 use ultty_protocol::{Key as ProtocolKey, Modifiers as ProtocolModifiers};
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
@@ -573,12 +574,13 @@ impl WindowCtx<'_> {
 
                 if self.win.modifiers.control_key() && self.win.url_detector.is_enabled() {
                     if let Some(url) = self.win.url_detector.url_at(col, row) {
-                        let url_str = url.url.clone();
-                        if let Err(e) = UrlDetector::open_url(&url_str) {
-                            tracing::warn!("{}", e);
-                        } else {
-                            tracing::info!("Opened URL: {}", url_str);
-                        }
+                        let url = url.url.clone();
+                        let pane = self
+                            .app
+                            .runtime
+                            .manager
+                            .window_focused_terminal_id(self.win.key);
+                        self.open_link(pane, &url);
                         return;
                     }
                 }
@@ -1857,6 +1859,39 @@ impl WindowCtx<'_> {
             mods = mods.union(ProtocolModifiers::ALT);
         }
         mods
+    }
+
+    /// Open a Ctrl+clicked link shown in `pane`: as it is, or, with
+    /// `behavior.remote_url_forwarding` on, a loopback link in a pane running
+    /// `ssh` through a forward to the pane's ssh destination.
+    pub(super) fn open_link(&self, pane: Option<TerminalId>, url: &str) {
+        let Some(terminal) = pane.and_then(|pane| self.app.runtime.manager.terminal(pane)) else {
+            open_link_here(url);
+            return;
+        };
+        match url_forward::route(
+            self.app.config.behavior.remote_url_forwarding,
+            url,
+            || terminal.event_loop.input_recipient_name(),
+            || terminal.event_loop.input_recipient_cmdline(),
+        ) {
+            LinkRoute::Local => open_link_here(url),
+            LinkRoute::Forward {
+                destination,
+                target,
+            } => url_forward::open_in_background(&terminal.url_forwards, destination, target),
+            LinkRoute::NoDestination => tracing::warn!(
+                "Did not open {url}: the pane runs ssh, but its destination could not be read from its command line"
+            ),
+        }
+    }
+}
+
+/// Open `url` on this machine, as it is.
+fn open_link_here(url: &str) {
+    match UrlDetector::open_url(url) {
+        Ok(()) => tracing::info!("Opened URL: {url}"),
+        Err(error) => tracing::warn!("{error}"),
     }
 }
 

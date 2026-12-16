@@ -178,6 +178,8 @@ pub struct ManagedTerminal {
     /// Its program failed within `behavior.abnormal_exit_ms` of starting,
     /// so the pane stays open to show why, whatever `close_on_exit` says.
     failed_to_launch: bool,
+    /// SSH forwards opened for this pane's remote links; they end with it.
+    pub url_forwards: Arc<crate::url_forward::UrlForwards>,
 }
 
 impl Drop for ManagedTerminal {
@@ -227,6 +229,7 @@ impl ManagedTerminal {
                 .snapshot(),
             started: std::time::Instant::now(),
             failed_to_launch: false,
+            url_forwards: Arc::default(),
         })
     }
 
@@ -2180,6 +2183,7 @@ impl TerminalManager {
                 .snapshot(),
             started: std::time::Instant::now(),
             failed_to_launch: false,
+            url_forwards: Arc::default(),
         };
 
         self.push_terminal(terminal, window);
@@ -2762,6 +2766,7 @@ impl ManagedTerminal {
                 .snapshot(),
             started: std::time::Instant::now(),
             failed_to_launch: false,
+            url_forwards: Arc::default(),
         })
     }
 }

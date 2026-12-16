@@ -711,6 +711,58 @@ program show one text and link to another, so a `file:` link to a `.desktop`
 file or a link to another registered scheme handler would let a `cat`ed file
 or a remote host start local programs. This list is not configurable.
 
+### Remote localhost links
+
+```toml
+[behavior]
+remote_url_forwarding = "off"   # or "on"
+```
+
+A dev server on the machine you ssh into prints links such as
+`http://localhost:3000/`. Opened as they are, those links reach this machine's
+`localhost`, not the server. With `remote_url_forwarding = "on"`, Ctrl+clicking
+such a link in a pane whose foreground program is `ssh` starts a local port
+forward to the pane's ssh destination:
+
+```sh
+ssh -N -T -o ExitOnForwardFailure=yes -o BatchMode=yes -o ForwardAgent=no \
+    -o PermitLocalCommand=no -o ControlMaster=no -o ControlPath=none \
+    -L 127.0.0.1:<free port>:localhost:3000 -- <destination>
+```
+
+Once the forward accepts connections (within 10 seconds), Ultty opens
+`http://127.0.0.1:<free port>/` with the same path, query and fragment.
+Ctrl+clicking another link to the same port on the same host reuses the
+forward. Forwards end when the pane that started them closes, and when Ultty
+exits. The default is `"off"`, which opens every link as it is. A reload
+applies a change to the next click.
+
+- Only an explicit Ctrl+click starts a forward. Hovering a link never does.
+- Only loopback targets are forwarded: `http` or `https`, host `localhost`,
+  an address in `127.0.0.0/8` or `[::1]`, with an explicit port and no
+  `user@`. Look-alikes such as `localhost.example.com`, `127.0.0.1.nip.io`
+  and `0.0.0.0` open as they are, like any other link.
+- The destination comes only from the command line of the pane's foreground
+  `ssh` process on this machine, and must be a plain host name or
+  `user@host`. Nothing the remote host prints (OSC 7, OSC 8, titles) can name
+  it.
+- If the pane runs `ssh` but its destination cannot be read, or the forward
+  cannot be made (authentication needs a prompt, the port is refused, ssh
+  exits), nothing opens and the reason is logged. Ultty never falls back to
+  opening this machine's `localhost`.
+- The forward runs your own `ssh` with your ssh config, keys and agent, but
+  never forwards the agent, runs no remote command and asks for nothing:
+  authentication that needs a password or a host key confirmation fails.
+  Options on the pane's command line (`-p`, `-J`, `-i`, `-l`, `-o`) are not
+  copied, so set them for the host in `~/.ssh/config`.
+- The forward always makes its own connection, even when `~/.ssh/config`
+  sets `ControlMaster`, so closing the pane really ends it. It cannot reuse
+  a shared connection's login.
+- The forward listens on `127.0.0.1` only. Other local users can connect to
+  it while it runs, as they could to the remote port from the remote host.
+- Panes running `mosh` or a local `tmux` client are not inspected; their
+  links open as they are.
+
 ## Bell
 
 ```toml

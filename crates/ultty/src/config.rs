@@ -1158,6 +1158,15 @@ pub struct BehaviorConfig {
     /// the pane can write, including a `cat`ed file or a remote host over ssh.
     /// OSC 52 clipboard reads are always refused.
     pub clipboard_write: ClipboardWrite,
+    /// Whether Ctrl+clicking a loopback link (`http://localhost:3000/`) in a
+    /// pane whose foreground program is `ssh <destination>` opens it on this
+    /// machine through an SSH local forward to that destination.
+    ///
+    /// `"off"` (the default) opens every link as it is. With `"on"`, such a
+    /// link opens as `http://127.0.0.1:<free port>/...`, forwarded by
+    /// `ssh -N -L` with the user's own ssh config; if the forward cannot be
+    /// made, nothing opens. See [`crate::url_forward`].
+    pub remote_url_forwarding: RemoteUrlForwarding,
     /// Close a pane when its program exits, and the window when its last
     /// pane closes. When false, a pane whose program exited stays open with
     /// its last output until it is closed by hand.
@@ -1447,6 +1456,7 @@ impl Default for BehaviorConfig {
             bell_urgent: true,
             cursor_blink: true,
             clipboard_write: ClipboardWrite::Allow,
+            remote_url_forwarding: RemoteUrlForwarding::Off,
             close_on_exit: true,
             abnormal_exit_ms: 250,
             opacity: 1.0,
@@ -1644,6 +1654,19 @@ pub enum ClipboardWrite {
     Allow,
     /// OSC 52 writes are ignored.
     Deny,
+}
+
+/// Policy for opening a remote pane's loopback links through an SSH forward
+/// (`behavior.remote_url_forwarding`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteUrlForwarding {
+    /// Links open as they are, on this machine.
+    #[default]
+    Off,
+    /// A loopback link in a pane running `ssh` opens through a local forward
+    /// to the pane's ssh destination.
+    On,
 }
 
 /// Launch profiles configuration.
@@ -2298,6 +2321,29 @@ copy = "ctrl+c"
         assert_eq!(config.behavior.clipboard_write, ClipboardWrite::Deny);
 
         assert!(toml::from_str::<Config>("[behavior]\nclipboard_write = \"maybe\"\n").is_err());
+    }
+
+    #[test]
+    fn remote_url_forwarding_defaults_to_off_and_parses_on() {
+        assert_eq!(
+            Config::default().behavior.remote_url_forwarding,
+            RemoteUrlForwarding::Off
+        );
+        let unset: Config = toml::from_str("[behavior]\nclipboard_write = \"deny\"\n").unwrap();
+        assert_eq!(
+            unset.behavior.remote_url_forwarding,
+            RemoteUrlForwarding::Off
+        );
+
+        let on: Config = toml::from_str("[behavior]\nremote_url_forwarding = \"on\"\n").unwrap();
+        assert_eq!(on.behavior.remote_url_forwarding, RemoteUrlForwarding::On);
+        let off: Config = toml::from_str("[behavior]\nremote_url_forwarding = \"off\"\n").unwrap();
+        assert_eq!(off.behavior.remote_url_forwarding, RemoteUrlForwarding::Off);
+
+        for invalid in ["\"ask\"", "\"On\"", "true"] {
+            let raw = format!("[behavior]\nremote_url_forwarding = {invalid}\n");
+            assert!(toml::from_str::<Config>(&raw).is_err(), "{invalid}");
+        }
     }
 
     #[test]
