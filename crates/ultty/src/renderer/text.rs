@@ -19,6 +19,11 @@ use cosmic_text::{
 use foldhash::{HashMap, HashMapExt};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
+/// Placeholder cells draw only through image placements, never as text glyphs.
+fn skips_cell_text(cell: &crate::grid::Cell) -> bool {
+    cell.has_flag(CellFlags::HIDDEN) || cell.char() == ultty_vt::grid::graphics::PLACEHOLDER_CHAR
+}
+
 /// Character plus the shaping-relevant style bits (see [`shaping_cache_key`]).
 type ShapingCacheKey = (char, u8);
 
@@ -2171,9 +2176,7 @@ impl TextRenderer {
                 None => continue,
             };
 
-            if cell.has_flag(CellFlags::HIDDEN)
-                || cell.char() == ultty_vt::grid::graphics::PLACEHOLDER_CHAR
-            {
+            if skips_cell_text(&cell) {
                 continue;
             }
 
@@ -3024,6 +3027,13 @@ fn cell_glyph_origin(
 mod tests {
     use super::*;
     use crate::grid::Dimensions;
+
+    #[test]
+    fn test_placeholder_without_placement_draws_no_text() {
+        let placeholder = crate::grid::Cell::new(ultty_vt::grid::graphics::PLACEHOLDER_CHAR);
+        assert!(skips_cell_text(&placeholder));
+        assert!(!skips_cell_text(&crate::grid::Cell::new('a')));
+    }
 
     #[test]
     fn test_native_text_matches_fresh_glyphs_after_font_changes() {

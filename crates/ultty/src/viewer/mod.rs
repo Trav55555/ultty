@@ -47,6 +47,8 @@ pub struct Options {
     pub exit_after: Option<Duration>,
     /// Automatically retry clean transport drops with bounded backoff.
     pub auto_reconnect: bool,
+    /// Decline image overlays in every snapshot request.
+    pub no_images: bool,
 }
 
 /// Attach a GPU window to an authenticated client. Closing it only detaches.
@@ -66,6 +68,7 @@ pub fn run(options: Options, client: AttachmentClient) -> Result<()> {
         Arc::clone(&delivery),
         Arc::clone(&closing),
         options.auto_reconnect,
+        options.no_images,
         move || proxy.send_event(()).is_ok(),
     )?;
     let mut app = Viewer {
@@ -1298,6 +1301,7 @@ mod tests {
                 screenshot: None,
                 exit_after: None,
                 auto_reconnect: false,
+                no_images: false,
             },
             sender: Some(sender),
             closing: Arc::new(AtomicBool::new(false)),

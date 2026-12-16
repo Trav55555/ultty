@@ -149,7 +149,10 @@ impl HostState {
 
     fn execute_inner(&mut self, command: &Command) -> io::Result<Reply> {
         match command {
-            Command::Snapshot { after_sequence } => {
+            Command::Snapshot {
+                after_sequence,
+                no_images,
+            } => {
                 if after_sequence.is_some_and(|value| value > self.sequence) {
                     return Ok(Reply::error(
                         ErrorCode::Conflict,
@@ -183,6 +186,7 @@ impl HostState {
                     self.viewport,
                     self.cell_pixels,
                     base,
+                    *no_images,
                 )
                 .map_err(io::Error::other)?;
                 let captured =
@@ -678,6 +682,70 @@ mod tests {
     };
 
     #[test]
+    fn test_snapshot_without_images_keeps_shared_publication() {
+        let runtime = SessionRuntime::new(TerminalManager::empty(80, 24), None, (80, 24)).unwrap();
+        let owner = OwnerRef {
+            pid: std::process::id(),
+            epoch: "ab".repeat(32),
+        };
+        let mut host = HostState::new(runtime, owner, [80, 24]).unwrap();
+        assert!(matches!(
+            host.execute(&Command::Spawn {
+                program: "/bin/sleep".into(),
+                args: vec!["30".into()],
+                cwd: None,
+            }),
+            Reply::Applied { .. }
+        ));
+        let id = host.runtime.manager.focused_terminal_id().unwrap();
+        {
+            let mut terminal = host
+                .runtime
+                .manager
+                .terminal(id)
+                .unwrap()
+                .event_loop
+                .terminal();
+            let id = terminal.allocate_image_id();
+            terminal.images_mut().add(ultty_vt::grid::TerminalImage {
+                id,
+                width: 1,
+                height: 1,
+                data: vec![255; 4].into(),
+                start_col: 0,
+                line: 0,
+                cell_width: 1,
+                cell_height: 1,
+                z: ultty_vt::grid::SIXEL_Z,
+                kitty: None,
+            });
+        }
+        let mut sequence = None;
+        for no_images in [true, false, true] {
+            let snapshot = match host.execute(&Command::Snapshot {
+                after_sequence: None,
+                no_images,
+            }) {
+                Reply::Snapshot { snapshot } => snapshot,
+                other => panic!("unexpected snapshot: {other:?}"),
+            };
+            assert_eq!(snapshot.panes[0].terminal.main.images.is_empty(), no_images);
+            assert!(snapshot.panes[0].terminal.to_view().is_ok());
+            if let Some(sequence) = sequence {
+                assert_eq!(snapshot.sequence, sequence);
+            }
+            sequence = Some(snapshot.sequence);
+            assert!(matches!(
+                host.execute(&Command::Snapshot {
+                    after_sequence: sequence,
+                    no_images
+                }),
+                Reply::Unchanged { .. }
+            ));
+        }
+    }
+
+    #[test]
     fn spawned_child_identity_survives_post_launch_resize_failure() {
         let reply = spawn_receipt(
             Some(TerminalId::new(4)),
@@ -773,6 +841,7 @@ mod tests {
             host.runtime.wait(Duration::from_millis(20)).unwrap();
         }
         let snapshot = match host.execute(&Command::Snapshot {
+            no_images: false,
             after_sequence: None,
         }) {
             Reply::Snapshot { snapshot } => snapshot,
@@ -806,6 +875,7 @@ mod tests {
         loop {
             host.step(Instant::now(), false).unwrap();
             if let Reply::Snapshot { snapshot: next } = host.execute(&Command::Snapshot {
+                no_images: false,
                 after_sequence: Some(snapshot.sequence),
             }) {
                 let hidden = next.panes.iter().find(|pane| pane.id == panes[0]).unwrap();
@@ -814,7 +884,7 @@ mod tests {
                 assert_eq!(visible.native[0].session_id, ids[1]);
                 if hidden.native[0].regions.iter().any(|region| matches!(&region.text, Some(crate::attach::native::NativeTextSnapshot::Plain(text)) if text == "hidden-updated")) {
                     assert!(next.sequence > snapshot.sequence);
-                    assert!(matches!(host.execute(&Command::Snapshot { after_sequence: Some(next.sequence) }), Reply::Unchanged { sequence } if sequence == next.sequence));
+                    assert!(matches!(host.execute(&Command::Snapshot { no_images: false, after_sequence: Some(next.sequence) }), Reply::Unchanged { sequence } if sequence == next.sequence));
                     break;
                 }
             }
@@ -846,6 +916,7 @@ mod tests {
             other => panic!("unexpected spawn result: {other:?}"),
         };
         let first = match host.execute(&Command::Snapshot {
+            no_images: false,
             after_sequence: None,
         }) {
             Reply::Snapshot { snapshot } => snapshot,
@@ -854,11 +925,11 @@ mod tests {
         assert_eq!(first.owner, owner);
         assert_eq!(first.panes[0].id, pane);
         assert!(matches!(
-            host.execute(&Command::Snapshot { after_sequence: Some(first.sequence) }),
+            host.execute(&Command::Snapshot { no_images: false, after_sequence: Some(first.sequence) }),
             Reply::Unchanged { sequence } if sequence == first.sequence
         ));
         assert!(matches!(
-            host.execute(&Command::Snapshot { after_sequence: None }),
+            host.execute(&Command::Snapshot { no_images: false, after_sequence: None }),
             Reply::Snapshot { snapshot } if snapshot.sequence == first.sequence
         ));
         assert!(matches!(
@@ -869,6 +940,7 @@ mod tests {
         ));
         host.step(Instant::now(), false).unwrap();
         let empty = match host.execute(&Command::Snapshot {
+            no_images: false,
             after_sequence: Some(first.sequence),
         }) {
             Reply::Snapshot { snapshot } => snapshot,
@@ -914,6 +986,7 @@ mod tests {
                     host.runtime.wait(Duration::from_millis(20)).unwrap();
                     host.step(Instant::now(), false).unwrap();
                     if let Reply::Snapshot { snapshot } = host.execute(&Command::Snapshot {
+                        no_images: false,
                         after_sequence: after,
                     }) {
                         if done(&snapshot) {
@@ -949,6 +1022,7 @@ mod tests {
         assert!(main.rows.len() <= 24 + 4, "sent {} rows", main.rows.len());
 
         let lagging = match host.execute(&Command::Snapshot {
+            no_images: false,
             after_sequence: Some(first.sequence),
         }) {
             Reply::Snapshot { snapshot } => snapshot,
@@ -959,6 +1033,7 @@ mod tests {
 
         view.replace(*next).unwrap();
         let complete = match host.execute(&Command::Snapshot {
+            no_images: false,
             after_sequence: None,
         }) {
             Reply::Snapshot { snapshot } => snapshot,
@@ -999,6 +1074,7 @@ mod tests {
             other => panic!("unexpected spawn result: {other:?}"),
         };
         let first = match host.execute(&Command::Snapshot {
+            no_images: false,
             after_sequence: None,
         }) {
             Reply::Snapshot { snapshot } => snapshot,
@@ -1016,6 +1092,7 @@ mod tests {
             host.runtime.wait(Duration::from_millis(20)).unwrap();
             host.step(Instant::now(), false).unwrap();
             match host.execute(&Command::Snapshot {
+                no_images: false,
                 after_sequence: Some(first.sequence),
             }) {
                 Reply::Snapshot { snapshot } if snapshot.sequence > first.sequence => break,

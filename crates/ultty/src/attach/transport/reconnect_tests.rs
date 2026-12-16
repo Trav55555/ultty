@@ -189,6 +189,7 @@ fn test_unreserved_unknown_id_cannot_be_reused_by_retry_or_claim() {
     assert!(matches!(
         client
             .request(Command::Snapshot {
+                no_images: false,
                 after_sequence: None
             })
             .unwrap()
@@ -273,6 +274,7 @@ fn test_reconnect_refuses_revoked_and_expired_grants() {
         assert!(!observer.controller());
         assert!(observer
             .request(Command::Snapshot {
+                no_images: false,
                 after_sequence: None
             })
             .is_err());
