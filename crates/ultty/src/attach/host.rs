@@ -8,7 +8,7 @@ use ultty_protocol::control::PaneStatus;
 use ultty_protocol::control::{OwnerRef, SplitDirection as WireDirection};
 
 use super::auth::{Authority, Decision};
-use super::model::SessionSnapshot;
+use super::model::{PaneBases, SessionSnapshot};
 use super::transport::Server;
 use super::wire::{self, Command, ErrorCode, LayoutCommand, Reply};
 use crate::event_loop::TerminalEvent;
@@ -23,9 +23,14 @@ pub struct HostState {
     viewport: [u16; 2],
     cell_pixels: [u16; 2],
     sequence: u64,
-    cached: Option<SessionSnapshot>,
+    /// The bases recent publications left their viewers, newest last, so a
+    /// viewer holding one receives only what changed since.
+    published: std::collections::VecDeque<(u64, PaneBases)>,
     cached_stamp: Option<SnapshotStamp>,
 }
+
+/// Publications whose bases a viewer may still continue from.
+const PUBLISHED_BASES: usize = 8;
 
 #[derive(PartialEq)]
 struct SnapshotStamp {
@@ -91,7 +96,7 @@ impl HostState {
             viewport,
             cell_pixels: [8, 16],
             sequence: 0,
-            cached: None,
+            published: std::collections::VecDeque::new(),
             cached_stamp: None,
         };
         host.resize(viewport[0], viewport[1], 8, 16)?;
@@ -152,36 +157,48 @@ impl HostState {
                     ));
                 }
                 let (stamp, native_dirty) = self.probe_stamp();
-                if !native_dirty && self.cached_stamp.as_ref() == Some(&stamp) {
-                    if *after_sequence == Some(self.sequence) {
-                        return Ok(Reply::Unchanged {
-                            sequence: self.sequence,
-                        });
-                    }
-                    if let Some(snapshot) = &self.cached {
-                        return Ok(Reply::Snapshot {
-                            snapshot: Box::new(snapshot.clone()),
-                        });
-                    }
+                let unchanged = !native_dirty && self.cached_stamp.as_ref() == Some(&stamp);
+                if unchanged && *after_sequence == Some(self.sequence) {
+                    return Ok(Reply::Unchanged {
+                        sequence: self.sequence,
+                    });
                 }
-                let sequence = self
-                    .sequence
-                    .checked_add(1)
-                    .ok_or_else(|| io::Error::other("snapshot sequence exhausted"))?;
-                let snapshot = SessionSnapshot::capture(
+                let sequence = if unchanged {
+                    self.sequence
+                } else {
+                    self.sequence
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("snapshot sequence exhausted"))?
+                };
+                let base = after_sequence.and_then(|after| {
+                    self.published
+                        .iter()
+                        .find(|(published, _)| *published == after)
+                        .map(|(published, bases)| (*published, bases))
+                });
+                let (snapshot, bases) = SessionSnapshot::capture(
                     &self.runtime,
                     self.owner.clone(),
                     sequence,
                     self.viewport,
                     self.cell_pixels,
+                    base,
                 )
                 .map_err(io::Error::other)?;
+                if unchanged {
+                    return Ok(Reply::Snapshot {
+                        snapshot: Box::new(snapshot),
+                    });
+                }
                 self.sequence = sequence;
                 self.cached_stamp = Some(SnapshotStamp::captured(
                     &snapshot,
                     self.runtime.manager.layout_generation(),
                 ));
-                self.cached = Some(snapshot.clone());
+                if self.published.len() == PUBLISHED_BASES {
+                    self.published.pop_front();
+                }
+                self.published.push_back((sequence, bases));
                 if let Some(server) = self.runtime.protocol.as_mut() {
                     for session in server.sessions_mut() {
                         session.clear_render_dirty();
@@ -864,6 +881,99 @@ mod tests {
             }),
             Reply::Applied { pane: Some(_), .. }
         ));
+    }
+
+    #[test]
+    fn snapshots_after_a_held_publication_carry_only_new_rows() {
+        use crate::attach::view::SessionView;
+
+        let runtime = SessionRuntime::new(TerminalManager::empty(80, 24), None, (80, 24)).unwrap();
+        let owner = OwnerRef {
+            pid: std::process::id(),
+            epoch: "ef".repeat(32),
+        };
+        let mut host = HostState::new(runtime, owner, [80, 24]).unwrap();
+        let pane = match host.execute(&Command::Spawn {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "seq 1 100; exec cat".into()],
+            cwd: None,
+        }) {
+            Reply::Applied {
+                pane: Some(pane), ..
+            } => pane,
+            other => panic!("unexpected spawn result: {other:?}"),
+        };
+        let wait_for =
+            |host: &mut HostState, after: Option<u64>, done: &dyn Fn(&SessionSnapshot) -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    host.runtime.wait(Duration::from_millis(20)).unwrap();
+                    host.step(Instant::now(), false).unwrap();
+                    if let Reply::Snapshot { snapshot } = host.execute(&Command::Snapshot {
+                        after_sequence: after,
+                    }) {
+                        if done(&snapshot) {
+                            return snapshot;
+                        }
+                    }
+                    assert!(Instant::now() < deadline, "owner output did not arrive");
+                }
+            };
+        let history = |snapshot: &SessionSnapshot| snapshot.panes[0].terminal.main.rows.len() - 24;
+        let first = wait_for(&mut host, None, &|snapshot| history(snapshot) >= 76);
+        assert_eq!(first.base_sequence, None);
+        let mut view = SessionView::default();
+        view.replace(*first.clone()).unwrap();
+
+        assert!(matches!(
+            host.execute(&Command::Input {
+                pane,
+                data: b"more\n".to_vec()
+            }),
+            Reply::Applied { .. }
+        ));
+        let next = wait_for(&mut host, Some(first.sequence), &|snapshot| {
+            snapshot.sequence > first.sequence
+        });
+        assert_eq!(next.base_sequence, Some(first.sequence));
+        let main = &next.panes[0].terminal.main;
+        assert!(
+            main.retained_history >= 76,
+            "kept {}",
+            main.retained_history
+        );
+        assert!(main.rows.len() <= 24 + 4, "sent {} rows", main.rows.len());
+
+        let lagging = match host.execute(&Command::Snapshot {
+            after_sequence: Some(first.sequence),
+        }) {
+            Reply::Snapshot { snapshot } => snapshot,
+            other => panic!("unexpected snapshot result: {other:?}"),
+        };
+        assert_eq!(lagging.sequence, next.sequence, "nothing changed since");
+        assert_eq!(lagging.base_sequence, Some(first.sequence));
+
+        view.replace(*next).unwrap();
+        let complete = match host.execute(&Command::Snapshot {
+            after_sequence: None,
+        }) {
+            Reply::Snapshot { snapshot } => snapshot,
+            other => panic!("unexpected snapshot result: {other:?}"),
+        };
+        assert_eq!(complete.base_sequence, None);
+        let want = complete.panes[0].terminal.to_view().unwrap();
+        let got = &view.panes[0].terminal;
+        assert_eq!(
+            got.main_buffer().total_lines(),
+            want.main_buffer().total_lines()
+        );
+        for index in 0..want.main_buffer().total_lines() {
+            let want = want.main_buffer().row_at(index).unwrap().to_row();
+            assert!(
+                got.main_buffer().row_at(index).unwrap().eq_row(&want),
+                "row {index}"
+            );
+        }
     }
 
     #[test]

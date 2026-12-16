@@ -50,6 +50,8 @@ impl SessionView {
     /// Validate and hydrate the entire replacement before changing this model.
     /// A malformed later pane, stale sequence or restarted owner leaves the last
     /// good view intact. Reconnection must explicitly retain this same owner.
+    /// A replacement continuing an earlier publication (`base_sequence`) must
+    /// continue the one this view holds; its panes extend their old history.
     pub fn replace(&mut self, snapshot: SessionSnapshot) -> Result<(), String> {
         snapshot.validate()?;
         if self
@@ -64,26 +66,60 @@ impl SessionView {
         if self.owner.is_some() && snapshot.sequence <= self.sequence {
             return Err("stale attachment publication sequence".into());
         }
+        let continues = snapshot.base_sequence.is_some();
+        if continues && (self.owner.is_none() || snapshot.base_sequence != Some(self.sequence)) {
+            return Err("snapshot continues a publication this viewer does not hold".into());
+        }
+        let old = |id: u64| self.panes.iter().position(|old| old.id == id);
+        let mut prepared = Vec::with_capacity(snapshot.panes.len());
+        for pane in &snapshot.panes {
+            let previous = old(pane.id)
+                .filter(|_| continues)
+                .map(|index| &self.panes[index].terminal);
+            let view = pane.terminal.prepare(previous)?;
+            let native = pane
+                .native
+                .iter()
+                .map(|native| native.to_view())
+                .collect::<Result<Vec<_>, _>>()?;
+            prepared.push((view, native));
+        }
+        let mut old_panes: Vec<Option<PaneView>> = std::mem::take(&mut self.panes)
+            .into_iter()
+            .map(Some)
+            .collect();
         let mut panes = Vec::with_capacity(snapshot.panes.len());
-        for pane in snapshot.panes {
-            let mut terminal = pane.terminal.to_view()?;
-            // Local scroll position belongs to the viewer. Keep the same
-            // retained-history position while the owner appends new rows.
-            if let Some(old) = self.panes.iter().find(|old| old.id == pane.id) {
-                let previous = old.terminal.main_buffer();
-                if previous.scroll_offset() > 0 {
+        for (pane, (view, native)) in snapshot.panes.iter().zip(prepared) {
+            let old = old_panes
+                .iter_mut()
+                .find(|old| old.as_ref().is_some_and(|old| old.id == pane.id))
+                .and_then(Option::take);
+            // Local scroll position and selection belong to the viewer. Keep
+            // the same retained-history position while the owner appends.
+            let kept = old.as_ref().map(|old| {
+                let buffer = old.terminal.main_buffer();
+                (
+                    buffer.scroll_offset(),
+                    buffer.history_len(),
+                    old.terminal
+                        .selection()
+                        .cloned()
+                        .zip(old.terminal.selected_text()),
+                )
+            });
+            let mut terminal = view.hydrate(old.filter(|_| continues).map(|old| old.terminal))?;
+            if let Some((offset, history_len, selection)) = kept {
+                if offset > 0 {
                     let added = terminal
                         .main_buffer()
                         .history_len()
-                        .saturating_sub(previous.history_len());
+                        .saturating_sub(history_len);
                     terminal.main_buffer_mut().scroll_to_bottom();
                     terminal
                         .main_buffer_mut()
-                        .scroll_up(previous.scroll_offset().saturating_add(added));
+                        .scroll_up(offset.saturating_add(added));
                 }
-                if let (Some(selection), Some(text)) =
-                    (old.terminal.selection(), old.terminal.selected_text())
-                {
+                if let Some((selection, text)) = selection {
                     terminal.start_selection(selection.start, selection.mode);
                     terminal.update_selection(selection.end);
                     if terminal.selected_text().as_deref() != Some(text.as_str()) {
@@ -91,17 +127,12 @@ impl SessionView {
                     }
                 }
             }
-            let native = pane
-                .native
-                .iter()
-                .map(|native| native.to_view())
-                .collect::<Result<_, _>>()?;
             panes.push(PaneView {
                 id: pane.id,
                 tab: pane.tab,
                 pid: pane.pid,
-                title: pane.title,
-                status: pane.status,
+                title: pane.title.clone(),
+                status: pane.status.clone(),
                 rect: pane.rect,
                 terminal,
                 native,
@@ -150,6 +181,7 @@ mod tests {
                 epoch: "a".repeat(64),
             },
             sequence,
+            base_sequence: None,
             viewport: [10, 2],
             cell_pixels: [8, 16],
             active_tab: Some(1),
@@ -214,6 +246,69 @@ mod tests {
         );
         view.replace(snapshot(3)).unwrap();
         assert!(view.focused().unwrap().terminal.selection().is_none());
+    }
+
+    #[test]
+    fn test_continuing_replacement_is_refused_whole_before_any_pane_changes() {
+        use crate::grid::snapshot::TerminalBase;
+        use crate::grid::TerminalHandler;
+        use crate::protocol::ansi::AnsiParser;
+
+        let feed = |terminal: &mut Terminal, lines: std::ops::Range<u32>| {
+            let mut parser = AnsiParser::new();
+            let mut handler = TerminalHandler::new(terminal);
+            for line in lines {
+                parser.feed(format!("{line}\r\n").as_bytes(), |action| {
+                    handler.handle(action)
+                });
+            }
+        };
+        let (mut a, mut b) = (
+            Terminal::new(Dimensions::new(10, 2)),
+            Terminal::new(Dimensions::new(10, 2)),
+        );
+        feed(&mut a, 0..10);
+        feed(&mut b, 100..110);
+        let mut first = snapshot(1);
+        first.panes[0].terminal = TerminalSnapshot::capture(&a).unwrap();
+        let mut second_pane = first.panes[0].clone();
+        second_pane.id = 3;
+        second_pane.rect = None;
+        second_pane.terminal = TerminalSnapshot::capture(&b).unwrap();
+        first.panes.push(second_pane);
+        first.tabs[0].panes.push(3);
+        let mut view = SessionView::default();
+        view.replace(first.clone()).unwrap();
+        let bases = (TerminalBase::of(&a), TerminalBase::of(&b));
+
+        feed(&mut a, 10..12);
+        feed(&mut b, 110..112);
+        let mut next = first;
+        next.sequence = 2;
+        next.base_sequence = Some(1);
+        next.panes[0].terminal = TerminalSnapshot::capture_since(&a, Some(&bases.0)).unwrap();
+        next.panes[1].terminal = TerminalSnapshot::capture_since(&b, Some(&bases.1)).unwrap();
+        assert!(next.panes[1].terminal.main.retained_history > 0);
+
+        let mut corrupt = next.clone();
+        corrupt.panes[1].terminal.main.retained_history += 1;
+        assert!(view.replace(corrupt).is_err());
+        assert_eq!(view.sequence, 1);
+        let history =
+            |view: &SessionView, pane: usize| view.panes[pane].terminal.main_buffer().history_len();
+        assert_eq!((history(&view, 0), history(&view, 1)), (9, 9));
+
+        view.replace(next.clone()).unwrap();
+        assert_eq!((history(&view, 0), history(&view, 1)), (11, 11));
+        let row = view.panes[1].terminal.main_buffer().row_at(9).unwrap();
+        assert_eq!(row.to_row().text_trimmed(), "109");
+
+        next.sequence = 3;
+        assert!(
+            view.replace(next).is_err(),
+            "continues publication 1, the view holds 2"
+        );
+        assert_eq!(view.sequence, 2);
     }
 
     #[test]

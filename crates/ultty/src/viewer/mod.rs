@@ -429,7 +429,7 @@ impl Viewer {
         }
         let publication = match self.delivery.lock() {
             Ok(mut state) => (
-                state.snapshot.take(),
+                std::mem::take(&mut state.snapshots),
                 state.error.take(),
                 state.controller,
                 state.state,
@@ -447,16 +447,18 @@ impl Viewer {
                 return;
             }
         };
-        let (snapshot, error, controller, state, generation, blocked, unconfirmed, unavailable) =
+        let (snapshots, error, controller, state, generation, blocked, unconfirmed, unavailable) =
             publication;
-        if let Some(snapshot) = snapshot {
-            if let Err(error) = self.view.replace(snapshot) {
-                self.closing.store(true, Ordering::Release);
-                self.sender.take();
-                self.controller = false;
-                self.connection_state = ConnectionState::Refused;
-                self.error(&format!("invalid snapshot: {error}; reopen"));
-                return;
+        if !snapshots.is_empty() {
+            for snapshot in snapshots {
+                if let Err(error) = self.view.replace(snapshot) {
+                    self.closing.store(true, Ordering::Release);
+                    self.sender.take();
+                    self.controller = false;
+                    self.connection_state = ConnectionState::Refused;
+                    self.error(&format!("invalid snapshot: {error}; reopen"));
+                    return;
+                }
             }
             if self.detect_attention_transitions() && !self.window_focused {
                 if let Some(window) = &self.window {
@@ -1263,6 +1265,7 @@ mod tests {
                 epoch: "a".repeat(64),
             },
             sequence,
+            base_sequence: None,
             viewport: [10, 2],
             cell_pixels: [8, 16],
             active_tab: Some(1),
@@ -1325,6 +1328,20 @@ mod tests {
     }
 
     #[test]
+    fn test_receive_applies_queued_continuations_in_order() {
+        let mut viewer = viewer();
+        viewer.view.replace(snapshot(1)).unwrap();
+        let continuing = |sequence: u64| SessionSnapshot {
+            base_sequence: Some(sequence - 1),
+            ..snapshot(sequence)
+        };
+        viewer.delivery.lock().unwrap().snapshots = vec![continuing(2), continuing(3)];
+        viewer.receive();
+        assert!(viewer.last_error.get().is_none());
+        assert_eq!(viewer.view.sequence, 3);
+    }
+
+    #[test]
     fn test_invalid_snapshot_retains_last_view_and_permanently_stops_input() {
         for invalid in 0..3 {
             let mut viewer = viewer();
@@ -1337,7 +1354,7 @@ mod tests {
             }
             {
                 let mut delivery = viewer.delivery.lock().unwrap();
-                delivery.snapshot = Some(next);
+                delivery.snapshots = vec![next];
                 delivery.controller = true;
             }
             viewer.receive();
@@ -1348,7 +1365,7 @@ mod tests {
             assert_eq!(viewer.view.sequence, 1);
             assert_eq!(viewer.view.focused().unwrap().pid, 1234);
             // A later valid replacement cannot silently reconnect or re-enable input.
-            viewer.delivery.lock().unwrap().snapshot = Some(snapshot(3));
+            viewer.delivery.lock().unwrap().snapshots = vec![snapshot(3)];
             viewer.receive();
             assert_eq!(viewer.view.sequence, 1);
             assert!(viewer.sender.is_none());

@@ -13,7 +13,7 @@ use crate::grid::{
 };
 
 /// The wire version of the explicit terminal-view schema.
-pub const VIEW_VERSION: u16 = 3;
+pub const VIEW_VERSION: u16 = 4;
 /// Maximum rows retained by a single viewer snapshot, including both screens.
 pub const MAX_VIEW_ROWS: usize = 20_000;
 /// Maximum cells expanded when accepting a snapshot.
