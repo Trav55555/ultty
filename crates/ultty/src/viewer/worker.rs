@@ -10,6 +10,10 @@ use crate::attach::model::SessionSnapshot;
 use crate::attach::transport::AttachmentClient;
 use crate::attach::wire::{Command, ErrorCode, Reply};
 
+/// How often the worker polls for a snapshot. Queued input goes ahead of a
+/// due poll, so the next snapshot can already show its echo, but only until
+/// the poll is a whole interval late: an input flood cannot starve
+/// publication.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
 /// Undelivered continuing snapshots after which the next request asks for a
 /// complete one, which replaces them all.
@@ -266,32 +270,41 @@ fn spawn_with_backoff(
                     }
                     continue;
                 }
-                let command = if Instant::now() >= snapshot_due {
-                    Command::Snapshot {
-                        after_sequence,
-                        no_images,
-                    }
+                let now = Instant::now();
+                let received = if now < snapshot_due {
+                    receiver.recv_timeout(snapshot_due - now)
+                } else if now - snapshot_due < SNAPSHOT_INTERVAL {
+                    receiver.try_recv().map_err(|error| match error {
+                        mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
+                        mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
+                    })
                 } else {
-                    match receiver
-                        .recv_timeout(snapshot_due.saturating_duration_since(Instant::now()))
-                    {
-                        Ok(request) if request.generation == generation => match request.action {
-                            Action::Reconnect => {
+                    Err(mpsc::RecvTimeoutError::Timeout)
+                };
+                let command = match received {
+                    Ok(request) if request.generation == generation => match request.action {
+                        Action::Reconnect => {
+                            retry = true;
+                            continue;
+                        }
+                        Action::ClaimControl => {
+                            if !client.controller() && !client.mutations_blocked() {
+                                wants_control = true;
                                 retry = true;
-                                continue;
                             }
-                            Action::ClaimControl => {
-                                if !client.controller() && !client.mutations_blocked() {
-                                    wants_control = true;
-                                    retry = true;
-                                }
-                                continue;
-                            }
-                            Action::Command(command) => command,
-                        },
-                        Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                            continue;
+                        }
+                        Action::Command(command) => command,
+                    },
+                    Ok(_) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= snapshot_due => {
+                        Command::Snapshot {
+                            after_sequence,
+                            no_images,
+                        }
                     }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 };
                 if closing.load(Ordering::Acquire) {
                     break;
@@ -701,6 +714,35 @@ mod tests {
             "closing must discard all 128 not-started mutations"
         );
         assert!(matches!(commands[0], Command::Snapshot { .. }));
+    }
+
+    #[test]
+    fn test_viewer_worker_sends_queued_input_before_a_due_snapshot() {
+        let (client, server, _directory) = fixture(None, None, Duration::ZERO, Some(1), false);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        sender
+            .send(Request {
+                generation: 1,
+                action: Action::Command(Command::Input {
+                    pane: 7,
+                    data: b"x".to_vec(),
+                }),
+            })
+            .unwrap();
+        let delivery = Arc::new(Mutex::new(Delivery::default()));
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker = spawn(client, receiver, Arc::clone(&delivery), closing, || true).unwrap();
+        let commands = server.join().unwrap();
+        disconnected(&delivery);
+        drop(sender);
+        worker.join().unwrap();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Command::Input { .. }, Command::Snapshot { .. }]
+            ),
+            "a keystroke must not wait behind the poll that was due when it arrived: {commands:?}"
+        );
     }
 
     #[test]
