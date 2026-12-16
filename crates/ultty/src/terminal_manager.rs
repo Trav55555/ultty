@@ -173,6 +173,11 @@ pub struct ManagedTerminal {
     /// Cached display projection; full program records belong to the VT state.
     program_status: Option<ultty_protocol::control::PaneStatus>,
     program_status_snapshot: ultty_vt::program_status::ProgramStatusSnapshot,
+    /// When the pane's program was started.
+    started: std::time::Instant,
+    /// Its program failed within `behavior.abnormal_exit_ms` of starting,
+    /// so the pane stays open to show why, whatever `close_on_exit` says.
+    failed_to_launch: bool,
 }
 
 impl Drop for ManagedTerminal {
@@ -220,6 +225,8 @@ impl ManagedTerminal {
             program_status: None,
             program_status_snapshot: ultty_vt::program_status::ProgramStatusStore::default()
                 .snapshot(),
+            started: std::time::Instant::now(),
+            failed_to_launch: false,
         })
     }
 
@@ -243,6 +250,12 @@ impl ManagedTerminal {
     /// Whether this terminal's exit and final output have been reported.
     pub fn has_exited(&self) -> bool {
         self.event_loop.exit_drained()
+    }
+
+    /// Whether its program failed to launch (see
+    /// [`TerminalManager::set_abnormal_exit`]), keeping the pane open.
+    pub fn failed_to_launch(&self) -> bool {
+        self.failed_to_launch
     }
 }
 
@@ -471,6 +484,9 @@ pub struct TerminalManager {
     /// (`behavior.close_on_exit`). When false, the pane stays, showing its
     /// last output, until it is closed by hand.
     close_on_exit: bool,
+    /// A program failing within this long of starting failed to launch,
+    /// and its pane stays open (`behavior.abnormal_exit_ms`).
+    abnormal_exit: std::time::Duration,
     /// Whether a new tab or split starts in the directory of the pane it was
     /// made from (`behavior.inherit_working_directory`).
     inherit_working_directory: bool,
@@ -541,6 +557,10 @@ impl TerminalManager {
     /// Set whether a pane closes when its program exits. When false,
     /// [`TerminalManager::cleanup_exited`] keeps exited panes and the window
     /// stays open until every pane has been closed by hand.
+    pub fn set_abnormal_exit(&mut self, within: std::time::Duration) {
+        self.abnormal_exit = within;
+    }
+
     pub fn set_close_on_exit(&mut self, close: bool) {
         self.close_on_exit = close;
     }
@@ -727,6 +747,7 @@ impl TerminalManager {
             scrollback_lines: crate::grid::DEFAULT_SCROLLBACK,
             image_storage_limit: crate::grid::MAX_IMAGE_STORE_BYTES,
             close_on_exit: true,
+            abnormal_exit: std::time::Duration::from_millis(250),
             inherit_working_directory: true,
             hostname: crate::inherit_dir::hostname(),
             layout_generation: 0,
@@ -921,7 +942,7 @@ impl TerminalManager {
             for &pane in &tab.terminals {
                 if let Some(terminal) = self.terminal(pane) {
                     saw_terminal = true;
-                    if !self.close_on_exit || !terminal.has_exited() {
+                    if !self.closes_on_exit(terminal) {
                         return false;
                     }
                 }
@@ -1581,10 +1602,11 @@ impl TerminalManager {
                     });
                 }
             }
-            if !self.close_on_exit {
-                for event in &events {
-                    if let TerminalEvent::ChildExited { status } = event {
-                        // The pane stays open; say why nothing answers.
+            for event in &events {
+                if let TerminalEvent::ChildExited { status } = event {
+                    terminal.failed_to_launch =
+                        *status != 0 && terminal.started.elapsed() < self.abnormal_exit;
+                    if !self.close_on_exit || terminal.failed_to_launch {
                         let note =
                             format!("\r\n\x1b[0;7m[process exited with status {status}]\x1b[0m");
                         terminal.event_loop.write_local(note.as_bytes());
@@ -1658,7 +1680,7 @@ impl TerminalManager {
         let exited: Vec<TerminalId> = self
             .terminals
             .iter()
-            .filter(|t| t.has_exited())
+            .filter(|t| self.closes_on_exit(t))
             .map(|t| t.id)
             .collect();
 
@@ -1720,8 +1742,13 @@ impl TerminalManager {
     /// Whether the window has nothing left to show: no terminals, or, when
     /// panes close on exit, only terminals whose program has exited.
     pub fn all_exited(&self) -> bool {
-        self.terminals.is_empty()
-            || (self.close_on_exit && self.terminals.iter().all(|t| t.has_exited()))
+        self.terminals.is_empty() || self.terminals.iter().all(|t| self.closes_on_exit(t))
+    }
+
+    /// Whether `terminal`'s pane is closed now: its program exited, panes
+    /// close on exit, and it did not fail to launch.
+    fn closes_on_exit(&self, terminal: &ManagedTerminal) -> bool {
+        self.close_on_exit && terminal.has_exited() && !terminal.failed_to_launch
     }
 
     /// Split the focused pane side by side.
@@ -2151,6 +2178,8 @@ impl TerminalManager {
             program_status: None,
             program_status_snapshot: ultty_vt::program_status::ProgramStatusStore::default()
                 .snapshot(),
+            started: std::time::Instant::now(),
+            failed_to_launch: false,
         };
 
         self.push_terminal(terminal, window);
@@ -2731,6 +2760,8 @@ impl ManagedTerminal {
             program_status: None,
             program_status_snapshot: ultty_vt::program_status::ProgramStatusStore::default()
                 .snapshot(),
+            started: std::time::Instant::now(),
+            failed_to_launch: false,
         })
     }
 }
@@ -3201,6 +3232,7 @@ mod tests {
     #[test]
     fn test_job_result_survives_immediate_process_and_pane_exit() {
         let mut manager = quiet_manager();
+        manager.set_abnormal_exit(Duration::ZERO);
         manager
             .create_tab_with_command(
                 "/bin/sh",
@@ -3666,6 +3698,69 @@ mod tests {
         assert_eq!(manager.tab_count(), 2);
 
         run_until(&mut manager, |m| m.terminal(exiting).is_none());
+
+        assert_eq!(manager.tab_count(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    const BIN: &str = "/usr/bin";
+    #[cfg(not(target_os = "macos"))]
+    const BIN: &str = "/bin";
+
+    fn tab_running_bin(manager: &mut TerminalManager, program: &str) -> TerminalId {
+        let program = format!("{BIN}/{program}");
+        manager
+            .create_tab_with_command(&program, &[], None, None, &mut no_tab_env)
+            .unwrap();
+        manager.focused_terminal_id().unwrap()
+    }
+
+    fn shows_exit_note(manager: &TerminalManager, id: TerminalId, status: i32) -> bool {
+        let note = format!("[process exited with status {status}]");
+        manager.terminal(id).is_some_and(|terminal| {
+            terminal
+                .event_loop
+                .terminal()
+                .grid()
+                .rows()
+                .any(|row| row.text().contains(&note))
+        })
+    }
+
+    #[test]
+    fn a_program_failing_as_it_starts_keeps_its_pane_open_with_a_note() {
+        let mut manager = TerminalManager::new(80, 24).unwrap();
+        manager.set_abnormal_exit(std::time::Duration::from_secs(30));
+        let failing = tab_running_bin(&mut manager, "false");
+
+        run_until(&mut manager, |m| shows_exit_note(m, failing, 1));
+
+        let terminal = manager.terminal(failing).unwrap();
+        assert!(terminal.has_exited() && terminal.failed_to_launch());
+        assert_eq!(manager.tab_count(), 2);
+        assert!(!manager.all_exited(), "the window would close");
+        let tab = manager.active_tab().unwrap().id;
+        assert!(manager.close_tab(tab), "closing it by hand still works");
+    }
+
+    #[test]
+    fn a_program_succeeding_as_it_starts_still_closes_its_pane() {
+        let mut manager = TerminalManager::new(80, 24).unwrap();
+        manager.set_abnormal_exit(std::time::Duration::from_secs(30));
+        let exiting = tab_running_bin(&mut manager, "true");
+
+        run_until(&mut manager, |m| m.terminal(exiting).is_none());
+
+        assert_eq!(manager.tab_count(), 1);
+    }
+
+    #[test]
+    fn without_an_abnormal_exit_window_a_failing_program_closes_its_pane() {
+        let mut manager = TerminalManager::new(80, 24).unwrap();
+        manager.set_abnormal_exit(std::time::Duration::ZERO);
+        let failing = tab_running_bin(&mut manager, "false");
+
+        run_until(&mut manager, |m| m.terminal(failing).is_none());
 
         assert_eq!(manager.tab_count(), 1);
     }

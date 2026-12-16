@@ -280,6 +280,7 @@ panes as well.
 ```toml
 [behavior]
 close_on_exit = true
+abnormal_exit_ms = 250
 ```
 
 With `true` (the default), a pane closes when its program exits, a tab closes
@@ -288,6 +289,14 @@ pane whose program exited stays open with its last output and a
 `[process exited with status N]` line, until you close it (close pane, close
 tab, or the window's close button). This is useful for launch-profile tabs
 that run a command rather than a shell.
+
+A program that fails within `abnormal_exit_ms` milliseconds of starting (a
+non-zero exit status, or killed by a signal) most likely failed to launch: a
+missing command, a bad argument, a refused connection. Its pane stays open
+with its last output and the `[process exited with status N]` line even with
+`close_on_exit = true`, so the error can be read. A quick exit with status 0
+still closes the pane. `0` turns this off. Like Ghostty's
+`abnormal-command-exit-runtime`.
 
 ## Multiple windows
 

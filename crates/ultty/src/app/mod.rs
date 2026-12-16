@@ -903,6 +903,9 @@ impl App {
         terminal_manager.set_scrollback_lines(config.behavior.scrollback_lines);
         terminal_manager.set_image_storage_limit(config.images.storage_limit_bytes());
         terminal_manager.set_close_on_exit(config.behavior.close_on_exit);
+        terminal_manager.set_abnormal_exit(std::time::Duration::from_millis(
+            config.behavior.abnormal_exit_ms,
+        ));
         terminal_manager.set_inherit_working_directory(config.behavior.inherit_working_directory);
         let pending_restored_windows: Vec<(WindowKey, Option<LogicalSize<f64>>)> = terminal_manager
             .window_ids()
