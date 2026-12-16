@@ -13,13 +13,49 @@ use crate::grid::{
 };
 
 /// The wire version of the explicit terminal-view schema.
-pub const VIEW_VERSION: u16 = 2;
+pub const VIEW_VERSION: u16 = 3;
 /// Maximum rows retained by a single viewer snapshot, including both screens.
 pub const MAX_VIEW_ROWS: usize = 20_000;
 /// Maximum cells expanded when accepting a snapshot.
 pub const MAX_VIEW_CELLS: usize = 2_000_000;
 /// Maximum semantic payload copied before the transport's encoded byte limit.
 pub const MAX_VIEW_BYTES: usize = 16 * 1024 * 1024;
+/// Budget charged per row, beside its text, runs and clusters.
+const ROW_COST: usize = 64;
+/// Budget charged per style run and per distinct style.
+const RUN_COST: usize = 16;
+const STYLE_COST: usize = 32;
+/// Budget charged per grapheme cluster, beside its codepoints.
+const CLUSTER_COST: usize = 16;
+
+/// Multiply-rotate hashing for the capture-local style table, whose keys
+/// come from the owner's own grid.
+#[derive(Default)]
+struct StyleHasher(u64);
+
+impl std::hash::Hasher for StyleHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.0 = (self.0.rotate_left(5) ^ u64::from_le_bytes(word))
+                .wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+    }
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type StyleIndex =
+    std::collections::HashMap<CellStyle, u32, std::hash::BuildHasherDefault<StyleHasher>>;
+
+fn charge(budget: &mut usize, cost: usize) -> Result<(), String> {
+    *budget = budget
+        .checked_sub(cost)
+        .ok_or("terminal snapshot exceeds byte budget")?;
+    Ok(())
+}
 
 /// A terminal's complete rendering and copying state at one observation point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +104,8 @@ pub struct BufferSnapshot {
     pub cols: u16,
     /// Canonical viewport rows.
     pub screen_rows: u16,
+    /// Distinct cell styles, referenced by index from each row's runs.
+    pub styles: Vec<CellStyle>,
     /// Rows, oldest first. Default trailing cells are implicit.
     pub rows: Vec<RowSnapshot>,
     /// Cursor in the live grid.
@@ -123,8 +161,15 @@ pub struct CursorSnapshot {
 /// A semantic row, independent of packed cell/history representation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RowSnapshot {
-    /// Cells through the last non-default cell; trailing blanks are implicit.
-    pub cells: Vec<CellSnapshot>,
+    /// One base character per cell through the last non-default cell;
+    /// trailing blanks are implicit.
+    pub text: String,
+    /// `[cells, style]` runs covering every cell of `text`, in order.
+    pub runs: Vec<[u32; 2]>,
+    /// Combining or cluster codepoints following a cell's base character,
+    /// by strictly increasing column.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extras: Vec<(u16, String)>,
     /// Soft-wrap continuation, used by copy and reflow.
     pub wrapped: bool,
     /// OSC 133 input-start, output-start and command-end tags.
@@ -135,12 +180,10 @@ pub struct RowSnapshot {
     pub anchor_first: bool,
 }
 
-/// One character cell. Colors use `[kind,r,g,b]`: default=0, named=1,
+/// One cell style. Colors use `[kind,r,g,b]`: default=0, named=1,
 /// indexed=2, RGB=3; named/indexed place their index in r.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CellSnapshot {
-    /// Base character followed by bounded combining/cluster codepoints.
-    pub grapheme: String,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CellStyle {
     /// Foreground color.
     pub fg: [u8; 4],
     /// Background color.
@@ -572,38 +615,63 @@ impl BufferSnapshot {
     fn capture(buffer: &Buffer, budget: &mut usize) -> Result<Self, String> {
         let dims = buffer.dimensions();
         let mut rows = Vec::with_capacity(buffer.total_lines());
+        let mut styles = Vec::new();
+        let mut style_index = StyleIndex::default();
         for index in 0..buffer.total_lines() {
             let row = buffer.row_at(index).ok_or("missing snapshot row")?;
             let used = (0..row.width())
                 .rev()
                 .find(|&col| row.cell(col).is_some_and(|cell| !cell.is_default()))
                 .map_or(0, |col| col + 1);
-            let mut cells = Vec::with_capacity(usize::from(used));
-            *budget = budget
-                .checked_sub(32)
-                .ok_or("terminal snapshot exceeds byte budget")?;
+            charge(budget, ROW_COST)?;
+            let mut text = String::with_capacity(usize::from(used));
+            let mut runs: Vec<[u32; 2]> = Vec::new();
+            let mut extras = Vec::new();
             for col in 0..used {
                 let cell = row.cell(col).ok_or("missing snapshot cell")?;
-                let mut grapheme = cell.char().to_string();
-                if let Some(extra) = row.grapheme_extra(col) {
-                    grapheme.extend(extra);
+                text.push(cell.char());
+                charge(budget, cell.char().len_utf8())?;
+                if let Some(extra) = row.grapheme_extra(col).filter(|extra| !extra.is_empty()) {
+                    let extra: String = extra.iter().collect();
+                    charge(budget, CLUSTER_COST + extra.len())?;
+                    extras.push((col, extra));
                 }
-                let cost = 32 + grapheme.len();
-                *budget = budget
-                    .checked_sub(cost)
-                    .ok_or("terminal snapshot exceeds byte budget")?;
-                cells.push(CellSnapshot {
-                    grapheme,
+                let mut flags = cell.flags();
+                flags.unset(CellFlags::HAS_COMBINING);
+                let style = CellStyle {
                     fg: color(cell.fg()),
                     bg: color(cell.bg()),
                     underline: color(cell.underline_color()),
-                    flags: cell.flags().bits(),
+                    flags: flags.bits(),
                     hyperlink: cell.hyperlink_id(),
-                });
+                };
+                let index = match runs.last() {
+                    Some(&[_, last]) if styles[last as usize] == style => last,
+                    _ => match style_index.get(&style) {
+                        Some(&index) => index,
+                        None => {
+                            charge(budget, STYLE_COST)?;
+                            let index = u32::try_from(styles.len())
+                                .map_err(|_| "too many snapshot styles")?;
+                            styles.push(style);
+                            style_index.insert(style, index);
+                            index
+                        }
+                    },
+                };
+                match runs.last_mut() {
+                    Some([cells, last]) if *last == index => *cells += 1,
+                    _ => {
+                        charge(budget, RUN_COST)?;
+                        runs.push([1, index]);
+                    }
+                }
             }
             let marks = row.marks();
             rows.push(RowSnapshot {
-                cells,
+                text,
+                runs,
+                extras,
                 wrapped: row.is_wrapped(),
                 marks: [marks.input_start, marks.output_start, marks.command_end],
                 anchor: row.anchor().tag(),
@@ -657,6 +725,7 @@ impl BufferSnapshot {
             relative_virtual_placements,
             cols: dims.cols,
             screen_rows: dims.rows,
+            styles,
             rows,
             scroll_offset: buffer.scroll_offset(),
             anchors,
@@ -688,35 +757,70 @@ impl BufferSnapshot {
         let history = self.rows.len() - usize::from(self.screen_rows);
         let mut buffer =
             Buffer::with_scrollback(Dimensions::new(self.cols, self.screen_rows), history);
+        charge(
+            budget,
+            self.styles
+                .len()
+                .checked_mul(STYLE_COST)
+                .ok_or("terminal snapshot exceeds byte budget")?,
+        )?;
+        let styles = self
+            .styles
+            .iter()
+            .map(|style| {
+                let mut flags = CellFlags::from_bits(style.flags);
+                flags.unset(CellFlags::HAS_COMBINING);
+                let mut cell =
+                    Cell::with_attrs(' ', decode_color(style.fg)?, decode_color(style.bg)?, flags);
+                cell.set_underline_color(decode_color(style.underline)?);
+                cell.set_hyperlink_id(style.hyperlink);
+                Ok(cell)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let mut restored = Vec::with_capacity(self.rows.len());
+        let mut extra = Vec::with_capacity(MAX_COMBINING_PER_CELL + 1);
         for saved in &self.rows {
-            if saved.cells.len() > usize::from(self.cols) || usize::from(saved.anchor) > MAX_ANCHORS
-            {
+            if usize::from(saved.anchor) > MAX_ANCHORS {
                 return Err("snapshot row exceeds grid bounds".into());
             }
+            charge(budget, ROW_COST)?;
             let mut row = Row::new(self.cols);
-            for (col, saved) in saved.cells.iter().enumerate() {
-                *budget = budget
-                    .checked_sub(32 + saved.grapheme.len())
-                    .ok_or("snapshot exceeds byte budget")?;
-                let mut chars = saved.grapheme.chars();
-                let first = chars.next().ok_or("empty snapshot grapheme")?;
-                let extra: Vec<_> = chars.collect();
-                if extra.len() > MAX_COMBINING_PER_CELL {
-                    return Err("snapshot grapheme exceeds bound".into());
+            let mut chars = saved.text.chars();
+            let mut col: u16 = 0;
+            for &[cells, style] in &saved.runs {
+                let template = styles
+                    .get(style as usize)
+                    .ok_or("snapshot style index out of range")?;
+                if cells == 0 || u32::from(col) + cells > u32::from(self.cols) {
+                    return Err("snapshot row exceeds grid bounds".into());
                 }
-                let mut flags = CellFlags::from_bits(saved.flags);
-                flags.unset(CellFlags::HAS_COMBINING);
-                let mut cell = Cell::with_attrs(
-                    first,
-                    decode_color(saved.fg)?,
-                    decode_color(saved.bg)?,
-                    flags,
-                );
-                cell.set_underline_color(decode_color(saved.underline)?);
-                cell.set_hyperlink_id(saved.hyperlink);
-                row[col as u16] = cell;
-                row.set_grapheme_extra(col as u16, &extra);
+                charge(budget, RUN_COST)?;
+                for _ in 0..cells {
+                    let base = chars.next().ok_or("snapshot row text shorter than runs")?;
+                    charge(budget, base.len_utf8())?;
+                    let mut cell = *template;
+                    cell.set_char(base);
+                    row[col] = cell;
+                    col += 1;
+                }
+            }
+            if chars.next().is_some() {
+                return Err("snapshot row text longer than runs".into());
+            }
+            let mut previous = None;
+            for (at, cluster) in &saved.extras {
+                extra.clear();
+                extra.extend(cluster.chars().take(MAX_COMBINING_PER_CELL + 1));
+                if *at >= col
+                    || previous.is_some_and(|previous| *at <= previous)
+                    || extra.is_empty()
+                    || extra.len() > MAX_COMBINING_PER_CELL
+                {
+                    return Err("invalid snapshot grapheme cluster".into());
+                }
+                charge(budget, CLUSTER_COST + cluster.len())?;
+                row.set_grapheme_extra(*at, &extra);
+                previous = Some(*at);
             }
             row.set_wrapped(saved.wrapped);
             row.set_marks(RowMarks {
@@ -1109,6 +1213,41 @@ mod tests {
         assert_eq!(view.hyperlinks, terminal.hyperlinks);
         assert_eq!(*view.images().images().next().unwrap().data, [1, 2, 3, 255]);
         assert!(view.take_responses().is_empty());
+    }
+
+    #[test]
+    fn test_view_snapshot_rejects_rows_whose_runs_styles_or_clusters_disagree() {
+        let mut terminal = Terminal::new(Dimensions::new(6, 2));
+        let mut parser = AnsiParser::new();
+        feed(
+            &mut terminal,
+            &mut parser,
+            "a\x1b[31mbe\u{301}\x1b[0m".as_bytes(),
+        );
+        let good = TerminalSnapshot::capture(&terminal).unwrap();
+        let row = good.main.rows.len() - 2;
+        assert_eq!(good.main.rows[row].text, "abe");
+        assert_eq!(good.main.rows[row].runs, [[1, 0], [2, 1]]);
+        assert_eq!(good.main.rows[row].extras, [(2, "\u{301}".to_string())]);
+        assert!(good.to_view().is_ok());
+
+        let corrupt: [fn(&mut RowSnapshot); 8] = [
+            |row| row.text.push('x'),
+            |row| {
+                row.text.pop();
+            },
+            |row| row.runs[1][1] = 99,
+            |row| row.runs.insert(0, [0, 0]),
+            |row| row.runs[1][0] = 7,
+            |row| row.extras[0].0 = 3,
+            |row| row.extras[0].1.clear(),
+            |row| row.extras.push((2, "\u{302}".into())),
+        ];
+        for (case, corrupt) in corrupt.iter().enumerate() {
+            let mut bad = good.clone();
+            corrupt(&mut bad.main.rows[row]);
+            assert!(bad.to_view().is_err(), "corruption {case} was accepted");
+        }
     }
 
     #[test]

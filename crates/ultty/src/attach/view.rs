@@ -217,6 +217,43 @@ mod tests {
     }
 
     #[test]
+    fn test_full_default_scrollback_of_styled_output_fits_one_frame() {
+        use crate::attach::wire;
+        use crate::grid::TerminalHandler;
+        use crate::protocol::ansi::AnsiParser;
+
+        let mut terminal = Terminal::new(Dimensions::new(120, 40));
+        let mut parser = AnsiParser::new();
+        let mut handler = TerminalHandler::new(&mut terminal);
+        for line in 0..crate::grid::DEFAULT_SCROLLBACK + 40 {
+            let mut text = String::new();
+            for word in 0..14 {
+                let color = 31 + (line + word) % 7;
+                text.push_str(&format!("\x1b[{color};1mword{word:02}\x1b[0m "));
+            }
+            text.push_str("\r\n");
+            parser.feed(text.as_bytes(), |action| handler.handle(action));
+        }
+        assert_eq!(
+            terminal.main_buffer().history_len(),
+            crate::grid::DEFAULT_SCROLLBACK
+        );
+
+        let mut state = snapshot(1);
+        state.panes[0].terminal = TerminalSnapshot::capture(&terminal).unwrap();
+        let frame = wire::encode(&state, wire::MAX_RESPONSE_BYTES).unwrap();
+        let decoded: SessionSnapshot =
+            wire::read(&mut frame.as_slice(), wire::MAX_RESPONSE_BYTES).unwrap();
+        let mut view = SessionView::default();
+        view.replace(decoded).unwrap();
+        let hydrated = &view.focused().unwrap().terminal;
+        assert_eq!(
+            hydrated.main_buffer().history_len(),
+            crate::grid::DEFAULT_SCROLLBACK
+        );
+    }
+
+    #[test]
     fn test_snapshot_rejects_aggregate_blank_cell_expansion_before_hydration() {
         let mut state = snapshot(1);
         let row = state.panes[0].terminal.main.rows[0].clone();
