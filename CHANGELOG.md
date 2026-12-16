@@ -9,6 +9,10 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Added
 
+- `behavior.abnormal_exit_ms` (default 250): a program that fails within that
+  many milliseconds of starting keeps its pane open with its last output and
+  exit status, even with `close_on_exit`, so a failed launch can be read. A
+  quick exit with status 0 still closes the pane; `0` turns this off.
 - A persistent log file, `~/.local/state/ultty/ultty.log` (`$XDG_STATE_HOME`
   honoured; mode 0600), rotated at 10 MiB with three old files kept, shared
   safely by several Ultty processes (each line starts with `pid=`), and

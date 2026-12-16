@@ -1162,6 +1162,11 @@ pub struct BehaviorConfig {
     /// pane closes. When false, a pane whose program exited stays open with
     /// its last output until it is closed by hand.
     pub close_on_exit: bool,
+    /// A program that fails (a non-zero status, or killed by a signal)
+    /// within this many milliseconds of starting failed to launch: its pane
+    /// stays open with its last output, even with `close_on_exit`, so the
+    /// error can be read. `0` turns this off. Default 250.
+    pub abnormal_exit_ms: u64,
     /// Window opacity (0.0-1.0, 1.0 = fully opaque)
     pub opacity: f32,
     /// Restore previous session on startup
@@ -1443,6 +1448,7 @@ impl Default for BehaviorConfig {
             cursor_blink: true,
             clipboard_write: ClipboardWrite::Allow,
             close_on_exit: true,
+            abnormal_exit_ms: 250,
             opacity: 1.0,
             restore_session: false, // Disabled by default
             inherit_working_directory: true,
@@ -1903,6 +1909,15 @@ mod tests {
         assert_eq!(config.font.size, 11.0);
         assert_eq!(config.font.emoji, "", "picked from the installed fonts");
         assert_eq!(config.behavior.scrollback_lines, 10_000);
+    }
+
+    #[test]
+    fn abnormal_exit_window_defaults_to_250_ms_and_zero_turns_it_off() {
+        assert_eq!(Config::default().behavior.abnormal_exit_ms, 250);
+        let unset: Config = toml::from_str("[behavior]\nclose_on_exit = true\n").unwrap();
+        assert_eq!(unset.behavior.abnormal_exit_ms, 250);
+        let off: Config = toml::from_str("[behavior]\nabnormal_exit_ms = 0\n").unwrap();
+        assert_eq!(off.behavior.abnormal_exit_ms, 0);
     }
 
     #[test]

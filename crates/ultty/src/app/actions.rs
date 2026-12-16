@@ -194,6 +194,12 @@ impl App {
         self.shared
             .runtime
             .manager
+            .set_abnormal_exit(std::time::Duration::from_millis(
+                new_config.behavior.abnormal_exit_ms,
+            ));
+        self.shared
+            .runtime
+            .manager
             .set_inherit_working_directory(new_config.behavior.inherit_working_directory);
         let pane_capabilities = self
             .shared
