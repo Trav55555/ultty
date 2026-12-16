@@ -157,19 +157,19 @@ impl HostState {
                     ));
                 }
                 let (stamp, native_dirty) = self.probe_stamp();
-                let unchanged = !native_dirty && self.cached_stamp.as_ref() == Some(&stamp);
-                if unchanged && *after_sequence == Some(self.sequence) {
-                    return Ok(Reply::Unchanged {
-                        sequence: self.sequence,
-                    });
-                }
-                let sequence = if unchanged {
-                    self.sequence
-                } else {
-                    self.sequence
-                        .checked_add(1)
-                        .ok_or_else(|| io::Error::other("snapshot sequence exhausted"))?
+                let published = |stamp: &SnapshotStamp| {
+                    !native_dirty && self.cached_stamp.as_ref() == Some(stamp)
                 };
+                let unchanged = Reply::Unchanged {
+                    sequence: self.sequence,
+                };
+                if published(&stamp) && *after_sequence == Some(self.sequence) {
+                    return Ok(unchanged);
+                }
+                let sequence = self
+                    .sequence
+                    .checked_add(1)
+                    .ok_or_else(|| io::Error::other("snapshot sequence exhausted"))?;
                 let base = after_sequence.and_then(|after| {
                     self.published
                         .iter()
@@ -185,16 +185,20 @@ impl HostState {
                     base,
                 )
                 .map_err(io::Error::other)?;
-                if unchanged {
+                let captured =
+                    SnapshotStamp::captured(&snapshot, self.runtime.manager.layout_generation());
+                if published(&captured) {
+                    if *after_sequence == Some(self.sequence) {
+                        return Ok(unchanged);
+                    }
+                    let mut snapshot = snapshot;
+                    snapshot.sequence = self.sequence;
                     return Ok(Reply::Snapshot {
                         snapshot: Box::new(snapshot),
                     });
                 }
                 self.sequence = sequence;
-                self.cached_stamp = Some(SnapshotStamp::captured(
-                    &snapshot,
-                    self.runtime.manager.layout_generation(),
-                ));
+                self.cached_stamp = Some(captured);
                 if self.published.len() == PUBLISHED_BASES {
                     self.published.pop_front();
                 }

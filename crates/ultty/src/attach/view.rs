@@ -5,7 +5,15 @@ use ultty_protocol::control::{OwnerRef, PaneStatus};
 
 use super::model::{SessionSnapshot, TabSnapshot};
 use super::native::NativeReplica;
+use crate::grid::snapshot::PreparedView;
 use crate::grid::Terminal;
+
+/// A pane of a replacement after its first phase: built whole, or checked
+/// against the old pane whose history it continues.
+enum Hydration<'a> {
+    Built(Box<Terminal>),
+    Continues(PreparedView<'a>),
+}
 
 /// A hydrated pane suitable for the existing GPU renderer and text selection.
 pub struct PaneView {
@@ -51,7 +59,8 @@ impl SessionView {
     /// A malformed later pane, stale sequence or restarted owner leaves the last
     /// good view intact. Reconnection must explicitly retain this same owner.
     /// A replacement continuing an earlier publication (`base_sequence`) must
-    /// continue the one this view holds; its panes extend their old history.
+    /// continue the one this view holds. Its panes that extend their old
+    /// history are checked against it with the rest, and built onto it last.
     pub fn replace(&mut self, snapshot: SessionSnapshot) -> Result<(), String> {
         snapshot.validate()?;
         if self
@@ -74,9 +83,13 @@ impl SessionView {
         let mut prepared = Vec::with_capacity(snapshot.panes.len());
         for pane in &snapshot.panes {
             let previous = old(pane.id)
-                .filter(|_| continues)
+                .filter(|_| continues && pane.terminal.retains_history())
                 .map(|index| &self.panes[index].terminal);
             let view = pane.terminal.prepare(previous)?;
+            let view = match previous {
+                Some(_) => Hydration::Continues(view),
+                None => Hydration::Built(Box::new(view.hydrate(None)?)),
+            };
             let native = pane
                 .native
                 .iter()
@@ -107,7 +120,10 @@ impl SessionView {
                         .zip(old.terminal.selected_text()),
                 )
             });
-            let mut terminal = view.hydrate(old.filter(|_| continues).map(|old| old.terminal))?;
+            let mut terminal = match view {
+                Hydration::Built(terminal) => *terminal,
+                Hydration::Continues(view) => view.hydrate(old.map(|old| old.terminal))?,
+            };
             if let Some((offset, history_len, selection)) = kept {
                 if offset > 0 {
                     let added = terminal
@@ -215,6 +231,11 @@ mod tests {
         invalid.panes[0].terminal.main.cols = 0;
         assert!(view.replace(invalid).is_err());
         assert_eq!(view.sequence, 1);
+        let mut orphan_anchor = snapshot(2);
+        let row = &mut orphan_anchor.panes[0].terminal.main.rows[0];
+        (row.anchor, row.anchor_first) = (1, true);
+        assert!(view.replace(orphan_anchor).is_err());
+        assert_eq!((view.sequence, view.panes.len()), (1, 1));
         let mut restarted = snapshot(2);
         restarted.owner.epoch = "b".repeat(64);
         assert!(view.replace(restarted).is_err());
