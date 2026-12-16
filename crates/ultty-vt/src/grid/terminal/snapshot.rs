@@ -561,6 +561,13 @@ impl TerminalSnapshot {
         self.prepare(previous.as_ref())?.hydrate(previous)
     }
 
+    /// Whether this snapshot continues the history of the terminal it was
+    /// captured against (see [`BufferSnapshot::retained_history`]), so
+    /// hydrating it needs that terminal.
+    pub fn retains_history(&self) -> bool {
+        self.main.retained_history > 0 || self.alternate.retained_history > 0
+    }
+
     /// Check and decode everything [`Self::to_view_onto`] needs without
     /// touching `previous`, so a caller replacing several views can refuse
     /// the whole set before changing any of them.
@@ -657,6 +664,9 @@ impl TerminalSnapshot {
 }
 
 /// A [`TerminalSnapshot`] checked and decoded by [`TerminalSnapshot::prepare`].
+///
+/// [`PreparedView::hydrate`] fails only if hydration breaks an invariant of
+/// the buffer, which no snapshot `prepare` accepts should cause.
 pub struct PreparedView<'a> {
     snapshot: &'a TerminalSnapshot,
     main: DecodedBuffer,
@@ -983,6 +993,14 @@ impl BufferSnapshot {
                     .checked_add(saved.line)
                     .ok_or("snapshot anchor line overflow")?,
             ));
+        }
+        let first_rows = self
+            .rows
+            .iter()
+            .filter(|row| row.anchor != 0 && row.anchor_first)
+            .count();
+        if first_rows != anchors.len() {
+            return Err("snapshot row starts an anchor no entry has".into());
         }
         Ok(DecodedBuffer {
             history: restored,
@@ -1446,6 +1464,18 @@ mod tests {
     }
 
     #[test]
+    fn test_prepare_refuses_a_row_starting_an_anchor_no_entry_has() {
+        let mut terminal = Terminal::new(Dimensions::new(6, 2));
+        let mut parser = AnsiParser::new();
+        feed(&mut terminal, &mut parser, b"a\r\nb");
+        let mut snapshot = TerminalSnapshot::capture(&terminal).unwrap();
+        assert!(snapshot.prepare(None).is_ok());
+        snapshot.main.rows[0].anchor = 1;
+        snapshot.main.rows[0].anchor_first = true;
+        assert!(snapshot.prepare(None).is_err());
+    }
+
+    #[test]
     fn test_snapshot_since_base_carries_only_rows_added_since() {
         let mut terminal = Terminal::new(Dimensions::new(10, 3));
         terminal.main.set_max_history(20);
@@ -1502,6 +1532,7 @@ mod tests {
         feed(&mut terminal, &mut parser, b"9\r\na\r\n\x1bc");
         epochs.push(terminal.main.history_epoch());
         epochs.push(Terminal::new(Dimensions::new(10, 2)).main.history_epoch());
+        epochs.push(terminal.main.clone().history_epoch());
         let distinct: std::collections::HashSet<_> = epochs.iter().collect();
         assert_eq!(
             distinct.len(),

@@ -742,8 +742,8 @@ impl<'a> HistoryRow<'a> {
 pub(super) struct History {
     /// Changes whenever a retained row may differ from before (any change
     /// but appending at the back or evicting at the front), and is never
-    /// shared by two histories created separately.
-    epoch: u64,
+    /// shared by two histories, even a history and its clone.
+    epoch: Epoch,
     pages: VecDeque<Page>,
     /// Rows of `pages[0]` already evicted.
     front: usize,
@@ -760,16 +760,29 @@ pub(super) struct History {
     page_rows: usize,
 }
 
-/// A process-wide source of [`History::epoch`] values.
-fn next_epoch() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+/// A [`History::epoch`] value from a process-wide counter. Cloning takes a
+/// new one, so a cloned history appended apart from its source never passes
+/// for a continuation of it.
+#[derive(Debug)]
+struct Epoch(u64);
+
+impl Epoch {
+    fn next() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Clone for Epoch {
+    fn clone(&self) -> Self {
+        Self::next()
+    }
 }
 
 impl Default for History {
     fn default() -> Self {
         Self {
-            epoch: next_epoch(),
+            epoch: Epoch::next(),
             pages: VecDeque::new(),
             front: 0,
             len: 0,
@@ -884,12 +897,12 @@ impl History {
 
     /// See [`History::epoch`]'s field.
     pub(super) fn epoch(&self) -> u64 {
-        self.epoch
+        self.epoch.0
     }
 
     /// Replace row `index`'s anchor tag.
     pub(super) fn set_anchor(&mut self, index: usize, anchor: AnchorTag) {
-        self.epoch = next_epoch();
+        self.epoch = Epoch::next();
         if let Some((page, row)) = self.locate(index) {
             self.pages[page].heads[row].anchor = anchor;
         }
@@ -897,7 +910,7 @@ impl History {
 
     /// Take every anchor tag off.
     pub(super) fn clear_anchors(&mut self) {
-        self.epoch = next_epoch();
+        self.epoch = Epoch::next();
         for head in self.pages.iter_mut().flat_map(|page| &mut page.heads) {
             head.anchor = AnchorTag::NONE;
         }
@@ -1001,7 +1014,7 @@ impl History {
     /// Keep the oldest `len` rows.
     pub(super) fn truncate(&mut self, len: usize) {
         if self.len > len {
-            self.epoch = next_epoch();
+            self.epoch = Epoch::next();
         }
         while self.len > len {
             self.pop_back();
@@ -1010,7 +1023,7 @@ impl History {
 
     /// Drop every row.
     pub(super) fn clear(&mut self) {
-        self.epoch = next_epoch();
+        self.epoch = Epoch::next();
         while let Some(page) = self.pages.pop_front() {
             self.recycle(page);
         }
@@ -1024,7 +1037,7 @@ impl History {
         let Some((page, at)) = self.locate(index) else {
             return;
         };
-        self.epoch = next_epoch();
+        self.epoch = Epoch::next();
         let (packed, styles) = packer.pack(row);
         self.pages[page].rewrite(at, packed, styles);
     }
