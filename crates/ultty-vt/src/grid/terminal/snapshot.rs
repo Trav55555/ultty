@@ -737,6 +737,26 @@ impl BufferSnapshot {
             .and_then(|base| base.end.checked_sub(buffer.evicted_lines()))
             .filter(|&kept| kept <= buffer.history_len())
             .unwrap_or(0);
+        let anchors: Vec<AnchorSnapshot> = buffer
+            .anchors()
+            .filter_map(|(tag, anchor)| {
+                Some(AnchorSnapshot {
+                    tag,
+                    serial: buffer.anchor_serial(tag)?,
+                    session: anchor.session_id,
+                    surface: anchor.surface_id,
+                    rows: anchor.rows,
+                    line: buffer.intact_anchor_line(tag)?,
+                })
+            })
+            .collect();
+        let live_tag = |tag: u16| {
+            if anchors.iter().any(|anchor| anchor.tag == tag) {
+                tag
+            } else {
+                0
+            }
+        };
         let mut rows = Vec::with_capacity(buffer.total_lines() - retained);
         let mut styles = Vec::new();
         let mut style_index = StyleIndex::default();
@@ -797,24 +817,11 @@ impl BufferSnapshot {
                 extras,
                 wrapped: row.is_wrapped(),
                 marks: [marks.input_start, marks.output_start, marks.command_end],
-                anchor: row.anchor().tag(),
-                anchor_first: row.anchor().is_first(),
+                anchor: live_tag(row.anchor().tag()),
+                anchor_first: live_tag(row.anchor().tag()) != 0 && row.anchor().is_first(),
             });
         }
         let cursor = buffer.grid().cursor();
-        let anchors = buffer
-            .anchors()
-            .filter_map(|(tag, anchor)| {
-                Some(AnchorSnapshot {
-                    tag,
-                    serial: buffer.anchor_serial(tag)?,
-                    session: anchor.session_id,
-                    surface: anchor.surface_id,
-                    rows: anchor.rows,
-                    line: buffer.anchor_line(tag)?,
-                })
-            })
-            .collect();
         let virtual_placements = buffer
             .kitty_images()
             .virtual_placements()
@@ -1461,6 +1468,27 @@ mod tests {
             corrupt(&mut bad.main.rows[row]);
             assert!(bad.to_view().is_err(), "corruption {case} was accepted");
         }
+    }
+
+    #[test]
+    fn test_snapshot_leaves_out_an_anchor_that_lost_rows_since_the_last_sweep() {
+        let mut terminal = Terminal::new(Dimensions::new(1, 12));
+        terminal.set_inline_anchors(true);
+        let mut parser = AnsiParser::new();
+        feed(&mut terminal, &mut parser, b"\x1b_u1;3;3\x1b\\");
+        terminal.take_anchor_events();
+        terminal.resize(Dimensions::new(1, 1));
+        feed(&mut terminal, &mut parser, b"\x1b[1;1r\x1b[1H\x1b[T");
+        assert_eq!(terminal.main_buffer().anchors().count(), 1, "not swept yet");
+
+        let snapshot = TerminalSnapshot::capture(&terminal).unwrap();
+        assert!(snapshot.main.anchors.is_empty());
+        assert!(snapshot.main.rows.iter().all(|row| row.anchor == 0));
+        snapshot.to_view().unwrap();
+        assert!(matches!(
+            terminal.take_anchor_events()[..],
+            [crate::grid::AnchorEvent::Lost { .. }]
+        ));
     }
 
     #[test]
