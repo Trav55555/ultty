@@ -493,6 +493,67 @@ fn cases() -> u32 {
 proptest! {
     #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
+    /// A view snapshot taken since an earlier one's base, hydrated onto the
+    /// view of that earlier snapshot, shows exactly what a complete snapshot
+    /// of the same moment hydrates to: every row, history length, eviction
+    /// origin and cursor. Publications fall at random steps, so a base can
+    /// be many evictions, rewrites, reflows or resets old. A moment whose
+    /// complete snapshot does not hydrate is skipped: a viewer refuses it and
+    /// starts over from a complete snapshot.
+    #[test]
+    fn view_snapshots_since_a_base_hydrate_like_complete_ones(
+        cols in 1u16..=40,
+        rows in 1u16..=12,
+        scrollback in 0usize..=40,
+        ops in prop::collection::vec((op(), any::<bool>()), 1..64),
+    ) {
+        use crate::grid::snapshot::{TerminalBase, TerminalSnapshot as View};
+
+        let mut terminal = Terminal::new(Dimensions::new(cols, rows));
+        let mut parser = AnsiParser::new();
+        terminal.set_inline_anchors(true);
+        terminal.set_scrollback_limit(scrollback);
+        let mut held: Option<(Terminal, TerminalBase)> = None;
+        for (index, (op, publish)) in ops.iter().enumerate() {
+            apply(&mut terminal, &mut parser, op, false);
+            if !publish {
+                continue;
+            }
+            let (previous, base) = held.take().unzip();
+            let since = View::capture_since(&terminal, base.as_ref());
+            let full = View::capture(&terminal).and_then(|full| full.to_view());
+            let (since, mut full) = match (since, full) {
+                (Ok(since), Ok(full)) => (since, full),
+                (_, Err(_)) => continue,
+                (since, full) => {
+                    prop_assert!(
+                        false,
+                        "step {index} ({op:?}): since {:?}, complete {:?}",
+                        since.err(),
+                        full.err()
+                    );
+                    unreachable!();
+                }
+            };
+            let mut got = match since.to_view_onto(previous) {
+                Ok(got) => got,
+                Err(error) => {
+                    prop_assert!(false, "step {index} ({op:?}): {error}");
+                    unreachable!();
+                }
+            };
+            let (got_state, want_state) =
+                (terminal_snapshot(&mut got), terminal_snapshot(&mut full));
+            prop_assert!(
+                got_state == want_state,
+                "step {index} ({op:?}): {}",
+                first_difference(&got_state, &want_state)
+            );
+            prop_assert_eq!(got.main_buffer().evicted_lines(), full.main_buffer().evicted_lines());
+            held = Some((got, TerminalBase::of(&terminal)));
+        }
+    }
+
     /// History pages of two to four rows, so that short streams evict,
     /// truncate, reflow and rewrite across page boundaries.
     #[test]

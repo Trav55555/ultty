@@ -1307,6 +1307,13 @@ impl Buffer {
         self.history.len()
     }
 
+    /// Unchanged while history only grows at the back and loses rows at the
+    /// front, so a row at the same absolute line still holds what it held.
+    /// Never repeats across buffers, resets or reflows.
+    pub fn history_epoch(&self) -> u64 {
+        self.history.epoch()
+    }
+
     /// How many lines of history the buffer keeps.
     pub fn max_history(&self) -> usize {
         self.max_history
