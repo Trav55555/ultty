@@ -212,3 +212,7 @@ harness = false
 [[bench]]
 name = "pty_flood"
 harness = false
+
+[[bench]]
+name = "attach"
+harness = false
