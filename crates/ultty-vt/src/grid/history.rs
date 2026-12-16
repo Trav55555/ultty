@@ -1054,8 +1054,10 @@ impl History {
     }
 
     /// Check the pages' invariants: the row count, full pages before the
-    /// last, and every page's own (see `Page::check_integrity`).
-    pub(super) fn check_integrity(&self, max_extra: usize) -> Result<(), String> {
+    /// last, and the own invariants (see `Page::check_integrity`) of every
+    /// page holding a row from `first` on. Pages holding only earlier rows
+    /// are taken as checked when those rows were added.
+    pub(super) fn check_integrity(&self, first: usize, max_extra: usize) -> Result<(), String> {
         let stored: usize = self.pages.iter().map(|page| page.heads.len()).sum();
         if stored.checked_sub(self.front) != Some(self.len) && !(stored == 0 && self.len == 0) {
             return Err(format!(
@@ -1078,6 +1080,7 @@ impl History {
             ));
         }
         let pages = self.pages.len();
+        let first_page = (self.front + first) / self.page_rows();
         for (index, page) in self.pages.iter().enumerate() {
             if index + 1 < pages && page.heads.len() != self.page_rows() {
                 return Err(format!(
@@ -1086,8 +1089,10 @@ impl History {
                     self.page_rows()
                 ));
             }
-            page.check_integrity(max_extra)
-                .map_err(|e| format!("history page {index}: {e}"))?;
+            if index >= first_page {
+                page.check_integrity(max_extra)
+                    .map_err(|e| format!("history page {index}: {e}"))?;
+            }
         }
         Ok(())
     }
@@ -1338,7 +1343,7 @@ mod tests {
             for row in &rows {
                 history.push_row(row, &mut packer);
             }
-            history.check_integrity(16).unwrap();
+            history.check_integrity(0, 16).unwrap();
             for (index, row) in rows.iter().enumerate() {
                 let back = owned(&history, index);
                 prop_assert!(same(row, &back), "{row:?}\n!=\n{back:?}");
@@ -1426,7 +1431,7 @@ mod tests {
         for (text, ..) in lines {
             push_grid(&mut history, &grid_row(40, text));
         }
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         for (index, (text, want, len)) in lines.into_iter().enumerate() {
             assert_eq!(form(&history, index), want, "{text:?}");
             assert_eq!(
@@ -1465,7 +1470,7 @@ mod tests {
         assert_eq!(history.pages.len(), 3);
         for n in 0..page + 1 {
             history.pop_front();
-            history.check_integrity(16).unwrap();
+            history.check_integrity(0, 16).unwrap();
             assert_eq!(history.len(), 3 * page - n - 1);
         }
         assert_eq!(history.pages.len(), 2, "the first page went");
@@ -1479,16 +1484,16 @@ mod tests {
         // `page - 1` rows leaves them all in that page.
         let keep = (page - 1).min(10);
         history.truncate(keep);
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         assert_eq!(history.len(), keep);
         assert_eq!(history.pages.len(), 1);
         history.push_row(&row_of(7), &mut packer);
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         assert_eq!(owned(&history, keep).cells().nth(7).unwrap().char(), '7');
 
         let dropped = keep / 2;
         history.drop_front(dropped);
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         let mut seen = Vec::new();
         history.clone().drain(|row| {
             let mut text = String::new();
@@ -1502,7 +1507,7 @@ mod tests {
         assert_eq!(seen, want);
 
         history.clear();
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         assert_eq!(history.len(), 0);
         assert!(history.row(0).is_none());
     }
@@ -1545,7 +1550,7 @@ mod tests {
         for _ in 0..PAGE_ROWS + 1 {
             push_grid(&mut history, &grid);
         }
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         let want = grid.row(0).unwrap().to_row();
         assert!(same(&owned(&history, 0), &want));
         assert!(same(&owned(&history, PAGE_ROWS), &want));
@@ -1575,7 +1580,7 @@ mod tests {
         for round in 0..100 {
             let c = if round % 2 == 0 { 'b' } else { 'c' };
             history.replace(1, &wide(c), &mut packer);
-            history.check_integrity(16).unwrap();
+            history.check_integrity(0, 16).unwrap();
             assert!(same(&owned(&history, 1), &wide(c)));
             assert!(same(&owned(&history, 2), &wide('a')));
         }
@@ -1626,7 +1631,7 @@ mod tests {
         assert!(page.total_bytes() > live);
 
         history.pages[0].compact();
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
         let page = &history.pages[0];
         assert_eq!(page.garbage, 0);
         assert_eq!(page.total_bytes(), live, "only live payload is left");
@@ -1658,7 +1663,7 @@ mod tests {
         assert_eq!(page.extras.len(), extras / 3 * 2);
         assert_eq!(page.extra_chars.len(), chars / 3 * 2);
         assert_eq!(page.garbage, 0);
-        history.check_integrity(16).unwrap();
+        history.check_integrity(0, 16).unwrap();
     }
 
     #[test]

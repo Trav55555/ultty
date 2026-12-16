@@ -710,7 +710,6 @@ impl PreparedView<'_> {
             terminal.hyperlinks.insert(*id, uri.clone());
         }
         terminal.shell_integration = snapshot.shell.clone();
-        terminal.check_integrity()?;
         Ok(terminal)
     }
 }
@@ -1088,7 +1087,7 @@ impl BufferSnapshot {
             buffer.images_mut().add(image.clone());
         }
         buffer.scroll_up(self.scroll_offset.min(buffer.history_len()));
-        buffer.check_integrity()?;
+        buffer.check_integrity_from(self.retained_history)?;
         Ok(buffer)
     }
 
