@@ -320,3 +320,35 @@ ultty/
 
 There is no workspace-level `tests/` directory. Every integration test lives in
 the `tests/` directory of the crate it exercises.
+
+## Three-terminal VT parity oracle
+
+`cargo test -p ultty-vt --test parity -- --nocapture` compares Ultty against
+vt100 0.18.1 and alacritty_terminal 0.26.0 on fixed 20×6, 10×4 and 1×1 grids.
+It compares visible rows (trailing ASCII spaces removed) and zero-based cursors,
+clamping pending-wrap columns to the last column. Alacritty's stored HT markers
+are rendered as spaces. Agreement between the references requires Ultty to match;
+reference disagreement is ambiguous and counted once per stream in the summary.
+
+The fixed corpus and known divergences run before 256 generated streams of up to
+64 tokens. For a longer run:
+
+```sh
+ULTTY_PARITY_CASES=5000 cargo test -p ultty-vt --test parity -- --nocapture
+```
+
+Tokens cover printable ASCII, CR, LF, BS, HT, cursor movement, CUP, ED/EL,
+DECSTBM, IND, NEL, RI and margin autowrap. Parameters range from 0 through 30.
+The generator excludes DECSTBM and IND after observed region/reference
+interactions, ED 1 after an Alacritty row-boundary discrepancy, and HT because
+both references wrap on HT with a wrap pending where Ultty and tmux do not; these
+remain in the fixed corpus. Generated LF/NEL/RI and erases are prefixed with CR to avoid
+repeated pending-wrap differences. SGR, Unicode, modes, alternate screens,
+resizes, string controls, tab-stop changes and origin mode are outside this slice.
+
+`KNOWN_DIVERGENCES` records exact escaped streams and reasons. These streams are
+skipped during ordinary comparison, but each must still produce reference
+consensus against Ultty on at least one grid; stale entries fail. New differences
+are minimized and labeled `UNTRIAGED:` for human review, without changing VT
+behavior; entries where a third terminal (tmux) sides with Ultty are labeled
+`REFERENCES:`. Reference consensus is evidence, not proof that Ultty is wrong.

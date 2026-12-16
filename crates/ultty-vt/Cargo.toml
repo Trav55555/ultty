@@ -20,4 +20,6 @@ unicode-segmentation = "1.12"
 unicode-width = { workspace = true }
 
 [dev-dependencies]
+alacritty_terminal = "0.26.0"
 proptest = { workspace = true }
+vt100 = "0.18.1"
