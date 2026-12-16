@@ -62,13 +62,32 @@ fn fatal(error: &io::Error) -> bool {
     )
 }
 
-/// Queue `snapshot` for the GUI behind the ones it continues; a complete
-/// snapshot replaces everything still pending.
-fn queue_delivery(pending: &mut Vec<SessionSnapshot>, snapshot: SessionSnapshot) {
-    if snapshot.base_sequence.is_none() {
+/// Queue `snapshot` for the GUI behind the ones it continues, where
+/// `delivered` is the last sequence queued. A complete snapshot replaces
+/// everything still pending, even a chain ending at its own sequence;
+/// otherwise a sequence already queued is dropped. Returns whether it queued.
+fn queue_delivery(
+    pending: &mut Vec<SessionSnapshot>,
+    delivered: &mut Option<u64>,
+    snapshot: SessionSnapshot,
+) -> bool {
+    let complete = snapshot.base_sequence.is_none();
+    if *delivered == Some(snapshot.sequence) && !(complete && !pending.is_empty()) {
+        return false;
+    }
+    if complete {
         pending.clear();
     }
+    *delivered = Some(snapshot.sequence);
     pending.push(snapshot);
+    true
+}
+
+/// Whether `snapshot` is complete or continues `requested`, the publication
+/// the request named. Anything else would grow the queue past the bound
+/// that requesting a complete snapshot sets.
+fn continues_request(requested: Option<u64>, snapshot: &SessionSnapshot) -> bool {
+    snapshot.base_sequence.is_none() || snapshot.base_sequence == requested
 }
 
 fn advance_generation(generation: &mut u64) -> bool {
@@ -274,13 +293,14 @@ fn spawn_with_backoff(
                 let backlog = output
                     .lock()
                     .is_ok_and(|state| state.snapshots.len() >= MAX_PENDING_DELIVERIES);
+                let requested = if fresh_snapshot || backlog {
+                    None
+                } else {
+                    after_sequence
+                };
                 let command = match command {
                     Command::Snapshot { .. } => Command::Snapshot {
-                        after_sequence: if fresh_snapshot || backlog {
-                            None
-                        } else {
-                            after_sequence
-                        },
+                        after_sequence: requested,
                     },
                     other => other,
                 };
@@ -293,6 +313,7 @@ fn spawn_with_backoff(
                     if let Reply::Snapshot { snapshot } = &response.reply {
                         if snapshot.owner != *client.owner()
                             || after_sequence.is_some_and(|last| snapshot.sequence < last)
+                            || !continues_request(requested, snapshot)
                         {
                             result = Err(io::Error::new(
                                 io::ErrorKind::InvalidData,
@@ -314,11 +335,11 @@ fn spawn_with_backoff(
                     Ok(response) => match response.reply {
                         Reply::Snapshot { snapshot } => {
                             fresh_snapshot = false;
-                            if after_sequence != Some(snapshot.sequence) {
-                                after_sequence = Some(snapshot.sequence);
-                                queue_delivery(&mut state.snapshots, *snapshot);
-                                changed = true;
-                            }
+                            changed = queue_delivery(
+                                &mut state.snapshots,
+                                &mut after_sequence,
+                                *snapshot,
+                            );
                             changed |= state.state != ConnectionState::Connected
                                 || state.controller != client.controller();
                             state.state = ConnectionState::Connected;
@@ -539,16 +560,39 @@ mod tests {
             base_sequence: Some(sequence - 1),
             ..snapshot(sequence)
         };
-        let mut pending = Vec::new();
-        queue_delivery(&mut pending, snapshot(1));
-        queue_delivery(&mut pending, continuing(2));
-        queue_delivery(&mut pending, continuing(3));
+        let (mut pending, mut delivered) = (Vec::new(), None);
+        assert!(queue_delivery(&mut pending, &mut delivered, snapshot(1)));
+        assert!(queue_delivery(&mut pending, &mut delivered, continuing(2)));
+        assert!(queue_delivery(&mut pending, &mut delivered, continuing(3)));
+        assert!(!queue_delivery(&mut pending, &mut delivered, continuing(3)));
         let sequences = |pending: &[SessionSnapshot]| -> Vec<u64> {
             pending.iter().map(|snapshot| snapshot.sequence).collect()
         };
         assert_eq!(sequences(&pending), [1, 2, 3]);
-        queue_delivery(&mut pending, snapshot(4));
-        assert_eq!(sequences(&pending), [4]);
+        assert!(
+            queue_delivery(&mut pending, &mut delivered, snapshot(3)),
+            "a complete snapshot collapses a backlog ending at its sequence"
+        );
+        assert_eq!(sequences(&pending), [3]);
+        pending.clear();
+        assert!(
+            !queue_delivery(&mut pending, &mut delivered, snapshot(3)),
+            "the GUI already took sequence 3"
+        );
+        assert!(queue_delivery(&mut pending, &mut delivered, snapshot(4)));
+        assert_eq!((sequences(&pending), delivered), (vec![4], Some(4)));
+    }
+
+    #[test]
+    fn test_only_complete_snapshots_or_continuations_of_the_request_are_accepted() {
+        let continuing = SessionSnapshot {
+            base_sequence: Some(2),
+            ..snapshot(3)
+        };
+        assert!(continues_request(Some(2), &continuing));
+        assert!(!continues_request(None, &continuing));
+        assert!(!continues_request(Some(1), &continuing));
+        assert!(continues_request(None, &snapshot(3)));
     }
 
     fn flood(sender: &mpsc::SyncSender<Request>) {
