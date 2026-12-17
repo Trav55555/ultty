@@ -747,9 +747,12 @@ applies a change to the next click.
   `user@host`. Nothing the remote host prints (OSC 7, OSC 8, titles) can name
   it.
 - If the pane runs `ssh` but its destination cannot be read, or the forward
-  cannot be made (authentication needs a prompt, the port is refused, ssh
-  exits), nothing opens and the reason is logged. Ultty never falls back to
-  opening this machine's `localhost`.
+  cannot be made (authentication needs a prompt, the local port is taken,
+  ssh exits), nothing opens and the reason is logged. Ultty never falls back
+  to opening this machine's `localhost`.
+- The remote port is not checked first. If nothing listens on it, the link
+  still opens and the browser shows a connection error, as it would through
+  an `ssh -L` made by hand.
 - The forward runs your own `ssh` with your ssh config, keys and agent, but
   never forwards the agent, runs no remote command and asks for nothing:
   authentication that needs a password or a host key confirmation fails.
