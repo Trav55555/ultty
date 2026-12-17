@@ -13,6 +13,11 @@
 //! ([`ssh_destination`]), never from anything the remote host prints. When a
 //! loopback link from an `ssh` pane cannot be forwarded, nothing opens: the
 //! local `localhost` is the wrong machine.
+//!
+//! Ready means `ssh` accepts connections on the local port, not that the
+//! remote port does: `ssh` accepts first and only then asks the remote host,
+//! so a link to a remote port nothing listens on still opens, and the
+//! browser shows the refusal.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
