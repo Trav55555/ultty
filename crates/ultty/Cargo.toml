@@ -13,6 +13,7 @@ gui = [
     "dep:wgpu", "dep:winit", "dep:bytemuck", "dep:cosmic-text", "dep:foldhash",
     "dep:pollster", "dep:arboard", "dep:notify", "dep:open", "dep:png",
     "dep:accesskit", "dep:accesskit_winit", "dep:notify-rust", "dep:softbuffer",
+    "dep:wayland-client", "dep:wayland-protocols-wlr",
 ]
 # Count Rust heap and log it every 10 s (ultty::perf, heap_stats); used by
 # scripts/bench/soak.sh. Costs two atomic operations per allocation.
@@ -113,8 +114,8 @@ polling = "3.4"
 x11rb = { version = "0.13.2", default-features = false }
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 futures-core = { workspace = true }
-wayland-client = { version = "0.31.15", default-features = false, features = ["system"] }
-wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"] }
+wayland-client = { version = "0.31.15", default-features = false, features = ["system"], optional = true }
+wayland-protocols-wlr = { version = "0.3.12", default-features = false, features = ["client"], optional = true }
 xkbcommon-dl = "0.4.2"
 xkeysym = "0.2.1"
 
