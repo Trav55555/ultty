@@ -14,6 +14,12 @@ pub struct PendingControlWait {
     condition: Condition,
     /// When the wait gives up.
     expires: Instant,
+    /// Last pane `snapshot_generation` already checked for a text match.
+    last_text_generation: Option<u64>,
+    /// Absolute scrollback line index (`evicted + row`) already scanned without matching.
+    scanned_history_end: usize,
+    /// Terminal column count and rewrite count when `scanned_history_end` was recorded.
+    scanned_shape: Option<(u16, u64)>,
 }
 
 /// What a pending wait is waiting for.
@@ -64,7 +70,45 @@ impl PendingControlWait {
             pane,
             condition,
             expires: now + timeout,
+            last_text_generation: None,
+            scanned_history_end: 0,
+            scanned_shape: None,
         }
+    }
+
+    /// Whether a text wait needs to rescan for `generation`.
+    pub fn should_scan_text(&self, generation: u64) -> bool {
+        self.last_text_generation != Some(generation)
+    }
+
+    /// First buffer row index to scan given the current buffer's history and shape.
+    pub fn text_scan_start(
+        &self,
+        screen_top_line: usize,
+        history_len: usize,
+        cols: u16,
+        rewrite_count: u64,
+    ) -> usize {
+        if self.scanned_shape != Some((cols, rewrite_count)) {
+            return 0;
+        }
+        let evicted = screen_top_line.saturating_sub(history_len);
+        self.scanned_history_end
+            .saturating_sub(evicted)
+            .min(history_len)
+    }
+
+    /// Record that `generation` and immutable history up to `screen_top_line` were scanned.
+    pub fn record_text_scan(
+        &mut self,
+        generation: u64,
+        screen_top_line: usize,
+        cols: u16,
+        rewrite_count: u64,
+    ) {
+        self.last_text_generation = Some(generation);
+        self.scanned_history_end = screen_top_line;
+        self.scanned_shape = Some((cols, rewrite_count));
     }
 
     /// Control connection waiting for this result.
@@ -309,6 +353,23 @@ mod tests {
         let long = wait(Condition::quiet(Duration::from_secs(60), now), now);
         assert_eq!(long.deadline(), now + Duration::from_secs(10));
         assert!(long.is_expired(now + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn text_wait_tracks_generation_and_incremental_history_scan_start() {
+        let now = Instant::now();
+        let matcher = WaitMatcher::new("done", false).unwrap();
+        let mut w = wait(Condition::Text(matcher), now);
+        assert!(w.should_scan_text(1));
+        assert_eq!(w.text_scan_start(100, 100, 80, 0), 0);
+
+        w.record_text_scan(1, 100, 80, 0);
+        assert!(!w.should_scan_text(1));
+        assert!(w.should_scan_text(2));
+        assert_eq!(w.text_scan_start(120, 120, 80, 0), 100);
+        assert_eq!(w.text_scan_start(120, 100, 80, 0), 80);
+        assert_eq!(w.text_scan_start(120, 120, 100, 0), 0);
+        assert_eq!(w.text_scan_start(120, 120, 80, 1), 0);
     }
 
     #[test]

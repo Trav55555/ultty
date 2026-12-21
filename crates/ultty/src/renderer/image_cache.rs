@@ -54,6 +54,10 @@ impl<V> ImageCache<V> {
         }
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     pub(super) fn contains(&self, key: &ImageKey) -> bool {
         self.entries.contains_key(key)
     }

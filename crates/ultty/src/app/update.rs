@@ -172,7 +172,6 @@ impl App {
                 win.needs_redraw = true;
             }
         }
-        self.shared.refresh_runtime_wakeup_fds();
 
         let reload_due = self
             .shared
@@ -256,8 +255,8 @@ impl App {
 
         match self.shared.runtime.manager.process_all() {
             Ok(all_events) => {
-                let mut content_changed_windows: HashSet<WindowKey> = HashSet::new();
                 let mut tab_titles_changed_windows: HashSet<WindowKey> = HashSet::new();
+                let mut tab_statuses_changed_windows: HashSet<WindowKey> = HashSet::new();
                 let mut shown_changed_windows: HashSet<WindowKey> = HashSet::new();
                 let mut with_output = Vec::new();
 
@@ -300,7 +299,6 @@ impl App {
                                         }
                                         win.tab_title_activity = Some(now);
                                         if is_window_focused_pane {
-                                            content_changed_windows.insert(w);
                                             shown_changed_windows.insert(w);
                                             win.output_since_input = win.input_sent_at.is_some();
                                         }
@@ -381,7 +379,7 @@ impl App {
                                 {
                                     terminal.progress = progress_status(progress);
                                     if let Some(w) = owner_window {
-                                        tab_titles_changed_windows.insert(w);
+                                        tab_statuses_changed_windows.insert(w);
                                     }
                                 }
                             }
@@ -391,14 +389,14 @@ impl App {
                                 {
                                     if terminal.progress.take().is_some() {
                                         if let Some(w) = owner_window {
-                                            tab_titles_changed_windows.insert(w);
+                                            tab_statuses_changed_windows.insert(w);
                                         }
                                     }
                                 }
                             }
                             TerminalEvent::ProgramStatusChanged { .. } => {
                                 if let Some(w) = owner_window {
-                                    tab_titles_changed_windows.insert(w);
+                                    tab_statuses_changed_windows.insert(w);
                                 }
                             }
                             TerminalEvent::ShellCommandFinished { .. } => {}
@@ -466,16 +464,12 @@ impl App {
                             win,
                         };
                         ctx.update_tab_bar();
-                    }
-                }
-
-                for key in content_changed_windows {
-                    if let Some(win) = self.windows.get_mut(&key) {
+                    } else if tab_statuses_changed_windows.contains(&key) {
                         let mut ctx = WindowCtx {
                             app: &mut self.shared,
                             win,
                         };
-                        ctx.update_url_detection();
+                        ctx.update_tab_bar_statuses();
                     }
                 }
 
@@ -593,18 +587,6 @@ fn should_render(
     echo_due || frame_elapsed >= render_delay_for_sync_state(sync_active)
 }
 
-fn catchup_poll_deadline(
-    now: Instant,
-    render_deadline: Instant,
-    needs_redraw: bool,
-) -> Option<Instant> {
-    if needs_redraw && render_deadline > now {
-        Some(now + super::PTY_CATCHUP_POLL_INTERVAL)
-    } else {
-        None
-    }
-}
-
 /// Whether to refresh the tab titles (foreground program, directory and
 /// branch in the title band) now. They are looked up, at most once per
 /// [`TAB_TITLE_REFRESH_INTERVAL`](super::TAB_TITLE_REFRESH_INTERVAL), only
@@ -686,7 +668,6 @@ impl WakeState {
             .map(|_| self.last_tab_title_refresh + super::TAB_TITLE_REFRESH_INTERVAL);
         [
             frame,
-            frame.and_then(|render| catchup_poll_deadline(now, render, true)),
             self.cursor_blink,
             self.tab_width_freeze,
             self.bell,
@@ -745,8 +726,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        bell_response, catchup_poll_deadline, render_delay_for_sync_state, should_render,
-        tab_title_refresh_due, title_activity_after_refresh, BellResponse, WakeState,
+        bell_response, render_delay_for_sync_state, should_render, tab_title_refresh_due,
+        title_activity_after_refresh, BellResponse, WakeState,
     };
     use ultty::config::BehaviorConfig;
 
@@ -842,25 +823,6 @@ mod tests {
             render_delay_for_sync_state(true),
             Duration::from_millis(200)
         );
-    }
-
-    #[test]
-    fn catchup_poll_deadline_wakes_before_next_render() {
-        let now = Instant::now();
-        assert_eq!(
-            catchup_poll_deadline(now, now + Duration::from_millis(16), true),
-            Some(now + Duration::from_millis(1))
-        );
-    }
-
-    #[test]
-    fn catchup_poll_deadline_ignores_clean_or_due_frames() {
-        let now = Instant::now();
-        assert_eq!(
-            catchup_poll_deadline(now, now + Duration::from_millis(16), false),
-            None
-        );
-        assert_eq!(catchup_poll_deadline(now, now, true), None);
     }
 
     const TITLE_INTERVAL: Duration = super::super::TAB_TITLE_REFRESH_INTERVAL;
@@ -1051,7 +1013,7 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_frame_wakes_for_the_frame_and_catchup_polls() {
+    fn a_pending_frame_wakes_at_the_frame_deadline() {
         let now = Instant::now();
         let state = WakeState {
             needs_redraw: true,
@@ -1060,7 +1022,7 @@ mod tests {
         };
         assert_eq!(
             state.next_wake(now),
-            Some(now + super::super::PTY_CATCHUP_POLL_INTERVAL)
+            Some(now + super::super::FRAME_INTERVAL)
         );
     }
 

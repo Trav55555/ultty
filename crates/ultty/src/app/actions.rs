@@ -350,6 +350,7 @@ impl WindowCtx<'_> {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        self.update_url_detection();
         let overlay_state = self.build_screenshot_overlay_state();
         let overlay = overlay_state.as_overlay();
         let active_tab = self
@@ -451,6 +452,7 @@ impl WindowCtx<'_> {
             return;
         }
 
+        self.update_url_detection();
         let Some((tab_id, terminal)) = self
             .app
             .runtime

@@ -1265,10 +1265,20 @@ impl Renderer {
             .write_buffer(&self.uniform_buffer, 0, bytemuck::cast_slice(&[uniforms]));
     }
 
+    /// Whether any terminal image texture is currently cached.
+    pub fn has_cached_terminal_images(&self) -> bool {
+        !self.image_cache.is_empty()
+    }
+
     /// Drop the cached image textures of terminals that are no longer open
     /// (closed tabs and panes). `live` holds [`Terminal::uid`]s.
     pub fn retain_terminal_images(&mut self, live: &std::collections::HashSet<u64>) {
         self.image_cache.retain_owners(live);
+    }
+
+    /// Whether any native image texture or animated progress entry is cached.
+    pub fn has_cached_native_resources(&self) -> bool {
+        !self.native_image_cache.is_empty() || !self.animated_progress.is_empty()
     }
 
     /// Retain only resources belonging to the given live session/region pairs.
