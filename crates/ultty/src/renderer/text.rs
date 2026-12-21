@@ -1792,9 +1792,12 @@ impl TextRenderer {
 
         let font_system = self.font_grids.font_system();
         let mut state = self.grid.state_lock();
-        let mut fs = font_system.lock();
+        let mut fs = None;
         for glyph in &shaped.glyphs {
-            let Some(glyph_info) = state.atlas.get_glyph(&mut fs, glyph.cache_key) else {
+            let Some(glyph_info) = state.atlas.get_glyph_with(glyph.cache_key, |swash, key| {
+                let fs = fs.get_or_insert_with(|| font_system.lock());
+                swash.get_image_uncached(fs, key)
+            }) else {
                 continue;
             };
             if glyph_info.width == 0.0 || glyph_info.height == 0.0 {

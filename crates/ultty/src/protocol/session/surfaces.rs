@@ -262,15 +262,16 @@ impl NativeSession {
     /// if a change is waiting for layout.
     fn rasterise_surface(&mut self, id: RegionId, cols: u16) -> Option<Vec<Row>> {
         let rows = self.scene.surface(id)?.rows;
-        if self.scene_dirty {
+        if self.tree_dirty || self.constraints_dirty || self.cached_layout.is_none() {
             // Laid out quietly: the frame or resize that dirtied the scene
             // still sends its LayoutComputed.
-            if let Err(e) = self.layout.compute_scene_layout(
+            match self.layout.compute_scene_layout(
                 &mut self.scene,
                 self.viewport_width,
                 self.viewport_height,
             ) {
-                warn!("Session {} layout error: {}", self.session_id, e);
+                Ok(regions) => self.cached_layout = Some(regions),
+                Err(e) => warn!("Session {} layout error: {}", self.session_id, e),
             }
         }
         Some(raster::rasterise_surface(
