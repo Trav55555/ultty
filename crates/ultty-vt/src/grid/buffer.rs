@@ -2,7 +2,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use super::history::{History, RowPacker};
+use super::history::{History, HistoryRow, PageStyleCache, RowPacker};
+use super::packed::PackedCell;
 use super::{
     AnchorTag, Cell, CellFlags, Dimensions, Grid, ImageIds, ImageStore, Row, RowMarks, RowView,
     ScrollRegion,
@@ -115,9 +116,6 @@ fn note_first_row(anchors: &mut [Option<AnchorEntry>], anchor: AnchorTag, line: 
     }
 }
 
-/// A cell being re-wrapped, plus the extra codepoints of its grapheme.
-type ReflowCell = (Cell, Option<Vec<char>>);
-
 /// How many blank cells end `row` only because the wide character that
 /// starts `next` did not fit there and wrapped: the wide character's width
 /// less one, at most, counting just the blanks actually present.
@@ -138,26 +136,99 @@ fn wide_wrap_padding(row: &RowView<'_>, next: &RowView<'_>) -> u16 {
         .count() as u16
 }
 
-fn push_reflow_cells(line: &mut Vec<ReflowCell>, row: &RowView<'_>) {
-    for col in 0..row.width() {
-        let Some(cell) = row.cell(col) else {
-            break;
-        };
-        let extra = row.grapheme_extra(col).map(<[char]>::to_vec);
-        line.push((cell, extra));
+/// Logical line gathered during reflow: flat cells plus sparse grapheme extras
+/// sorted by cell index, avoiding per-cell `Option<Vec<char>>` overhead.
+#[derive(Default)]
+struct ReflowLine {
+    cells: Vec<Cell>,
+    extras: Vec<(usize, Vec<char>)>,
+    has_wide: bool,
+}
+
+impl ReflowLine {
+    #[inline]
+    fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.cells.clear();
+        self.extras.clear();
+        self.has_wide = false;
+    }
+
+    #[inline]
+    fn extra_at(&self, index: usize) -> Option<&[char]> {
+        if self.extras.is_empty() {
+            return None;
+        }
+        let at = self.extras.binary_search_by_key(&index, |&(i, _)| i).ok()?;
+        Some(self.extras[at].1.as_slice())
+    }
+
+    fn trim_trailing_blanks(&mut self) {
+        while self.cells.last().is_some_and(Cell::is_blank) {
+            self.cells.pop();
+        }
+        let len = self.cells.len();
+        while self.extras.last().is_some_and(|&(i, _)| i >= len) {
+            self.extras.pop();
+        }
+    }
+
+    fn push_history_row(&mut self, row: HistoryRow<'_>) {
+        let wide = row.push_cells(&mut self.cells, &mut self.extras, row.is_wrapped());
+        self.has_wide |= wide;
+    }
+
+    fn push_owned_row(&mut self, row: &Row) {
+        let base = self.cells.len();
+        let cols = usize::from(if row.is_wrapped() {
+            row.width()
+        } else {
+            row.used_cols()
+        });
+        let slice = &row.cells_slice()[..cols.min(row.cells_slice().len())];
+        self.cells.extend_from_slice(slice);
+        if !self.has_wide {
+            self.has_wide = slice
+                .iter()
+                .any(|cell| cell.is_wide() || cell.is_wide_spacer());
+        }
+        if row.has_graphemes() {
+            for (offset, cell) in slice.iter().enumerate() {
+                if cell.has_flag(CellFlags::HAS_COMBINING) {
+                    if let Some(extra) = row.grapheme_extra(offset as u16) {
+                        self.extras.push((base + offset, extra.to_vec()));
+                    }
+                }
+            }
+        }
     }
 }
 
-/// Where [`Buffer::reflow_all`] puts rewrapped rows: the last screenful
-/// whole, for the grid, and older rows appended to history pages as they
-/// leave it, keeping at most `max_history`.
+/// Where [`Buffer::reflow_all`] puts rewrapped rows: every row is stored in
+/// `history` (capped at `max_history + screen_rows`) using direct page-to-page
+/// copies for unwrapped history rows that fit, direct slice packing for
+/// narrow-cell wrapped lines, and a single reused scratch row for wide-cell
+/// lines; only the final screenful is unpacked at the end.
 struct Rewrap {
     cols: u16,
-    screen_rows: usize,
-    max_history: usize,
+    limit: usize,
     history: History,
-    screen: VecDeque<Row>,
-    /// Packs the rows that go to history.
+    /// Reused scratch row for wide-character rewrapping without per-row allocations.
+    scratch: Option<Row>,
+    /// Reused packed-cell buffer for direct narrow-cell line packing.
+    packed_buf: Vec<PackedCell>,
+    /// Direct-mapped style cache for the newest history page.
+    style_cache: PageStyleCache,
+    /// Packs tagged and wide-char rows that go to history.
     packer: RowPacker,
     /// Rows made so far, including those dropped past the history limit.
     total: usize,
@@ -181,10 +252,11 @@ impl Rewrap {
     fn new(cols: u16, screen_rows: usize, max_history: usize) -> Self {
         Self {
             cols,
-            screen_rows,
-            max_history,
+            limit: max_history.saturating_add(screen_rows),
             history: History::default(),
-            screen: VecDeque::with_capacity(screen_rows + 1),
+            scratch: Some(Row::new(cols)),
+            packed_buf: Vec::with_capacity(usize::from(cols)),
+            style_cache: PageStyleCache::new(),
             packer: RowPacker::new(),
             total: 0,
             lines: 0,
@@ -194,6 +266,12 @@ impl Rewrap {
             watched: VecDeque::new(),
             placed: Vec::new(),
         }
+    }
+
+    /// Whether the logical line currently being gathered holds a watched image.
+    #[inline]
+    fn current_line_has_watched_image(&self) -> bool {
+        self.watched.back().is_some_and(|w| w.0 == self.lines)
     }
 
     /// The image in `slot` has its top-left corner `offset` cells into the
@@ -234,29 +312,91 @@ impl Rewrap {
         }
     }
 
-    fn push_row(&mut self, row: Row) {
+    fn push_row(&mut self, row: &Row) {
         self.total += 1;
-        self.screen.push_back(row);
-        if self.screen.len() > self.screen_rows {
-            let Some(old) = self.screen.pop_front() else {
-                return;
-            };
-            if self.max_history > 0 {
-                if self.history.len() >= self.max_history {
-                    self.history.pop_front();
-                }
-                self.history.push_row(&old, &mut self.packer);
+        if self.limit > 0 {
+            if self.history.len() >= self.limit {
+                self.history.pop_front();
             }
+            self.history.push_row(row, &mut self.packer);
+        }
+    }
+
+    #[inline]
+    fn push_unpacked_row(
+        &mut self,
+        cells: &[Cell],
+        extras: &[(u16, &[char])],
+        wrapped: bool,
+        marks: RowMarks,
+    ) {
+        self.total += 1;
+        if self.limit > 0 {
+            if self.history.len() >= self.limit {
+                self.history.pop_front();
+            }
+            self.history.push_unpacked_cells(
+                cells,
+                extras,
+                self.cols,
+                wrapped,
+                marks,
+                &mut self.packed_buf,
+                &mut self.style_cache,
+            );
+        }
+    }
+
+    #[inline]
+    fn push_blank(&mut self, marks: RowMarks) {
+        self.total += 1;
+        if self.limit > 0 {
+            if self.history.len() >= self.limit {
+                self.history.pop_front();
+            }
+            self.history.push_blank(self.cols, marks);
+        }
+    }
+
+    #[inline]
+    fn flush_pending_empty(&mut self) {
+        for _ in 0..self.pending_empty {
+            self.push_blank(RowMarks::default());
+        }
+        self.pending_empty = 0;
+    }
+
+    /// Emit an unwrapped history row that already fits in `self.cols` directly
+    /// from its source page without unpacking or rewrapping.
+    #[inline]
+    fn push_verbatim(
+        &mut self,
+        row: HistoryRow<'_>,
+        src_page_id: usize,
+        trimmed_len: u16,
+        marks: RowMarks,
+    ) {
+        self.lines += 1;
+        if trimmed_len == 0 && marks.is_empty() {
+            self.pending_empty += 1;
+            return;
+        }
+        self.flush_pending_empty();
+        self.total += 1;
+        if self.limit > 0 {
+            if self.history.len() >= self.limit {
+                self.history.pop_front();
+            }
+            self.history
+                .push_history_row(row, src_page_id, trimmed_len, self.cols, marks);
         }
     }
 
     /// Finish a logical line: trim trailing blanks and lay it out, leaving
     /// `line` empty for the next one. Trailing empty lines without marks
     /// are held back and dropped if nothing follows them.
-    fn finish_line(&mut self, line: &mut Vec<ReflowCell>, marks: RowMarks) {
-        while line.last().is_some_and(|(c, _)| c.is_blank()) {
-            line.pop();
-        }
+    fn finish_line(&mut self, line: &mut ReflowLine, marks: RowMarks) {
+        line.trim_trailing_blanks();
         let index = self.lines;
         self.lines += 1;
         // A line holding an image's corner is content even if blank.
@@ -266,11 +406,7 @@ impl Rewrap {
             self.pending_empty += 1;
             return;
         }
-        let first_pending = index - self.pending_empty;
-        for pending in first_pending..index {
-            self.lay_out(pending, &[], RowMarks::default());
-        }
-        self.pending_empty = 0;
+        self.flush_pending_empty();
         self.lay_out(index, line, marks);
         line.clear();
     }
@@ -282,10 +418,7 @@ impl Rewrap {
     fn finish_tagged(&mut self, row: &Row) -> usize {
         let index = self.lines;
         self.lines += 1;
-        for pending in index - self.pending_empty..index {
-            self.lay_out(pending, &[], RowMarks::default());
-        }
-        self.pending_empty = 0;
+        self.flush_pending_empty();
 
         let mut new_row = row.clone();
         let cols = self.cols;
@@ -308,14 +441,14 @@ impl Rewrap {
             }
         }
         let made = self.total;
-        self.push_row(new_row);
+        self.push_row(&new_row);
         self.place_images(index, made, &[]);
         made
     }
 
     /// Wrap logical line `index` to the new width, placing the cursor if it
     /// is in this line.
-    fn lay_out(&mut self, index: usize, line: &[ReflowCell], marks: RowMarks) {
+    fn lay_out(&mut self, index: usize, line: &ReflowLine, marks: RowMarks) {
         let start = self.total;
         let mut row_ends = Vec::new();
         self.lay_out_rows(index, line, marks, &mut row_ends);
@@ -327,7 +460,7 @@ impl Rewrap {
     fn lay_out_rows(
         &mut self,
         index: usize,
-        line: &[ReflowCell],
+        line: &ReflowLine,
         marks: RowMarks,
         row_ends: &mut Vec<usize>,
     ) {
@@ -344,20 +477,59 @@ impl Rewrap {
             if cursor_col.is_some() {
                 self.cursor_at = Some((self.total, 0));
             }
-            let mut row = Row::new(new_cols);
-            row.set_marks(marks);
-            self.push_row(row);
+            self.push_blank(marks);
             return;
         }
 
+        if !line.has_wide {
+            let step = usize::from(new_cols);
+            let mut pos = 0;
+            let mut row_extras: Vec<(u16, &[char])> = Vec::new();
+            let mut extra_cursor = 0usize;
+            while pos < line.len() {
+                let end = (pos + step).min(line.len());
+                if let Some(cursor_col) = cursor_col {
+                    if self.cursor_at.is_none() && cursor_col >= pos && cursor_col < end {
+                        self.cursor_at = Some((self.total, cursor_col - pos));
+                    }
+                }
+                let wrapped = end < line.len();
+                let row_marks = if pos == 0 { marks } else { RowMarks::default() };
+                if holds_image {
+                    row_ends.push(end);
+                }
+                row_extras.clear();
+                while let Some((idx, chars)) = line.extras.get(extra_cursor) {
+                    if *idx >= end {
+                        break;
+                    }
+                    if *idx >= pos {
+                        row_extras.push(((*idx - pos) as u16, chars.as_slice()));
+                    }
+                    extra_cursor += 1;
+                }
+                self.push_unpacked_row(&line.cells[pos..end], &row_extras, wrapped, row_marks);
+                pos = end;
+            }
+            if let Some(cursor_col) = cursor_col {
+                if self.cursor_at.is_none() {
+                    let col = cursor_col
+                        .saturating_sub(line.len().saturating_sub(line.len() % new_cols as usize));
+                    self.cursor_at = Some((self.total.saturating_sub(1), col));
+                }
+            }
+            return;
+        }
+
+        let mut new_row = self.scratch.take().unwrap_or_else(|| Row::new(new_cols));
         let mut pos = 0;
         while pos < line.len() {
             let row_start = pos;
-            let mut new_row = Row::new(new_cols);
+            new_row.reset_blank();
             let mut col = 0u16;
 
             while col < new_cols && pos < line.len() {
-                let (cell, extra) = &line[pos];
+                let cell = &line.cells[pos];
 
                 // Skip spacer cells from old layout — regenerated when placing wide chars
                 if cell.is_wide_spacer() {
@@ -367,7 +539,7 @@ impl Rewrap {
 
                 let span: u16 = if cell.is_wide() {
                     let mut s = 1usize;
-                    while pos + s < line.len() && line[pos + s].0.is_wide_spacer() {
+                    while pos + s < line.len() && line.cells[pos + s].is_wide_spacer() {
                         s += 1;
                     }
                     (s as u16).max(2)
@@ -397,7 +569,7 @@ impl Rewrap {
                 if let Some(dest) = new_row.get_mut(col) {
                     *dest = *cell;
                 }
-                if let Some(extra) = extra {
+                if let Some(extra) = line.extra_at(pos) {
                     new_row.set_grapheme_extra(col, extra);
                 }
                 col += 1;
@@ -408,7 +580,7 @@ impl Rewrap {
                 if span > 1 {
                     for offset in 1..usize::from(span) {
                         if let Some(spacer) = new_row.get_mut(col) {
-                            if let Some((orig, _)) = line.get(base_pos + offset) {
+                            if let Some(orig) = line.cells.get(base_pos + offset) {
                                 if orig.is_wide_spacer() {
                                     *spacer = *orig;
                                     spacer.unset_flag(CellFlags::HAS_COMBINING);
@@ -439,8 +611,9 @@ impl Rewrap {
             if holds_image {
                 row_ends.push(pos);
             }
-            self.push_row(new_row);
+            self.push_row(&new_row);
         }
+        self.scratch = Some(new_row);
 
         // Cursor at exact end of logical line
         if let Some(cursor_col) = cursor_col {
@@ -1454,7 +1627,7 @@ impl Buffer {
         // Each cell carries the extra codepoints of its grapheme cluster so
         // reflow keeps them. Shell marks of a logical line, gathered from
         // its rows, go on the first row of its new layout (ADR 0019).
-        let mut current_line: Vec<ReflowCell> = Vec::new();
+        let mut current_line = ReflowLine::default();
         let mut current_marks = RowMarks::default();
 
         // A row a live anchor reserved ends the logical line before it and
@@ -1463,23 +1636,21 @@ impl Buffer {
         // row must finish first even if it has no cells.
         let mut runs = AnchorRuns::new(&self.anchors);
         let mut open = false;
-        let finish_open = |out: &mut Rewrap,
-                           line: &mut Vec<ReflowCell>,
-                           marks: &mut RowMarks,
-                           open: &mut bool| {
-            if std::mem::take(open) {
-                out.finish_line(line, std::mem::take(marks));
-            }
-        };
+        let finish_open =
+            |out: &mut Rewrap, line: &mut ReflowLine, marks: &mut RowMarks, open: &mut bool| {
+                if std::mem::take(open) {
+                    out.finish_line(line, std::mem::take(marks));
+                }
+            };
 
         let history_rows = self.history.len();
-        std::mem::take(&mut self.history).drain(|row| {
-            let row = RowView::history(row);
+        std::mem::take(&mut self.history).drain_pages(|page_id, hrow| {
             let this_row = old_index;
             old_index += 1;
-            if runs.keep(row.anchor()) {
+            if runs.keep(hrow.anchor()) {
                 finish_open(&mut out, &mut current_line, &mut current_marks, &mut open);
                 images.visit_row(this_row, &mut out, 0);
+                let row = RowView::history(hrow);
                 let made = out.finish_tagged(&row.to_row());
                 if row.anchor().is_first() {
                     runs.placed(row.anchor().tag(), made);
@@ -1488,9 +1659,24 @@ impl Buffer {
             }
             // Laid out as text from its cells, so a stale tag goes with it.
             images.visit_row(this_row, &mut out, current_line.len());
-            push_reflow_cells(&mut current_line, &row);
-            current_marks = current_marks.or(row.marks());
-            open = row.is_wrapped();
+            if !open
+                && !hrow.is_wrapped()
+                && new_dims.cols > 0
+                && !out.current_line_has_watched_image()
+            {
+                if let Some(trimmed_len) = hrow.verbatim_len(new_dims.cols) {
+                    out.push_verbatim(
+                        hrow,
+                        page_id,
+                        trimmed_len,
+                        std::mem::take(&mut current_marks).or(hrow.marks()),
+                    );
+                    return;
+                }
+            }
+            current_line.push_history_row(hrow);
+            current_marks = current_marks.or(hrow.marks());
+            open = hrow.is_wrapped();
             if !open {
                 out.finish_line(&mut current_line, std::mem::take(&mut current_marks));
             }
@@ -1537,7 +1723,7 @@ impl Buffer {
                 out.set_cursor(current_line.len() + old_cursor_col);
             }
             images.visit_row(history_rows + idx, &mut out, current_line.len());
-            push_reflow_cells(&mut current_line, &RowView::from(row));
+            current_line.push_owned_row(row);
             current_marks = current_marks.or(row.marks());
             open = row.is_wrapped();
             if !open {
@@ -1549,18 +1735,27 @@ impl Buffer {
         }
 
         let Rewrap {
-            history,
-            screen,
+            mut history,
             total,
             cursor_at,
             placed,
             ..
         } = out;
+        let on_screen = history.len().min(new_rows);
+        let hist_keep = history.len() - on_screen;
+        let mut rows = Vec::with_capacity(new_rows);
+        for index in hist_keep..history.len() {
+            let mut row = Row::new(new_dims.cols);
+            if let Some(hrow) = history.row(index) {
+                hrow.copy_into(&mut row);
+            }
+            rows.push(row);
+        }
+        history.truncate(hist_keep);
         // Rows made but dropped past the history limit.
-        let dropped = total - history.len() - screen.len();
+        let dropped = total - history.len() - on_screen;
         self.evicted += dropped;
         self.history = history;
-        let mut rows: Vec<Row> = screen.into();
         while rows.len() < new_rows {
             rows.push(Row::new(new_dims.cols));
         }

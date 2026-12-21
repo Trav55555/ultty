@@ -326,6 +326,183 @@ impl Page {
         }
     }
 
+    /// Pack `cells` directly into this page, interning non-inline styles
+    /// through `style_cache`. Returns the row's head.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn append_unpacked_cells(
+        &mut self,
+        cells: &[Cell],
+        extras: &[(u16, &[char])],
+        width: u16,
+        wrapped: bool,
+        marks: RowMarks,
+        buf: &mut Vec<PackedCell>,
+        style_cache: &mut PageStyleCache,
+    ) -> Head {
+        buf.clear();
+        let mut last_style = Style::default();
+        let mut last_key = StyleKey::DEFAULT;
+        for cell in cells {
+            let style = Style::of(cell);
+            if style != last_style {
+                last_style = style;
+                last_key = match StyleKey::inline(&style) {
+                    Some(key) => key,
+                    None => style_cache.intern(&mut self.styles, style),
+                };
+            }
+            buf.push(PackedCell::new(cell.char(), last_key).with_structure(cell.flags()));
+        }
+        let packed = &buf[..used_len(buf)];
+        let mut head = Head {
+            aux: 0,
+            offset: 0,
+            len: packed.len() as u16,
+            width,
+            flags: if wrapped { Head::WRAPPED } else { 0 },
+            marks,
+            anchor: AnchorTag::NONE,
+        };
+        if packed.is_empty() {
+            return head;
+        }
+        let summary = Summary::of(packed);
+        let key = packed[0].key();
+        if summary.one_key && summary.ascii {
+            head.offset = self.ascii.len() as u32;
+            self.ascii
+                .extend(packed.iter().map(|cell| cell.ascii_byte()));
+            head.aux = key.bits();
+        } else if summary.one_key && !summary.graphemes {
+            head.flags |= Head::CHARS;
+            head.offset = self.chars.len() as u32;
+            self.chars.extend(packed.iter().map(|cell| cell.low_bits()));
+            head.aux = key.bits();
+        } else {
+            head.flags |= Head::CELLS;
+            head.offset = self.cells.len() as u32;
+            self.cells.extend_from_slice(packed);
+            let first = self.extras.len();
+            let mut count = 0;
+            if summary.graphemes && !extras.is_empty() {
+                for &(col, extra) in extras {
+                    if let Some(cell) = packed.get(usize::from(col)) {
+                        if !cell.has_grapheme() {
+                            continue;
+                        }
+                        let extra = &extra[..extra.len().min(usize::from(u8::MAX))];
+                        if !extra.is_empty() {
+                            self.extras.push(Extra {
+                                col,
+                                len: extra.len() as u8,
+                                start: self.extra_chars.len() as u32,
+                            });
+                            self.extra_chars.extend_from_slice(extra);
+                            count += 1;
+                        }
+                    }
+                }
+            }
+            head.aux = extras_aux(first, count);
+        }
+        head
+    }
+
+    /// Copy an unwrapped, already-trimmed history row directly into this page,
+    /// remapping non-inline style keys from `row`'s source page through `map`.
+    #[inline]
+    fn append_history_row(
+        &mut self,
+        row: HistoryRow<'_>,
+        trimmed_len: u16,
+        width: u16,
+        marks: RowMarks,
+        map: &mut impl FnMut(&mut Vec<Style>, &[Style], StyleKey) -> StyleKey,
+    ) -> Head {
+        if trimmed_len == 0 {
+            return Head {
+                aux: 0,
+                offset: 0,
+                len: 0,
+                width,
+                flags: 0,
+                marks,
+                anchor: AnchorTag::NONE,
+            };
+        }
+        let start = row.head.offset as usize;
+        let len = usize::from(trimmed_len);
+        let src_styles = &row.page.styles;
+        match row.head.form() {
+            Form::Ascii => {
+                let offset = self.ascii.len() as u32;
+                self.ascii
+                    .extend_from_slice(&row.page.ascii[start..start + len]);
+                let key = map(&mut self.styles, src_styles, row.head.key());
+                Head {
+                    aux: key.bits(),
+                    offset,
+                    len: trimmed_len,
+                    width,
+                    flags: 0,
+                    marks,
+                    anchor: AnchorTag::NONE,
+                }
+            }
+            Form::Chars => {
+                let offset = self.chars.len() as u32;
+                self.chars
+                    .extend_from_slice(&row.page.chars[start..start + len]);
+                let key = map(&mut self.styles, src_styles, row.head.key());
+                Head {
+                    aux: key.bits(),
+                    offset,
+                    len: trimmed_len,
+                    width,
+                    flags: Head::CHARS,
+                    marks,
+                    anchor: AnchorTag::NONE,
+                }
+            }
+            Form::Cells => {
+                let dst_start = self.cells.len();
+                self.cells
+                    .extend_from_slice(&row.page.cells[start..start + len]);
+                let (mut last, mut mapped) = (StyleKey::DEFAULT, StyleKey::DEFAULT);
+                for cell in &mut self.cells[dst_start..] {
+                    let key = cell.key();
+                    if key != last {
+                        last = key;
+                        mapped = map(&mut self.styles, src_styles, key);
+                    }
+                    *cell = cell.with_key(mapped);
+                }
+                let first = self.extras.len();
+                let src_extras = row.extras();
+                for extra in src_extras {
+                    let from = extra.start as usize;
+                    self.extras.push(Extra {
+                        start: self.extra_chars.len() as u32,
+                        ..*extra
+                    });
+                    self.extra_chars.extend_from_slice(
+                        &row.page.extra_chars[from..from + usize::from(extra.len)],
+                    );
+                }
+                Head {
+                    aux: extras_aux(first, src_extras.len()),
+                    offset: dst_start as u32,
+                    len: trimmed_len,
+                    width,
+                    flags: Head::CELLS,
+                    marks,
+                    anchor: AnchorTag::NONE,
+                }
+            }
+        }
+    }
+
     /// The payload bytes `head` points at.
     fn payload_bytes(&self, head: &Head) -> usize {
         let len = usize::from(head.len);
@@ -743,6 +920,126 @@ impl<'a> HistoryRow<'a> {
         ));
     }
 
+    /// Append all cells (and any grapheme extras) of this row into `cells` and
+    /// `extras`, dispatching on the row's form once instead of per cell.
+    /// Returns whether any pushed cell is a wide char or wide spacer.
+    pub(super) fn push_cells(
+        self,
+        cells: &mut Vec<Cell>,
+        extras: &mut Vec<(usize, Vec<char>)>,
+        include_trailing_blanks: bool,
+    ) -> bool {
+        let base = cells.len();
+        let start = self.head.offset as usize;
+        let len = usize::from(self.head.len);
+        let mut has_wide = false;
+        match self.head.form() {
+            Form::Ascii => {
+                let style = self.style;
+                cells.extend(
+                    self.page.ascii[start..start + len]
+                        .iter()
+                        .map(|&b| style.cell(char::from(b), CellFlags::NONE)),
+                );
+            }
+            Form::Chars => {
+                let style = self.style;
+                cells.reserve(len);
+                for &bits in &self.page.chars[start..start + len] {
+                    let cell = PackedCell::from_low_bits(bits, StyleKey::DEFAULT);
+                    has_wide |= cell.is_wide_part();
+                    cells.push(style.cell(cell.char(), cell.structural_flags()));
+                }
+            }
+            Form::Cells => {
+                cells.reserve(len);
+                let styles = &self.page.styles;
+                let mut last_key = StyleKey::DEFAULT;
+                let mut last_style = Style::default();
+                for &cell in &self.page.cells[start..start + len] {
+                    has_wide |= cell.is_wide_part();
+                    let key = cell.key();
+                    if key != last_key {
+                        last_key = key;
+                        last_style = key.style_in(styles);
+                    }
+                    cells.push(last_style.cell(cell.char(), cell.structural_flags()));
+                }
+                for extra in self.extras() {
+                    extras.push((
+                        base + usize::from(extra.col),
+                        self.extra_chars(extra).to_vec(),
+                    ));
+                }
+            }
+        }
+        if include_trailing_blanks && self.head.width > self.head.len {
+            cells.extend(std::iter::repeat_n(
+                Cell::default(),
+                usize::from(self.head.width - self.head.len),
+            ));
+        }
+        has_wide
+    }
+
+    /// Trimmed length when this unwrapped row fits in `new_cols` with no wide
+    /// cells or spacers, so reflow can copy it verbatim without unpacking.
+    #[inline]
+    pub(super) fn verbatim_len(self, new_cols: u16) -> Option<u16> {
+        let start = self.head.offset as usize;
+        let len = usize::from(self.head.len);
+        let limit = usize::from(new_cols);
+        match self.head.form() {
+            Form::Ascii => {
+                let mut bytes = &self.page.ascii[start..start + len];
+                if self.style.is_blank_style() {
+                    while let [rest @ .., b' '] = bytes {
+                        bytes = rest;
+                    }
+                }
+                (bytes.len() <= limit).then_some(bytes.len() as u16)
+            }
+            Form::Chars => {
+                let mut chars = &self.page.chars[start..start + len];
+                if self.style.is_blank_style() {
+                    while let [rest @ .., 0x20] = chars {
+                        chars = rest;
+                    }
+                }
+                if chars.len() > limit {
+                    return None;
+                }
+                if chars
+                    .iter()
+                    .any(|&bits| PackedCell::from_low_bits(bits, StyleKey::DEFAULT).is_wide_part())
+                {
+                    return None;
+                }
+                Some(chars.len() as u16)
+            }
+            Form::Cells => {
+                let mut cells = &self.page.cells[start..start + len];
+                while let Some(&last) = cells.last() {
+                    if last.codepoint() == 0x20
+                        && !last.has_structure()
+                        && last.key().style_in(&self.page.styles).is_blank_style()
+                    {
+                        cells = &cells[..cells.len() - 1];
+                    } else {
+                        break;
+                    }
+                }
+                if cells.len() > limit {
+                    return None;
+                }
+                if cells.iter().any(|cell| cell.is_wide_part()) {
+                    return None;
+                }
+                Some(cells.len() as u16)
+            }
+        }
+    }
+
     /// Make `dst` a copy of the row, reusing `dst`'s allocations.
     pub(super) fn copy_into(self, dst: &mut Row) {
         dst.assign(
@@ -779,6 +1076,8 @@ pub(super) struct History {
     /// table and numbering in `remap_stamp`.
     remap: Vec<u32>,
     remap_stamp: Option<(u64, u64)>,
+    /// Monotonic generation bumped whenever a new newest page starts.
+    newest_page_gen: u64,
     /// Rows per page in tests, which can make pages tiny
     /// (`test_support::page_rows`) so short streams cross page boundaries.
     #[cfg(test)]
@@ -814,6 +1113,7 @@ impl Default for History {
             spare: None,
             remap: Vec::new(),
             remap_stamp: None,
+            newest_page_gen: 0,
             #[cfg(test)]
             page_rows: test_support::forced_page_rows().unwrap_or(PAGE_ROWS),
         }
@@ -941,23 +1241,32 @@ impl History {
         }
     }
 
+    #[inline]
+    fn newest_page(&mut self) -> &mut Page {
+        let page_rows = self.page_rows();
+        let need_new = !self
+            .pages
+            .back()
+            .is_some_and(|page| page.heads.len() < page_rows);
+        if need_new {
+            self.remap_stamp = None;
+            self.newest_page_gen = self.newest_page_gen.wrapping_add(1);
+            start_page(&mut self.pages, &mut self.spare)
+        } else {
+            self.pages.back_mut().expect("checked non-empty")
+        }
+    }
+
     /// Append screen row `row`, whose style keys are ids of `screen`.
     #[inline]
     pub(super) fn push(&mut self, row: ScreenRow<'_>, screen: &StyleTable) {
         let stamp = screen.stamp();
-        let page_rows = self.page_rows();
-        let page = match self.pages.back_mut() {
-            Some(page) if page.heads.len() < page_rows => page,
-            _ => {
-                // The remap is for the newest page.
-                self.remap_stamp = None;
-                start_page(&mut self.pages, &mut self.spare)
-            }
-        };
+        let _ = self.newest_page();
         if self.remap_stamp != Some(stamp) {
             self.remap.clear();
             self.remap_stamp = Some(stamp);
         }
+        let page = self.pages.back_mut().expect("newest_page ensured a page");
         let remap = &mut self.remap;
         let head = page.append(row, &mut |styles, key| remapped(remap, styles, screen, key));
         page.heads.push(head);
@@ -968,6 +1277,92 @@ impl History {
     pub(super) fn push_row(&mut self, row: &Row, packer: &mut RowPacker) {
         let (packed, styles) = packer.pack(row);
         self.push(packed, styles);
+    }
+
+    /// Append unpacked `cells` directly into the newest page without building
+    /// an intermediate [`Row`] or [`ScreenPage`].
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn push_unpacked_cells(
+        &mut self,
+        cells: &[Cell],
+        extras: &[(u16, &[char])],
+        width: u16,
+        wrapped: bool,
+        marks: RowMarks,
+        buf: &mut Vec<PackedCell>,
+        style_cache: &mut PageStyleCache,
+    ) {
+        let _ = self.newest_page();
+        if style_cache.page_gen != self.newest_page_gen {
+            style_cache.clear(self.newest_page_gen);
+        }
+        let page = self.pages.back_mut().expect("newest_page ensured a page");
+        let head =
+            page.append_unpacked_cells(cells, extras, width, wrapped, marks, buf, style_cache);
+        page.heads.push(head);
+        self.len += 1;
+    }
+
+    /// Append a blank row of `width` cells with `marks` directly.
+    #[inline]
+    pub(super) fn push_blank(&mut self, width: u16, marks: RowMarks) {
+        let page = self.newest_page();
+        page.heads.push(Head {
+            aux: 0,
+            offset: 0,
+            len: 0,
+            width,
+            flags: 0,
+            marks,
+            anchor: AnchorTag::NONE,
+        });
+        self.len += 1;
+    }
+
+    /// Append an unwrapped history row directly from another page without
+    /// unpacking to [`Row`]. `src_page_id` uniquely identifies `row`'s page
+    /// within the drain so non-inline style ids remap in O(1).
+    #[inline]
+    pub(super) fn push_history_row(
+        &mut self,
+        row: HistoryRow<'_>,
+        src_page_id: usize,
+        trimmed_len: u16,
+        width: u16,
+        marks: RowMarks,
+    ) {
+        let _ = self.newest_page();
+        let stamp = (u64::MAX, src_page_id as u64);
+        if self.remap_stamp != Some(stamp) {
+            self.remap.clear();
+            self.remap_stamp = Some(stamp);
+        }
+        let page = self.pages.back_mut().expect("newest_page ensured a page");
+        let remap = &mut self.remap;
+        let head = page.append_history_row(
+            row,
+            trimmed_len,
+            width,
+            marks,
+            &mut |styles, src_styles, key| match key.table_id() {
+                None | Some(0) => key,
+                Some(id) => match remap.get(id) {
+                    Some(&mapped) if mapped != 0 => StyleKey::from_id(mapped),
+                    _ => {
+                        let mapped = styles.len() as u32;
+                        styles.push(src_styles[id]);
+                        if remap.len() <= id {
+                            remap.resize(id + 1, 0);
+                        }
+                        remap[id] = mapped;
+                        StyleKey::from_id(mapped)
+                    }
+                },
+            },
+        );
+        page.heads.push(head);
+        self.len += 1;
     }
 
     fn recycle(&mut self, mut page: Page) {
@@ -1033,6 +1428,7 @@ impl History {
                 self.front = 0;
             }
             self.remap_stamp = None;
+            self.newest_page_gen = self.newest_page_gen.wrapping_add(1);
         }
     }
 
@@ -1055,6 +1451,7 @@ impl History {
         self.front = 0;
         self.len = 0;
         self.remap_stamp = None;
+        self.newest_page_gen = self.newest_page_gen.wrapping_add(1);
     }
 
     /// Make row `index` hold `row` (packed with `packer`), keeping its place.
@@ -1067,15 +1464,17 @@ impl History {
         self.pages[page].rewrite(at, packed, styles);
     }
 
-    /// Hand every row to `f`, oldest first, freeing each page once its
-    /// rows are done.
-    pub(super) fn drain(mut self, mut f: impl FnMut(HistoryRow<'_>)) {
+    /// Hand every row to `f` along with a monotonic source page id, oldest
+    /// first, freeing each page once its rows are done.
+    pub(super) fn drain_pages(mut self, mut f: impl FnMut(usize, HistoryRow<'_>)) {
         let mut front = self.front;
+        let mut page_id = 0usize;
         while let Some(page) = self.pages.pop_front() {
             for index in front..page.heads.len() {
-                f(page.row(index));
+                f(page_id, page.row(index));
             }
             front = 0;
+            page_id += 1;
         }
     }
 
@@ -1133,6 +1532,42 @@ impl History {
             }
         }
         Ok(())
+    }
+}
+
+/// Direct-mapped cache of non-inline styles interned into the newest history
+/// page during reflow, avoiding linear scans of `Page::styles`.
+pub(super) struct PageStyleCache {
+    entries: [(Style, u32); 64],
+    page_gen: u64,
+}
+
+impl PageStyleCache {
+    pub(super) fn new() -> Self {
+        Self {
+            entries: [(Style::default(), 0); 64],
+            page_gen: u64::MAX,
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self, page_gen: u64) {
+        self.entries = [(Style::default(), 0); 64];
+        self.page_gen = page_gen;
+    }
+
+    #[inline]
+    fn intern(&mut self, styles: &mut Vec<Style>, style: Style) -> StyleKey {
+        let slot = style.slot() & 63;
+        let (cached, id) = &mut self.entries[slot];
+        if *id != 0 && *cached == style {
+            return StyleKey::from_id(*id);
+        }
+        let new_id = styles.len() as u32;
+        styles.push(style);
+        *cached = style;
+        *id = new_id;
+        StyleKey::from_id(new_id)
     }
 }
 
@@ -1533,7 +1968,7 @@ mod tests {
         history.drop_front(dropped);
         history.check_integrity(0, 16).unwrap();
         let mut seen = Vec::new();
-        history.clone().drain(|row| {
+        history.clone().drain_pages(|_, row| {
             let mut text = String::new();
             row.push_text(&mut text);
             seen.push(text.trim().to_string());

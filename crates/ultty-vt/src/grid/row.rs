@@ -351,6 +351,18 @@ impl Row {
         self.flags.set(RowFlags::DIRTY, true);
     }
 
+    /// Reset every used cell to default and clear row metadata while keeping
+    /// the cell buffer allocation.
+    pub(super) fn reset_blank(&mut self) {
+        let used = usize::from(self.used).min(self.cells.len());
+        self.cells[..used].fill(Cell::default());
+        self.graphemes.clear();
+        self.used = 0;
+        self.marks = RowMarks::default();
+        self.anchor = AnchorTag::NONE;
+        self.flags = RowFlags(RowFlags::DIRTY);
+    }
+
     /// Make this row hold `cells`, the grapheme `extras` (by column) and the
     /// given wrap, marks and anchor, reusing its allocations.
     pub(super) fn assign<'e>(
@@ -381,6 +393,18 @@ impl Row {
     /// The cells, as a slice.
     pub(super) fn cells_slice(&self) -> &[Cell] {
         &self.cells
+    }
+
+    /// Upper bound on columns that may hold a non-default cell.
+    #[inline]
+    pub(super) fn used_cols(&self) -> u16 {
+        self.used
+    }
+
+    /// Whether the row holds any multi-codepoint grapheme cluster extras.
+    #[inline]
+    pub(super) fn has_graphemes(&self) -> bool {
+        !self.graphemes.entries().is_empty()
     }
 
     /// Whether `other` shows the same: the same width, cells and grapheme
