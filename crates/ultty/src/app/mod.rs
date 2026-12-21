@@ -141,9 +141,6 @@ const SYNC_UPDATE_TIMEOUT: Duration = Duration::from_millis(200);
 /// deadline) wakes it.
 const MAINTENANCE_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
-/// Faster PTY polling while a frame is dirty but not ready to render.
-const PTY_CATCHUP_POLL_INTERVAL: Duration = Duration::from_millis(1);
-
 /// Duration to keep tab widths stable after a tab close.
 const TAB_CLOSE_WIDTH_FREEZE_DURATION: Duration = Duration::from_secs(3);
 
@@ -343,6 +340,11 @@ struct WindowState {
     url_row_buf: Vec<String>,
     url_hyperlink_grid: Vec<Vec<u32>>,
     url_hyperlink_map: std::collections::HashMap<u32, String>,
+    url_cache_key: Option<(TerminalId, u64, usize)>,
+    last_cursor: Option<CursorIcon>,
+    square_corners: bool,
+    corner_radius_dirty: bool,
+    cached_git_branch: Option<(String, Option<String>, Instant)>,
     scroll_pixel_accum: f64,
     scroll_line_accum: f64,
     scale_factor: f32,
@@ -692,6 +694,11 @@ impl WindowState {
             url_row_buf: Vec::new(),
             url_hyperlink_grid: Vec::new(),
             url_hyperlink_map: std::collections::HashMap::new(),
+            url_cache_key: None,
+            last_cursor: None,
+            square_corners: false,
+            corner_radius_dirty: true,
+            cached_git_branch: None,
             scroll_pixel_accum: 0.0,
             scroll_line_accum: 0.0,
             scale_factor,
@@ -2330,10 +2337,72 @@ impl WindowCtx<'_> {
             .as_deref()
             .map(|dir| ultty::tabs::display_path(dir, home.as_deref()))
             .unwrap_or_default();
-        self.win.tab_bar.title_branch = cwd
-            .as_deref()
-            .and_then(|dir| ultty::tabs::git_branch(std::path::Path::new(dir)));
+        let now = Instant::now();
+        self.win.tab_bar.title_branch = match cwd.as_deref() {
+            Some(dir) => {
+                let fresh = self.win.cached_git_branch.as_ref().and_then(
+                    |(cached_dir, branch, checked_at)| {
+                        (cached_dir == dir
+                            && now.duration_since(*checked_at) < TAB_TITLE_REFRESH_INTERVAL)
+                            .then(|| branch.clone())
+                    },
+                );
+                match fresh {
+                    Some(branch) => branch,
+                    None => {
+                        let branch = ultty::tabs::git_branch(std::path::Path::new(dir));
+                        self.win.cached_git_branch = Some((dir.to_string(), branch.clone(), now));
+                        branch
+                    }
+                }
+            }
+            None => {
+                self.win.cached_git_branch = None;
+                None
+            }
+        };
         self.update_min_window_size();
+    }
+
+    pub(super) fn update_tab_bar_layout(&mut self) {
+        let total_width = self.win.renderer.surface_size().0 as f32;
+        let active_tab_id = self
+            .app
+            .runtime
+            .manager
+            .window_active_tab(self.win.key)
+            .map(|t| t.id)
+            .unwrap_or_else(|| TabId::new(0));
+        let tab_width_override = self.active_tab_width_freeze().map(|freeze| freeze.width);
+        let window_tabs = self.app.runtime.manager.window_tabs(self.win.key);
+        let existing_titles: Vec<String> = self
+            .win
+            .tab_bar
+            .tabs
+            .iter()
+            .map(|t| t.title.clone())
+            .collect();
+        self.win.tab_bar.update_with_tab_refs_and_width_override(
+            &window_tabs,
+            &existing_titles,
+            active_tab_id,
+            total_width,
+            tab_width_override,
+        );
+        self.update_tab_statuses();
+        self.update_min_window_size();
+
+        let new_height = self.win.tab_bar.content_top();
+        let old_height = self.win.renderer.tab_bar_height();
+        if (new_height - old_height).abs() > 0.1 {
+            self.win.renderer.set_tab_bar_height(new_height);
+            self.relayout_terminals();
+        }
+    }
+
+    pub(super) fn update_tab_bar_statuses(&mut self) {
+        self.update_tab_statuses();
+        self.win.needs_redraw = true;
     }
 
     fn update_min_window_size(&mut self) {
@@ -2656,16 +2725,18 @@ impl WindowCtx<'_> {
         }
     }
 
+    fn set_cursor_if_changed(&mut self, cursor: CursorIcon) {
+        if self.win.last_cursor != Some(cursor) {
+            self.win.last_cursor = Some(cursor);
+            self.win.window.set_cursor(cursor);
+        }
+    }
+
     pub(super) fn resize_direction_at(&self, x: f32, y: f32) -> Option<ResizeDirection> {
-        let size = self.win.window.inner_size();
-        let monitor_size = self
-            .win
-            .window
-            .current_monitor()
-            .map(|monitor| monitor.size());
-        if window_should_use_square_corners(size, monitor_size, self.win.window.is_maximized()) {
+        if self.win.square_corners {
             return None;
         }
+        let size = self.win.window.inner_size();
         let (cell_width, _) = self.win.renderer.cell_dimensions();
         resize_direction_at_window_edge(
             x,
@@ -2691,27 +2762,28 @@ impl WindowCtx<'_> {
             ResizeDirection::West | ResizeDirection::East => CursorIcon::EwResize,
             ResizeDirection::North | ResizeDirection::South => CursorIcon::NsResize,
         };
-        self.win.window.set_cursor(cursor);
+        self.set_cursor_if_changed(cursor);
         true
     }
 
     pub(super) fn update_cursor_for_url(&mut self) {
         if self.win.tab_bar.visible && (self.win.mouse_pos.y as f32) < self.win.tab_bar.height() {
-            self.win.window.set_cursor(CursorIcon::Default);
+            self.set_cursor_if_changed(CursorIcon::Default);
             return;
         }
 
         if !self.win.url_detector.is_enabled() || !self.win.modifiers.control_key() {
-            self.win.window.set_cursor(CursorIcon::Default);
+            self.set_cursor_if_changed(CursorIcon::Default);
             return;
         }
 
+        self.update_url_detection();
         let adjusted_y = self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64;
         let (col, row) = self.pixel_to_cell(self.win.mouse_pos.x, adjusted_y);
         if self.win.url_detector.has_url_at(col, row) {
-            self.win.window.set_cursor(CursorIcon::Pointer);
+            self.set_cursor_if_changed(CursorIcon::Pointer);
         } else {
-            self.win.window.set_cursor(CursorIcon::Default);
+            self.set_cursor_if_changed(CursorIcon::Default);
         }
     }
 
@@ -2719,10 +2791,6 @@ impl WindowCtx<'_> {
         if !self.win.url_detector.is_enabled() {
             return;
         }
-
-        self.win.url_row_buf.clear();
-        self.win.url_hyperlink_grid.clear();
-        self.win.url_hyperlink_map.clear();
 
         let Some(focused) = self
             .app
@@ -2732,58 +2800,77 @@ impl WindowCtx<'_> {
         else {
             return;
         };
-        let terminal = focused.event_loop.terminal();
-        let dims = terminal.dimensions();
+        let focused_id = focused.id;
+        let generation = focused.event_loop.snapshot_generation();
 
-        self.win.url_row_buf.reserve(dims.rows as usize);
-        for row in 0..dims.rows {
-            self.win.url_row_buf.push(
-                terminal
-                    .buffer()
-                    .visible_row(row)
-                    .map(|r| r.text_trimmed())
-                    .unwrap_or_default(),
-            );
-        }
+        let (dims, has_hyperlinks) = {
+            let terminal = focused.event_loop.terminal();
+            let scroll_offset = terminal.buffer().scroll_offset();
+            let cache_key = (focused_id, generation, scroll_offset);
+            if self.win.url_cache_key == Some(cache_key) {
+                return;
+            }
+            self.win.url_cache_key = Some(cache_key);
 
-        self.win.url_hyperlink_grid.reserve(dims.rows as usize);
-        for row in 0..dims.rows {
-            let mut row_links = Vec::with_capacity(dims.cols as usize);
-            for col in 0..dims.cols {
-                row_links.push(
+            let dims = terminal.dimensions();
+            self.win.url_row_buf.clear();
+            self.win.url_row_buf.reserve(dims.rows as usize);
+            for row in 0..dims.rows {
+                self.win.url_row_buf.push(
                     terminal
                         .buffer()
-                        .grid()
-                        .cell(col, row)
-                        .map(|c| c.hyperlink_id())
-                        .unwrap_or(0),
+                        .visible_row(row)
+                        .map(|r| r.text_trimmed())
+                        .unwrap_or_default(),
                 );
             }
-            self.win.url_hyperlink_grid.push(row_links);
+
+            let hyperlinks = terminal.all_hyperlinks();
+            let has_hyperlinks = !hyperlinks.is_empty();
+            self.win.url_hyperlink_grid.clear();
+            self.win.url_hyperlink_map.clear();
+            if has_hyperlinks {
+                self.win.url_hyperlink_grid.reserve(dims.rows as usize);
+                for row in 0..dims.rows {
+                    let mut row_links = Vec::with_capacity(dims.cols as usize);
+                    for col in 0..dims.cols {
+                        row_links.push(
+                            terminal
+                                .buffer()
+                                .grid()
+                                .cell(col, row)
+                                .map(|c| c.hyperlink_id())
+                                .unwrap_or(0),
+                        );
+                    }
+                    self.win.url_hyperlink_grid.push(row_links);
+                }
+                for (k, v) in hyperlinks.iter() {
+                    self.win.url_hyperlink_map.insert(*k, v.clone());
+                }
+            }
+            (dims, has_hyperlinks)
+        };
+
+        self.win.url_detector.detect_rows(&self.win.url_row_buf);
+
+        if has_hyperlinks {
+            let grid = &self.win.url_hyperlink_grid;
+            let map = &self.win.url_hyperlink_map;
+            self.win.url_detector.detect_hyperlinks(
+                dims.rows,
+                dims.cols,
+                |row, col| {
+                    grid.get(row as usize)
+                        .and_then(|r| r.get(col as usize))
+                        .copied()
+                        .unwrap_or(0)
+                },
+                |id| map.get(&id).cloned(),
+            );
+        } else {
+            self.win.url_detector.clear_hyperlinks();
         }
-
-        for (k, v) in terminal.all_hyperlinks().iter() {
-            self.win.url_hyperlink_map.insert(*k, v.clone());
-        }
-
-        let rows = &self.win.url_row_buf;
-        self.win.url_detector.detect(rows.len() as u16, |row| {
-            rows.get(row as usize).cloned().unwrap_or_default()
-        });
-
-        let grid = &self.win.url_hyperlink_grid;
-        let map = &self.win.url_hyperlink_map;
-        self.win.url_detector.detect_hyperlinks(
-            dims.rows,
-            dims.cols,
-            |row, col| {
-                grid.get(row as usize)
-                    .and_then(|r| r.get(col as usize))
-                    .copied()
-                    .unwrap_or(0)
-            },
-            |id| map.get(&id).cloned(),
-        );
     }
 
     pub(super) fn handle_column_resize_requests(&mut self) {
@@ -2860,9 +2947,10 @@ impl WindowCtx<'_> {
         }
 
         self.win.renderer.resize(size.width, size.height);
+        self.win.corner_radius_dirty = true;
         self.update_window_corner_radius();
         self.clear_tab_width_freeze();
-        self.update_tab_bar();
+        self.update_tab_bar_layout();
 
         let (cols, rows) = self.win.renderer.terminal_dimensions();
         tracing::debug!("Resize: {}x{}", cols, rows);
@@ -2892,6 +2980,7 @@ impl WindowCtx<'_> {
             .map(|monitor| monitor.size());
         let square_corners =
             window_should_use_square_corners(size, monitor_size, self.win.window.is_maximized());
+        self.win.square_corners = square_corners;
         let radius = if square_corners {
             0.0
         } else {
@@ -2899,6 +2988,7 @@ impl WindowCtx<'_> {
         };
         if let Some(renderer) = self.win.renderer.ready_mut() {
             renderer.set_window_corner_radius(radius);
+            self.win.corner_radius_dirty = false;
         }
     }
 }

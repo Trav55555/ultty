@@ -318,7 +318,12 @@ impl SceneSnapshot {
             .enumerate()
             .map(|(index, region)| (region.id, index))
             .collect();
-        let root = self.emit_region(0, &by_id, out, budget, false, false)?;
+        let actions_by_region: HashMap<u32, u8> = self
+            .actions
+            .iter()
+            .map(|target| (target.region, target.actions))
+            .collect();
+        let root = self.emit_region(0, &by_id, &actions_by_region, out, budget, false, false)?;
         if let Some(target) = described_by {
             // The root is pushed after its subtree, so it is the last node.
             if let Some((_, node)) = out.nodes.last_mut() {
@@ -335,10 +340,12 @@ impl SceneSnapshot {
     /// besides, and faster than, the region's announcements.
     /// `in_row_table` says whether its parent is a table one of whose rows
     /// is selected.
+    #[allow(clippy::too_many_arguments)]
     fn emit_region(
         &self,
         index: usize,
         by_id: &HashMap<u32, usize>,
+        actions_by_region: &HashMap<u32, u8>,
         out: &mut Emitter,
         budget: &mut usize,
         in_live: bool,
@@ -357,15 +364,11 @@ impl SceneSnapshot {
         let set = self.set_facts(region, by_id);
         let selectable = in_row_table && region.semantics.role == Role::Row;
         let mut node = region_node(region, &set, selectable);
-        if let Some(target) = self
-            .actions
-            .iter()
-            .find(|target| target.region == region.id)
-        {
-            if target.actions & ultty_protocol::actions::ACTION_FOCUS != 0 {
+        if let Some(&actions) = actions_by_region.get(&region.id) {
+            if actions & ultty_protocol::actions::ACTION_FOCUS != 0 {
                 node.add_action(accesskit::Action::Focus);
             }
-            if target.actions & ultty_protocol::actions::ACTION_ACTIVATE != 0 {
+            if actions & ultty_protocol::actions::ACTION_ACTIVATE != 0 {
                 node.add_action(accesskit::Action::Click);
             }
         }
@@ -427,9 +430,15 @@ impl SceneSnapshot {
         for child in &region.children {
             if let Some(&child) = by_id.get(child) {
                 let in_live = live || in_live;
-                if let Some(child) =
-                    self.emit_region(child, by_id, out, budget, in_live, set.selects_rows)
-                {
+                if let Some(child) = self.emit_region(
+                    child,
+                    by_id,
+                    actions_by_region,
+                    out,
+                    budget,
+                    in_live,
+                    set.selects_rows,
+                ) {
                     children.push(child);
                 }
             }

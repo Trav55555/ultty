@@ -72,11 +72,27 @@ impl WindowCtx<'_> {
                 self.handle_resize(size);
                 self.answer_pending_resizes(size);
             }
+            WindowEvent::Moved(_) => {
+                self.win.corner_radius_dirty = true;
+                self.update_window_corner_radius();
+            }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.win.corner_radius_dirty = true;
                 self.handle_scale_factor_changed(scale_factor as f32);
             }
             WindowEvent::ModifiersChanged(mods) => {
+                let was_ctrl = self.win.modifiers.control_key();
                 self.win.modifiers = mods.state();
+                let is_ctrl = self.win.modifiers.control_key();
+                if was_ctrl != is_ctrl && self.win.url_detector.is_enabled() {
+                    if is_ctrl {
+                        self.update_url_detection();
+                    }
+                    self.update_cursor_for_url();
+                    if !self.win.url_detector.urls().is_empty() {
+                        self.win.needs_redraw = true;
+                    }
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 self.handle_key(InputKeyEvent::from(&event));
@@ -573,6 +589,7 @@ impl WindowCtx<'_> {
                 );
 
                 if self.win.modifiers.control_key() && self.win.url_detector.is_enabled() {
+                    self.update_url_detection();
                     if let Some(url) = self.win.url_detector.url_at(col, row) {
                         let url = url.url.clone();
                         let pane = self

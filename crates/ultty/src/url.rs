@@ -58,8 +58,12 @@ impl DetectedUrl {
 /// URL detector for terminal content.
 #[derive(Debug, Default)]
 pub struct UrlDetector {
-    /// Cached detected URLs
+    /// Cached detected URLs (regex matches followed by OSC 8 hyperlinks).
     urls: Vec<DetectedUrl>,
+    /// Per-row regex matches so row updates are O(1) without scanning `urls`.
+    regex_rows: Vec<Vec<DetectedUrl>>,
+    /// OSC 8 hyperlinks from the latest scan, replaced wholesale on rescan.
+    osc8_urls: Vec<DetectedUrl>,
     /// Whether detection is enabled
     enabled: bool,
     /// Per-row content hashes for dirty tracking (row index -> hash)
@@ -71,6 +75,8 @@ impl UrlDetector {
     pub fn new(enabled: bool) -> Self {
         Self {
             urls: Vec::new(),
+            regex_rows: Vec::new(),
+            osc8_urls: Vec::new(),
             enabled,
             row_hashes: Vec::new(),
         }
@@ -86,6 +92,8 @@ impl UrlDetector {
         self.enabled = enabled;
         if !enabled {
             self.urls.clear();
+            self.regex_rows.clear();
+            self.osc8_urls.clear();
             self.row_hashes.clear();
         }
     }
@@ -100,16 +108,21 @@ impl UrlDetector {
     {
         if !self.enabled {
             self.urls.clear();
+            self.regex_rows.clear();
+            self.osc8_urls.clear();
             self.row_hashes.clear();
             return;
         }
 
         let row_count = rows as usize;
+        let mut dirty = false;
 
         if self.row_hashes.len() != row_count {
             self.row_hashes.resize(row_count, 0);
             self.row_hashes.fill(0);
-            self.urls.clear();
+            self.regex_rows.clear();
+            self.regex_rows.resize_with(row_count, Vec::new);
+            dirty = true;
         }
 
         for row_idx in 0..rows {
@@ -121,8 +134,52 @@ impl UrlDetector {
             }
 
             self.row_hashes[row_idx as usize] = hash;
-            self.urls.retain(|u| u.row != row_idx);
-            self.detect_in_line(&text, row_idx);
+            let row_urls = &mut self.regex_rows[row_idx as usize];
+            row_urls.clear();
+            Self::detect_in_line_into(&text, row_idx, row_urls);
+            dirty = true;
+        }
+
+        if dirty {
+            self.rebuild_urls();
+        }
+    }
+
+    /// Detect URLs in pre-copied visible row slices without cloning each line.
+    pub fn detect_rows(&mut self, rows: &[String]) {
+        if !self.enabled {
+            self.urls.clear();
+            self.regex_rows.clear();
+            self.osc8_urls.clear();
+            self.row_hashes.clear();
+            return;
+        }
+
+        let row_count = rows.len();
+        let mut dirty = false;
+
+        if self.row_hashes.len() != row_count {
+            self.row_hashes.resize(row_count, 0);
+            self.row_hashes.fill(0);
+            self.regex_rows.clear();
+            self.regex_rows.resize_with(row_count, Vec::new);
+            dirty = true;
+        }
+
+        for (row_idx, text) in rows.iter().enumerate() {
+            let hash = Self::hash_str(text);
+            if hash == self.row_hashes[row_idx] && self.row_hashes[row_idx] != 0 {
+                continue;
+            }
+            self.row_hashes[row_idx] = hash;
+            let row_urls = &mut self.regex_rows[row_idx];
+            row_urls.clear();
+            Self::detect_in_line_into(text, row_idx as u16, row_urls);
+            dirty = true;
+        }
+
+        if dirty {
+            self.rebuild_urls();
         }
     }
 
@@ -133,18 +190,34 @@ impl UrlDetector {
         hasher.finish()
     }
 
-    /// Detect URLs in a single line.
-    fn detect_in_line(&mut self, text: &str, row: u16) {
+    /// Detect URLs in a single line into `out`.
+    fn detect_in_line_into(text: &str, row: u16, out: &mut Vec<DetectedUrl>) {
         for mat in url_regex().find_iter(text) {
             let start_col = text[..mat.start()].chars().count() as u16;
             let end_col = text[..mat.end()].chars().count() as u16;
 
-            self.urls.push(DetectedUrl {
+            out.push(DetectedUrl {
                 url: mat.as_str().to_string(),
                 start_col,
                 end_col,
                 row,
             });
+        }
+    }
+
+    fn rebuild_urls(&mut self) {
+        self.urls.clear();
+        for row in &self.regex_rows {
+            self.urls.extend(row.iter().cloned());
+        }
+        self.urls.extend(self.osc8_urls.iter().cloned());
+    }
+
+    /// Clear any cached OSC 8 hyperlinks without touching regex-detected URLs.
+    pub fn clear_hyperlinks(&mut self) {
+        if !self.osc8_urls.is_empty() {
+            self.osc8_urls.clear();
+            self.rebuild_urls();
         }
     }
 
@@ -155,8 +228,8 @@ impl UrlDetector {
 
     /// Detect OSC 8 hyperlinks from terminal cells.
     ///
-    /// This scans visible cells for hyperlink IDs and adds them to the detected URLs.
-    /// The `get_hyperlink` function maps cell hyperlink IDs to their URIs.
+    /// Replaces any previously detected OSC 8 hyperlinks with the current scan
+    /// while preserving regex-detected URLs.
     pub fn detect_hyperlinks<F, G>(
         &mut self,
         rows: u16,
@@ -164,12 +237,15 @@ impl UrlDetector {
         get_cell_hyperlink: F,
         get_hyperlink_uri: G,
     ) where
-        F: Fn(u16, u16) -> u32,       // (row, col) -> hyperlink_id
-        G: Fn(u32) -> Option<String>, // hyperlink_id -> uri
+        F: Fn(u16, u16) -> u32,
+        G: Fn(u32) -> Option<String>,
     {
         if !self.enabled {
             return;
         }
+
+        let had_osc8 = !self.osc8_urls.is_empty();
+        self.osc8_urls.clear();
 
         for row_idx in 0..rows {
             let mut col = 0u16;
@@ -183,7 +259,7 @@ impl UrlDetector {
                     let end_col = col;
 
                     if let Some(uri) = get_hyperlink_uri(hyperlink_id) {
-                        self.urls.push(DetectedUrl {
+                        self.osc8_urls.push(DetectedUrl {
                             url: uri,
                             start_col,
                             end_col,
@@ -194,6 +270,10 @@ impl UrlDetector {
                     col += 1;
                 }
             }
+        }
+
+        if had_osc8 || !self.osc8_urls.is_empty() {
+            self.rebuild_urls();
         }
     }
 
@@ -807,6 +887,31 @@ mod tests {
         assert_eq!(detector.urls.len(), 2);
         assert_eq!(detector.urls[0].row, 0);
         assert_eq!(detector.urls[1].row, 2);
+    }
+
+    #[test]
+    fn detect_hyperlinks_does_not_duplicate_on_repeated_calls() {
+        let mut detector = UrlDetector::new(true);
+        let rows = vec![
+            "see https://regex.example here".to_string(),
+            "click link".to_string(),
+        ];
+        for _ in 0..5 {
+            detector.detect_rows(&rows);
+            detector.detect_hyperlinks(
+                2,
+                10,
+                |row, col| if row == 1 && col < 5 { 1 } else { 0 },
+                |id| (id == 1).then(|| "https://osc8.example".to_string()),
+            );
+        }
+        assert_eq!(detector.urls().len(), 2);
+        assert_eq!(detector.urls()[0].url, "https://regex.example");
+        assert_eq!(detector.urls()[1].url, "https://osc8.example");
+
+        detector.clear_hyperlinks();
+        assert_eq!(detector.urls().len(), 1);
+        assert_eq!(detector.urls()[0].url, "https://regex.example");
     }
 
     #[test]

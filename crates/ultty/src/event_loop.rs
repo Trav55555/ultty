@@ -877,7 +877,15 @@ impl EventLoop {
     pub fn process(&mut self) -> io::Result<Vec<TerminalEvent>> {
         self.shared.wake_pending.store(false, Ordering::Release);
         let mut events = Vec::new();
-        let closed = {
+        let child_exited = self.child.try_wait().map_err(io::Error::other)?;
+        let seen_at = if child_exited {
+            Some(*self.exit_seen_at.get_or_insert_with(Instant::now))
+        } else {
+            None
+        };
+
+        let mut exited_status = None;
+        let status = {
             let mut state = self.shared.lock();
             if state.output_pending {
                 state.output_pending = false;
@@ -886,32 +894,34 @@ impl EventLoop {
             state.status_pending = false;
             events.append(&mut state.events);
             self.last_drain_bytes = std::mem::take(&mut state.bytes_since_collect);
-            state.closed
-        };
+            let closed = state.closed;
 
-        // Report the exit only after the child's last output: once the I/O
-        // thread has drained and closed the PTY, or, if something else keeps
-        // the PTY open, after a short grace once nothing is left unread (a
-        // starved I/O thread may not have read the last chunk yet), and in
-        // any case after EXIT_DRAIN_CAP. waitpid alone sees the exit while
-        // the final chunk can still be unread.
-        let mut exited_status = None;
-        if self.child.try_wait().map_err(io::Error::other)? {
-            let seen_at = *self.exit_seen_at.get_or_insert_with(Instant::now);
-            let unread = || self.child.pty().unread_bytes().unwrap_or(0);
-            let report = !self.exit_reported && exit_report_due(closed, seen_at.elapsed(), unread);
-            if report {
-                self.exit_reported = true;
-                let mut state = self.shared.lock();
-                state.attached_exited = true;
-                state.shell_commands.cancel();
-                state.terminal.process_exited();
-                state.generation = state.generation.wrapping_add(1);
-                exited_status = self.child.exit_status();
+            if let Some(seen_at) = seen_at {
+                let unread = || self.child.pty().unread_bytes().unwrap_or(0);
+                let report =
+                    !self.exit_reported && exit_report_due(closed, seen_at.elapsed(), unread);
+                if report {
+                    self.exit_reported = true;
+                    state.attached_exited = true;
+                    state.shell_commands.cancel();
+                    state.terminal.process_exited();
+                    state.generation = state.generation.wrapping_add(1);
+                    exited_status = self.child.exit_status();
+                }
             }
-        }
-        let status = {
-            let state = self.shared.lock();
+
+            for (sequence, outcome) in &state.shell_commands.results {
+                if *sequence > self.shell_result_sequence {
+                    if let ShellCommandOutcome::Finished { exit_code } = outcome {
+                        events.push(TerminalEvent::ShellCommandFinished {
+                            sequence: *sequence,
+                            exit_code: *exit_code,
+                        });
+                    }
+                    self.shell_result_sequence = *sequence;
+                }
+            }
+
             let status = state.terminal.program_status();
             (status.generation(), status.reason())
         };
@@ -924,20 +934,6 @@ impl EventLoop {
         }
         if let Some(status) = exited_status {
             events.push(TerminalEvent::ChildExited { status });
-        }
-        {
-            let state = self.shared.lock();
-            for (sequence, outcome) in &state.shell_commands.results {
-                if *sequence > self.shell_result_sequence {
-                    if let ShellCommandOutcome::Finished { exit_code } = outcome {
-                        events.push(TerminalEvent::ShellCommandFinished {
-                            sequence: *sequence,
-                            exit_code: *exit_code,
-                        });
-                    }
-                    self.shell_result_sequence = *sequence;
-                }
-            }
         }
         Ok(events)
     }
@@ -1190,7 +1186,7 @@ fn drain(
         // the read gate submit takes, so drained-but-unparsed old C/D markers
         // cannot be mistaken for a newly reserved command; keys and frames
         // take only the state lock and do not wait on the read.
-        let (n, urgent) = read_and_parse(shared, parser, buf, |buf| pty.read(buf))?;
+        let (n, urgent, has_outbound) = read_and_parse(shared, parser, buf, |buf| pty.read(buf))?;
         if n == 0 {
             if let Some(start) = start.filter(|_| read_bytes > 0) {
                 tracing::info!(
@@ -1205,7 +1201,9 @@ fn drain(
         }
         read_batches += 1;
         read_bytes += n;
-        flush_outbound(pty, shared)?;
+        if has_outbound {
+            flush_outbound(pty, shared)?;
+        }
         wakes.output(shared, urgent);
     }
 }
@@ -1217,15 +1215,17 @@ fn read_and_parse(
     parser: &mut AnsiParser,
     buf: &mut [u8],
     read: impl FnOnce(&mut [u8]) -> Result<usize, PtyError>,
-) -> Result<(usize, bool), PtyError> {
+) -> Result<(usize, bool, bool), PtyError> {
     let _read_gate = shared.read_gate();
     let n = read(buf)?;
     if n == 0 {
-        return Ok((0, false));
+        return Ok((0, false, false));
     }
     let mut state = shared.lock();
     let history_before = state.terminal.buffer().history_len();
+    let sync_before = state.terminal.modes().synchronized_update;
     parse_into(&mut state, parser, &buf[..n]);
+    let sync_ended = sync_before && !state.terminal.modes().synchronized_update;
     if history_before.saturating_sub(state.terminal.buffer().history_len())
         >= crate::heap_trim::HISTORY_DROP_LINES
     {
@@ -1239,8 +1239,10 @@ fn read_and_parse(
             state.outbound.extend_from_slice(&response);
         }
     }
-    let urgent = state.status_pending || !state.events.is_empty() || state.has_in_band();
-    Ok((n, urgent))
+    let has_outbound = !state.outbound.is_empty();
+    let urgent =
+        state.status_pending || !state.events.is_empty() || state.has_in_band() || sync_ended;
+    Ok((n, urgent, has_outbound))
 }
 
 /// Rate limit for output wakes; see [`OUTPUT_WAKE_INTERVAL`].

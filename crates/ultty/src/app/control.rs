@@ -1304,17 +1304,21 @@ impl App {
                     .with_window(key, |ctx| {
                         if ctx.app.runtime.manager.window_pane_count(ctx.win.key) > 1 {
                             Some(ctx.capture_panes_screenshot(&path))
-                        } else if let Some(terminal) =
-                            ctx.app.runtime.manager.window_focused_terminal(ctx.win.key)
-                        {
-                            let pane = terminal.id;
-                            let tab_id = terminal.tab_id;
-                            let term = terminal.event_loop.terminal();
-                            let overlay_state = ctx.build_screenshot_overlay_state();
-                            let overlay = overlay_state.as_overlay();
+                        } else {
+                            ctx.update_url_detection();
+                            if let Some(terminal) =
+                                ctx.app.runtime.manager.window_focused_terminal(ctx.win.key)
+                            {
+                                let pane = terminal.id;
+                                let tab_id = terminal.tab_id;
+                                let term = terminal.event_loop.terminal();
+                                let overlay_state = ctx.build_screenshot_overlay_state();
+                                let overlay = overlay_state.as_overlay();
 
-                            let native_sessions: Vec<&dyn ultty::scene::view::NativeRenderSource> =
-                                ctx.app
+                                let native_sessions: Vec<
+                                    &dyn ultty::scene::view::NativeRenderSource,
+                                > = ctx
+                                    .app
                                     .runtime
                                     .protocol
                                     .as_ref()
@@ -1328,19 +1332,20 @@ impl App {
                                     })
                                     .unwrap_or_default();
 
-                            if let Some(parent) = path.parent() {
-                                let _ = std::fs::create_dir_all(parent);
+                                if let Some(parent) = path.parent() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                                Some(ctx.win.renderer.for_screenshot().and_then(|renderer| {
+                                    renderer.capture_screenshot_with_native(
+                                        &term,
+                                        &overlay,
+                                        &path,
+                                        &native_sessions,
+                                    )
+                                }))
+                            } else {
+                                None
                             }
-                            Some(ctx.win.renderer.for_screenshot().and_then(|renderer| {
-                                renderer.capture_screenshot_with_native(
-                                    &term,
-                                    &overlay,
-                                    &path,
-                                    &native_sessions,
-                                )
-                            }))
-                        } else {
-                            None
                         }
                     })
                     .flatten();
@@ -1865,8 +1870,8 @@ impl ProcessState {
         let mut responses = Vec::new();
         let pending = std::mem::take(&mut self.pending_control_waits);
 
-        for wait in pending {
-            if let Some(response) = self.pending_wait_response(&wait) {
+        for mut wait in pending {
+            if let Some(response) = self.pending_wait_response(&mut wait) {
                 responses.push((wait.client_key(), response));
             } else {
                 still_pending.push(wait);
@@ -1931,13 +1936,25 @@ impl ProcessState {
                     Ok(matcher) => matcher,
                     Err(message) => return Some(ControlResponse::Error { code: 4, message }),
                 };
-                if let Some((line, col)) = self.find_wait_match(pane, &matcher) {
+                let initial_scan = self.find_wait_match_from(pane, &matcher, 0);
+                if let Some((line, col)) = initial_scan.matched {
                     return Some(ControlResponse::Data(ControlData::WaitMatched {
                         line,
                         col,
                     }));
                 }
-                Condition::Text(matcher)
+                let mut wait = PendingControlWait::new(
+                    client_key,
+                    pane,
+                    Condition::Text(matcher),
+                    Duration::from_millis(*timeout_ms),
+                    now,
+                );
+                if let Some((gen, top, cols, rewrites)) = initial_scan.state {
+                    wait.record_text_scan(gen, top, cols, rewrites);
+                }
+                self.pending_control_waits.push(wait);
+                return None;
             }
             WaitCondition::CommandFinished => Condition::CommandFinished,
             WaitCondition::Bell => Condition::Bell,
@@ -2004,7 +2021,7 @@ impl ProcessState {
 
     fn pending_wait_response(
         &self,
-        wait: &PendingControlWait,
+        wait: &mut PendingControlWait,
     ) -> Option<ultty_protocol::control::ControlResponse> {
         use ultty_protocol::control::{ControlData, ControlResponse};
 
@@ -2027,21 +2044,52 @@ impl ProcessState {
             }
         }
 
-        if self.runtime.manager.terminal(wait.pane()).is_none() {
+        let Some(terminal) = self.runtime.manager.terminal(wait.pane()) else {
             return Some(ControlResponse::Error {
                 code: PANE_NOT_FOUND,
                 message: format!("Pane {} closed while waiting", wait.pane().raw()),
             });
-        }
+        };
 
-        if let Some((line, col)) = wait
-            .matcher()
-            .and_then(|matcher| self.find_wait_match(wait.pane(), matcher))
-        {
-            return Some(ControlResponse::Data(ControlData::WaitMatched {
-                line,
-                col,
-            }));
+        if let Some(matcher) = wait.matcher() {
+            let generation = terminal.event_loop.snapshot_generation();
+            if wait.should_scan_text(generation) {
+                let scan = {
+                    let term = terminal.event_loop.terminal();
+                    let buffer = term.buffer();
+                    let screen_top_line = buffer.screen_top_line();
+                    let history_len = buffer.history_len();
+                    let cols = term.dimensions().cols;
+                    let rewrite_count = buffer.rewrite_count();
+                    let start_row =
+                        wait.text_scan_start(screen_top_line, history_len, cols, rewrite_count);
+                    let total_lines = buffer.total_lines();
+                    let mut matched = None;
+                    for row in start_row..total_lines {
+                        let Some(grid_row) = buffer.row_at(row) else {
+                            continue;
+                        };
+                        let text = grid_row.text_trimmed();
+                        if let Some(col) = matcher.find_in(&text) {
+                            matched = Some((row, col));
+                            break;
+                        }
+                    }
+                    WaitScanOutcome {
+                        matched,
+                        state: Some((generation, screen_top_line, cols, rewrite_count)),
+                    }
+                };
+                if let Some((line, col)) = scan.matched {
+                    return Some(ControlResponse::Data(ControlData::WaitMatched {
+                        line,
+                        col,
+                    }));
+                }
+                if let Some((gen, top, cols, rewrites)) = scan.state {
+                    wait.record_text_scan(gen, top, cols, rewrites);
+                }
+            }
         }
 
         let now = Instant::now();
@@ -2199,25 +2247,50 @@ impl ProcessState {
         }
     }
 
-    fn find_wait_match(&self, pane: TerminalId, matcher: &WaitMatcher) -> Option<(usize, usize)> {
-        let terminal = self.runtime.manager.terminal(pane)?;
+    fn find_wait_match_from(
+        &self,
+        pane: TerminalId,
+        matcher: &WaitMatcher,
+        start_row: usize,
+    ) -> WaitScanOutcome {
+        let Some(terminal) = self.runtime.manager.terminal(pane) else {
+            return WaitScanOutcome {
+                matched: None,
+                state: None,
+            };
+        };
+        let generation = terminal.event_loop.snapshot_generation();
         let term = terminal.event_loop.terminal();
         let buffer = term.buffer();
+        let screen_top_line = buffer.screen_top_line();
+        let cols = term.dimensions().cols;
+        let rewrite_count = buffer.rewrite_count();
         let total_lines = buffer.total_lines();
 
-        for row in 0..total_lines {
+        for row in start_row..total_lines {
             let Some(grid_row) = buffer.row_at(row) else {
                 continue;
             };
             let text = grid_row.text_trimmed();
 
             if let Some(col) = matcher.find_in(&text) {
-                return Some((row, col));
+                return WaitScanOutcome {
+                    matched: Some((row, col)),
+                    state: Some((generation, screen_top_line, cols, rewrite_count)),
+                };
             }
         }
 
-        None
+        WaitScanOutcome {
+            matched: None,
+            state: Some((generation, screen_top_line, cols, rewrite_count)),
+        }
     }
+}
+
+struct WaitScanOutcome {
+    matched: Option<(usize, usize)>,
+    state: Option<(u64, usize, u16, u64)>,
 }
 
 /// Error code for a `target` that names no open pane.

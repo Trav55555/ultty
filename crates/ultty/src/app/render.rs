@@ -20,7 +20,12 @@ impl WindowCtx<'_> {
         let overlay_caret = renderer
             .command_palette_caret_cell(&self.win.command_palette)
             .or_else(|| renderer.search_bar_caret_cell(&self.win.search_bar));
-        self.update_window_corner_radius();
+        if self.win.corner_radius_dirty {
+            self.update_window_corner_radius();
+        }
+        if self.win.modifiers.control_key() && self.win.url_detector.is_enabled() {
+            self.update_url_detection();
+        }
         if self.win.frames_drawn == 0 {
             tracing::debug!(
                 target: "ultty::startup",
@@ -67,7 +72,9 @@ impl WindowCtx<'_> {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         if let Some(renderer) = self.win.renderer.ready_mut() {
-            renderer.retain_terminal_images(&self.app.runtime.manager.terminal_uids());
+            if renderer.has_cached_terminal_images() {
+                renderer.retain_terminal_images(&self.app.runtime.manager.terminal_uids());
+            }
         }
         let drawn = if pane_count > 1 {
             self.render_multi_pane(&view, cursor_cell)
@@ -280,15 +287,18 @@ impl WindowCtx<'_> {
                     None
                 };
 
-                let live_regions: std::collections::HashSet<ultty::renderer::NativeResourceKey> =
-                    server
-                        .sessions()
-                        .flat_map(|s| s.scene().iter_all().map(move |r| (s.session_id(), r.id)))
-                        .collect();
                 let Some(renderer) = self.win.renderer.ready_mut() else {
                     return false;
                 };
-                renderer.retain_native_images(&live_regions);
+                if renderer.has_cached_native_resources() {
+                    let live_regions: std::collections::HashSet<
+                        ultty::renderer::NativeResourceKey,
+                    > = server
+                        .sessions()
+                        .flat_map(|s| s.scene().iter_all().map(move |r| (s.session_id(), r.id)))
+                        .collect();
+                    renderer.retain_native_images(&live_regions);
+                }
 
                 renderer.render_with_native_sessions(
                     view,
