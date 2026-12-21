@@ -64,6 +64,13 @@ impl Style {
         }
     }
 
+    /// Whether a space cell with this style and no structural flags counts as
+    /// blank (`Cell::is_blank`).
+    #[inline]
+    pub(super) fn is_blank_style(self) -> bool {
+        self.bg == PackedColor::DEFAULT && self.flags.is_empty()
+    }
+
     /// A cell in this style holding `c`, with the `structural` flags.
     #[inline]
     pub(super) fn cell(self, c: char, structural: CellFlags) -> Cell {
@@ -82,7 +89,7 @@ impl Style {
     /// The style's slot in [`StyleTable`]'s cache: a multiplicative hash of
     /// its words.
     #[inline]
-    fn slot(&self) -> usize {
+    pub(super) fn slot(&self) -> usize {
         let colors = u64::from(self.fg.bits()) | u64::from(self.bg.bits()) << 32;
         let rest = u64::from(self.underline_color.bits())
             ^ u64::from(self.flags.bits()) << 32
@@ -188,7 +195,7 @@ impl StyleKey {
     /// `style`'s inline key, or `None` if it needs the table: a truecolor
     /// foreground or background, an underline color or a hyperlink.
     #[inline]
-    fn inline(style: &Style) -> Option<StyleKey> {
+    pub(super) fn inline(style: &Style) -> Option<StyleKey> {
         const RGB: u32 = 3;
         let (fg, bg) = (style.fg.bits(), style.bg.bits());
         // One branch rather than four: whether a style needs the table is a

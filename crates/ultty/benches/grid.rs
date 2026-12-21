@@ -1,7 +1,9 @@
 //! Benchmarks for grid operations.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion};
-use ultty::grid::{Dimensions, Grid};
+use criterion::{black_box, criterion_group, criterion_main, BatchSize, Criterion};
+use ultty::grid::{Dimensions, Grid, Terminal, TerminalHandler};
+use ultty::protocol::ansi::{AnsiOutput, AnsiParser};
+use ultty_bench::corpus::{self, Corpus};
 
 fn create_grid(cols: u16, rows: u16) -> Grid {
     Grid::new(Dimensions::new(cols, rows))
@@ -191,6 +193,94 @@ fn bench_grid_resize(c: &mut Criterion) {
     group.finish();
 }
 
+fn terminal_with_ascii_history(cols: u16, rows: u16, lines: usize) -> Terminal {
+    let mut term = Terminal::new(Dimensions::new(cols, rows));
+    let mut data = Vec::with_capacity(lines * 64);
+    for i in 0..lines {
+        let line = format!("line {i:06}: building target ultty-vt/src/grid/buffer.rs ok\r\n");
+        data.extend_from_slice(line.as_bytes());
+    }
+    let mut parser = AnsiParser::new();
+    let mut handler = TerminalHandler::new(&mut term);
+    parser.feed_with_ascii_spans(&data, |out| match out {
+        AnsiOutput::Action(action) => handler.handle(action),
+        AnsiOutput::PrintAscii(bytes) => handler.handle_ascii_span(bytes),
+    });
+    term
+}
+
+fn terminal_with_sgr_history(cols: u16, rows: u16, lines: usize) -> Terminal {
+    let mut term = Terminal::new(Dimensions::new(cols, rows));
+    let target = (lines + usize::from(rows)) * 100;
+    let data = corpus::generate(Corpus::SgrDense, target.max(16 * 1024)).bytes;
+    let mut crlf = Vec::with_capacity(target);
+    for line in data
+        .split_inclusive(|&b| b == b'\n')
+        .take(lines + usize::from(rows))
+    {
+        crlf.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+        crlf.extend_from_slice(b"\r\n");
+    }
+    let mut parser = AnsiParser::new();
+    let mut handler = TerminalHandler::new(&mut term);
+    parser.feed_with_ascii_spans(&crlf, |out| match out {
+        AnsiOutput::Action(action) => handler.handle(action),
+        AnsiOutput::PrintAscii(bytes) => handler.handle_ascii_span(bytes),
+    });
+    term
+}
+
+fn bench_buffer_reflow(c: &mut Criterion) {
+    let mut group = c.benchmark_group("buffer_reflow");
+    group.sample_size(20);
+
+    group.bench_function("ascii_10k_80_to_120", |b| {
+        b.iter_batched(
+            || terminal_with_ascii_history(80, 40, 10_000),
+            |mut term| {
+                term.resize(Dimensions::new(black_box(120), black_box(40)));
+                black_box(term.buffer().history_len())
+            },
+            BatchSize::LargeInput,
+        )
+    });
+
+    group.bench_function("ascii_10k_120_to_80", |b| {
+        b.iter_batched(
+            || terminal_with_ascii_history(120, 40, 10_000),
+            |mut term| {
+                term.resize(Dimensions::new(black_box(80), black_box(40)));
+                black_box(term.buffer().history_len())
+            },
+            BatchSize::LargeInput,
+        )
+    });
+
+    group.bench_function("sgr_10k_80_to_120", |b| {
+        b.iter_batched(
+            || terminal_with_sgr_history(80, 40, 10_000),
+            |mut term| {
+                term.resize(Dimensions::new(black_box(120), black_box(40)));
+                black_box(term.buffer().history_len())
+            },
+            BatchSize::LargeInput,
+        )
+    });
+
+    group.bench_function("sgr_10k_120_to_80", |b| {
+        b.iter_batched(
+            || terminal_with_sgr_history(120, 40, 10_000),
+            |mut term| {
+                term.resize(Dimensions::new(black_box(80), black_box(40)));
+                black_box(term.buffer().history_len())
+            },
+            BatchSize::LargeInput,
+        )
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_grid_write,
@@ -198,6 +288,7 @@ criterion_group!(
     bench_grid_row_access,
     bench_grid_scroll,
     bench_grid_clear,
-    bench_grid_resize
+    bench_grid_resize,
+    bench_buffer_reflow
 );
 criterion_main!(benches);
