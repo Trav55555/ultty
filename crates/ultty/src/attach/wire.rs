@@ -391,6 +391,7 @@ pub struct Response {
 struct LimitedWriter {
     bytes: Vec<u8>,
     limit: usize,
+    header_len: usize,
 }
 impl Write for LimitedWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -398,7 +399,8 @@ impl Write for LimitedWriter {
         Ok(bytes.len())
     }
     fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
-        if bytes.len() > self.limit.saturating_sub(self.bytes.len()) {
+        let written = self.bytes.len() - self.header_len;
+        if bytes.len() > self.limit.saturating_sub(written) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "attachment frame exceeds limit",
@@ -411,19 +413,42 @@ impl Write for LimitedWriter {
         Ok(())
     }
 }
-/// Serialize without accumulating an oversized body.
+/// Serialize without accumulating an oversized body or copying the payload.
 pub fn encode<T: Serialize>(value: &T, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(256);
+    bytes.extend_from_slice(&[0u8; 8]);
     let mut writer = LimitedWriter {
-        bytes: Vec::new(),
+        bytes,
         limit,
+        header_len: 8,
     };
     serde_json::to_writer(&mut writer, value).map_err(io::Error::other)?;
-    let length = u32::try_from(writer.bytes.len()).map_err(io::Error::other)?;
-    let mut frame = Vec::with_capacity(writer.bytes.len() + 8);
-    frame.extend_from_slice(&MAGIC);
-    frame.extend_from_slice(&length.to_le_bytes());
-    frame.extend_from_slice(&writer.bytes);
-    Ok(frame)
+    let body_len = writer.bytes.len() - 8;
+    let length = u32::try_from(body_len).map_err(io::Error::other)?;
+    writer.bytes[..4].copy_from_slice(&MAGIC);
+    writer.bytes[4..8].copy_from_slice(&length.to_le_bytes());
+    Ok(writer.bytes)
+}
+/// Copy one bounded raw wire frame from `reader` directly to `writer` without
+/// decoding or re-encoding JSON.
+pub fn forward_frame(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    limit: usize,
+) -> io::Result<()> {
+    let mut header = [0u8; 8];
+    reader.read_exact(&mut header)?;
+    let length = body_length(&header, limit)?;
+    writer.write_all(&header)?;
+    let mut remaining = length;
+    let mut buf = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let chunk = remaining.min(buf.len());
+        reader.read_exact(&mut buf[..chunk])?;
+        writer.write_all(&buf[..chunk])?;
+        remaining -= chunk;
+    }
+    writer.flush()
 }
 /// Validate a fixed header before allocating its body.
 pub fn body_length(header: &[u8; 8], limit: usize) -> io::Result<usize> {

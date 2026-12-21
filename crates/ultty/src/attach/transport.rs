@@ -26,7 +26,8 @@ pub const MAX_CLIENTS: usize = 32;
 pub const MAX_OUTGOING_BYTES: usize = 32 * 1024 * 1024;
 /// Global queued response budget across all viewers.
 pub const MAX_GLOBAL_OUTGOING_BYTES: usize = 64 * 1024 * 1024;
-const IO_BUDGET: usize = 64 * 1024;
+const READ_CHUNK: usize = 64 * 1024;
+const FLUSH_BUDGET: usize = 4 * 1024 * 1024;
 
 /// Decoded operations and disconnects observed during one nonblocking pass.
 #[derive(Default)]
@@ -59,20 +60,22 @@ impl Peer {
                 "attachment frame deadline elapsed",
             ));
         }
-        let mut chunk = [0u8; IO_BUDGET];
-        let room = (wire::MAX_REQUEST_BYTES + 8).saturating_sub(self.input.len());
-        if room != 0 {
-            match self.stream.read(&mut chunk[..room.min(IO_BUDGET)]) {
-                Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+        let mut chunk = [0u8; READ_CHUNK];
+        loop {
+            let room = (wire::MAX_REQUEST_BYTES + 8).saturating_sub(self.input.len());
+            if room == 0 {
+                break;
+            }
+            match self.stream.read(&mut chunk[..room.min(READ_CHUNK)]) {
+                Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
                 Ok(count) => {
                     if self.input.is_empty() {
                         self.partial_since = Some(now);
                     }
                     self.input.extend_from_slice(&chunk[..count]);
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock
-                        || error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         }
@@ -100,7 +103,7 @@ impl Peer {
                 "viewer stopped consuming responses",
             ));
         }
-        let mut budget = IO_BUDGET;
+        let mut budget = FLUSH_BUDGET;
         while budget != 0 {
             let Some(frame) = self.output.front() else {
                 break;
@@ -325,6 +328,38 @@ impl Server {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Whether any connected peer still has queued outbound bytes to flush.
+    pub fn has_pending_output(&self) -> bool {
+        self.peers.values().any(|peer| !peer.output.is_empty())
+    }
+
+    /// Wait up to `timeout` for any peer with queued output to become writable
+    /// (or any connected/listening socket to become readable).
+    pub fn wait_writable(&self, timeout: Duration) {
+        use std::os::fd::AsRawFd;
+
+        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(self.peers.len() + 1);
+        fds.push(libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for peer in self.peers.values() {
+            let mut events = libc::POLLIN;
+            if !peer.output.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            fds.push(libc::pollfd {
+                fd: peer.stream.as_raw_fd(),
+                events,
+                revents: 0,
+            });
+        }
+        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
+        // SAFETY: `fds` holds open socket descriptors owned by `self` during `poll`.
+        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
     }
 }
 impl Drop for Server {

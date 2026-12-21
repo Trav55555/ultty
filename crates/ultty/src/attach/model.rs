@@ -123,7 +123,7 @@ impl SessionSnapshot {
             .iter()
             .map(|pane| pane.event_loop.terminal())
             .collect();
-        let tabs = manager
+        let tabs: Vec<TabSnapshot> = manager
             .tabs()
             .iter()
             .map(|tab| TabSnapshot {
@@ -134,7 +134,7 @@ impl SessionSnapshot {
             })
             .collect();
         let mut budget = SnapshotBudget(MAX_SNAPSHOT_BYTES);
-        budget.account(&tabs)?;
+        budget.charge_tabs(&tabs)?;
         let mut panes = Vec::with_capacity(managed.len());
         let mut bases = PaneBases::with_capacity(managed.len());
         for (managed, terminal) in managed.iter().zip(&guards) {
@@ -155,7 +155,7 @@ impl SessionSnapshot {
                         return Err("too many native sessions to attach".into());
                     }
                     let captured = NativeSnapshot::capture(session)?;
-                    budget.account(&captured)?;
+                    budget.charge_native(&captured)?;
                     native.push(captured);
                 }
             }
@@ -168,7 +168,7 @@ impl SessionSnapshot {
             } else {
                 TerminalSnapshot::capture_since(terminal, pane_base)?
             };
-            budget.account(&terminal)?;
+            budget.charge_terminal(&terminal)?;
             panes.push(PaneSnapshot {
                 id,
                 tab: managed.tab_id.raw() as u64,
@@ -181,6 +181,7 @@ impl SessionSnapshot {
                 native,
             });
         }
+        drop(guards);
         let retains = panes.iter().any(|pane| {
             pane.terminal.main.retained_history > 0 || pane.terminal.alternate.retained_history > 0
         });
@@ -289,29 +290,57 @@ impl SessionSnapshot {
     }
 }
 
-/// Count encoded state incrementally while capturing so multiple large panes
-/// cannot accumulate an unbounded DTO before the transport notices its limit.
+/// Estimate encoded state incrementally while capturing so multiple large panes
+/// cannot accumulate an unbounded DTO before the transport encodes the frame.
 struct SnapshotBudget(usize);
 
 impl SnapshotBudget {
-    fn account(&mut self, value: &impl Serialize) -> Result<(), String> {
-        serde_json::to_writer(self, value).map_err(|error| error.to_string())
-    }
-}
-
-impl std::io::Write for SnapshotBudget {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.write_all(bytes)?;
-        Ok(bytes.len())
-    }
-    fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+    fn charge(&mut self, bytes: usize) -> Result<(), String> {
         self.0 = self
             .0
-            .checked_sub(bytes.len())
-            .ok_or_else(|| std::io::Error::other("snapshot exceeds attachment byte limit"))?;
+            .checked_sub(bytes)
+            .ok_or_else(|| "snapshot exceeds attachment byte limit".to_string())?;
         Ok(())
     }
-    fn flush(&mut self) -> std::io::Result<()> {
+
+    fn charge_tabs(&mut self, tabs: &[TabSnapshot]) -> Result<(), String> {
+        for tab in tabs {
+            self.charge(64 + tab.title.len() + tab.panes.len() * 8)?;
+        }
         Ok(())
+    }
+
+    fn charge_native(&mut self, native: &NativeSnapshot) -> Result<(), String> {
+        let mut bytes = 128usize;
+        for region in &native.regions {
+            bytes = bytes
+                .saturating_add(64)
+                .saturating_add(region.declaration.len().saturating_mul(3));
+        }
+        self.charge(bytes)
+    }
+
+    fn charge_terminal(&mut self, terminal: &TerminalSnapshot) -> Result<(), String> {
+        let mut bytes = 512usize;
+        for buffer in [&terminal.main, &terminal.alternate] {
+            bytes = bytes.saturating_add(buffer.styles.len().saturating_mul(64));
+            for row in &buffer.rows {
+                bytes = bytes
+                    .saturating_add(32)
+                    .saturating_add(row.text.len())
+                    .saturating_add(row.runs.len().saturating_mul(8))
+                    .saturating_add(row.extras.len().saturating_mul(16));
+            }
+            for image in &buffer.images {
+                bytes = bytes.saturating_add(image.data.len().saturating_mul(3));
+            }
+            for vp in &buffer.virtual_placements {
+                bytes = bytes.saturating_add(vp.data.len().saturating_mul(3));
+            }
+            for rvp in &buffer.relative_virtual_placements {
+                bytes = bytes.saturating_add(rvp.data.len().saturating_mul(3));
+            }
+        }
+        self.charge(bytes)
     }
 }
