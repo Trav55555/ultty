@@ -1,73 +1,8 @@
-//! Deferred native image draw submission.
+//! Deferred native image quad geometry builder.
 
-use wgpu::util::DeviceExt;
-
-use super::{Renderer, Scissor};
 use crate::renderer::{DeferredImageRender, Vertex};
 
-impl Renderer {
-    /// Draw `deferred_images`, each within `scissor` when one is given.
-    pub(super) fn render_deferred_native_images(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        deferred_images: &[DeferredImageRender],
-        scissor: Option<Scissor>,
-    ) {
-        for image in deferred_images {
-            let Some(cached) = self.native_image_cache.get(&image.resource) else {
-                continue;
-            };
-
-            let (vertices, indices) = native_image_quad(image);
-            let vertex_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("native_image_vb"),
-                    contents: bytemuck::cast_slice(&vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-            let index_buffer = self
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("native_image_ib"),
-                    contents: bytemuck::cast_slice(&indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
-
-            let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("native_image_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-
-            if let Some(image_pipeline) = self.image_pipeline.as_ref() {
-                if let Some((x, y, width, height)) = scissor {
-                    render_pass.set_scissor_rect(x, y, width, height);
-                }
-                render_pass.set_pipeline(&image_pipeline.pipeline);
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                render_pass.set_bind_group(1, &cached.bind_group, &[]);
-                render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-                render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-                render_pass.draw_indexed(0..indices.len() as u32, 0, 0..1);
-            }
-        }
-    }
-}
-
-fn native_image_quad(image: &DeferredImageRender) -> ([Vertex; 4], [u32; 6]) {
+pub(super) fn native_image_quad(image: &DeferredImageRender) -> ([Vertex; 4], [u32; 6]) {
     let color = [1.0f32, 1.0, 1.0, 1.0];
     let vertices = [
         Vertex {

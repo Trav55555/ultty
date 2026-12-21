@@ -307,7 +307,7 @@ pub struct Renderer {
     /// Whether active animations exist (spinners, animated progress)
     has_animations: bool,
     /// Cached native session GPU buffers.
-    cached_native_buffers: NativeBufferCache<NativeBufferSet>,
+    cached_native_buffers: NativeBufferCache,
     /// The glyph atlas epoch those buffers' UVs belong to.
     cached_native_atlas_epoch: u64,
     /// Where those buffers drew inline surfaces; when a surface moves
@@ -337,55 +337,69 @@ pub struct Renderer {
 }
 
 /// Uploaded native vertices: vertex buffer, index buffer, index range, and
-/// the scissor rectangle they are drawn within (a pane of a split tab).
-type NativeBufferSet = (
-    wgpu::Buffer,
-    wgpu::Buffer,
-    std::ops::Range<u32>,
-    Option<native_render::Scissor>,
-);
+/// A slice of a cached native vertex/index buffer pair drawn within an optional scissor.
+#[derive(Debug, PartialEq, Eq)]
+struct NativeBufferSlice {
+    buffer: usize,
+    indices: std::ops::Range<u32>,
+    scissor: Option<native_render::Scissor>,
+}
 
-struct NativeBufferCache<T> {
-    bg: Vec<T>,
-    text: Vec<T>,
+/// A pre-uploaded native image quad drawn within an optional scissor.
+struct NativeImageSlice {
+    buffer: usize,
+    indices: std::ops::Range<u32>,
+    resource: NativeResourceKey,
+    scissor: Option<native_render::Scissor>,
+}
+
+#[derive(Default)]
+struct NativeBufferCache {
+    buffers: Vec<(wgpu::Buffer, wgpu::Buffer)>,
+    bg: Vec<NativeBufferSlice>,
+    text: Vec<NativeBufferSlice>,
+    images: Vec<NativeImageSlice>,
     order: Vec<NativeBufferDraw>,
 }
 
 enum NativeBufferDraw {
     Background(usize),
     Text(usize),
-    Image(DeferredImageRender, Option<native_render::Scissor>),
+    Image(usize),
 }
 
-impl<T> Default for NativeBufferCache<T> {
-    fn default() -> Self {
-        Self {
-            bg: Vec::new(),
-            text: Vec::new(),
-            order: Vec::new(),
-        }
-    }
-}
-
-impl<T> NativeBufferCache<T> {
+impl NativeBufferCache {
     fn is_empty(&self) -> bool {
         self.order.is_empty()
     }
 
     fn clear(&mut self) {
+        self.buffers.clear();
         self.bg.clear();
         self.text.clear();
+        self.images.clear();
         self.order.clear();
     }
 
-    fn push_bg(&mut self, buffer_set: T) {
-        self.order.push(NativeBufferDraw::Background(self.bg.len()));
-        self.bg.push(buffer_set);
+    fn push_buffers(&mut self, buffers: (wgpu::Buffer, wgpu::Buffer)) -> usize {
+        let index = self.buffers.len();
+        self.buffers.push(buffers);
+        index
     }
 
-    fn push_text(&mut self, buffer_set: T) {
+    fn push_bg(&mut self, slice: NativeBufferSlice) {
+        self.order.push(NativeBufferDraw::Background(self.bg.len()));
+        self.bg.push(slice);
+    }
+
+    fn push_text(&mut self, slice: NativeBufferSlice) {
         self.order.push(NativeBufferDraw::Text(self.text.len()));
-        self.text.push(buffer_set);
+        self.text.push(slice);
+    }
+
+    fn push_image(&mut self, slice: NativeImageSlice) {
+        self.order.push(NativeBufferDraw::Image(self.images.len()));
+        self.images.push(slice);
     }
 }
 
@@ -2526,14 +2540,50 @@ mod tests {
     #[test]
     fn native_buffer_cache_accumulates_multiple_sessions() {
         let mut cache = NativeBufferCache::default();
+        let s1_bg = NativeBufferSlice {
+            buffer: 0,
+            indices: 0..6,
+            scissor: None,
+        };
+        let s1_text = NativeBufferSlice {
+            buffer: 1,
+            indices: 0..12,
+            scissor: None,
+        };
+        let s2_bg = NativeBufferSlice {
+            buffer: 2,
+            indices: 0..6,
+            scissor: Some((10, 0, 100, 50)),
+        };
+        let s2_text = NativeBufferSlice {
+            buffer: 3,
+            indices: 0..18,
+            scissor: Some((10, 0, 100, 50)),
+        };
 
-        cache.push_bg("session-1-bg");
-        cache.push_text("session-1-text");
-        cache.push_bg("session-2-bg");
-        cache.push_text("session-2-text");
+        cache.push_bg(NativeBufferSlice {
+            buffer: 0,
+            indices: 0..6,
+            scissor: None,
+        });
+        cache.push_text(NativeBufferSlice {
+            buffer: 1,
+            indices: 0..12,
+            scissor: None,
+        });
+        cache.push_bg(NativeBufferSlice {
+            buffer: 2,
+            indices: 0..6,
+            scissor: Some((10, 0, 100, 50)),
+        });
+        cache.push_text(NativeBufferSlice {
+            buffer: 3,
+            indices: 0..18,
+            scissor: Some((10, 0, 100, 50)),
+        });
 
-        assert_eq!(cache.bg, vec!["session-1-bg", "session-2-bg"]);
-        assert_eq!(cache.text, vec!["session-1-text", "session-2-text"]);
+        assert_eq!(cache.bg, vec![s1_bg, s2_bg]);
+        assert_eq!(cache.text, vec![s1_text, s2_text]);
         assert!(matches!(
             cache.order.as_slice(),
             [
@@ -2549,8 +2599,16 @@ mod tests {
     #[test]
     fn native_buffer_cache_clear_drops_all_sessions() {
         let mut cache = NativeBufferCache::default();
-        cache.push_bg("session-1-bg");
-        cache.push_text("session-2-text");
+        cache.push_bg(NativeBufferSlice {
+            buffer: 0,
+            indices: 0..6,
+            scissor: None,
+        });
+        cache.push_text(NativeBufferSlice {
+            buffer: 1,
+            indices: 0..6,
+            scissor: None,
+        });
 
         cache.clear();
 

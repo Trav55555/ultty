@@ -2,8 +2,16 @@
 
 use wgpu::util::DeviceExt;
 
+use super::images::native_image_quad;
 use super::{NativePrimitive, NativeVertices, Renderer, Scissor};
-use crate::renderer::{NativeBufferDraw, Vertex};
+use crate::renderer::{NativeBufferDraw, NativeBufferSlice, NativeImageSlice, Vertex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativePassPipeline {
+    Bg,
+    Text,
+    Image,
+}
 
 impl Renderer {
     pub(crate) fn has_cached_native_buffers(&self) -> bool {
@@ -33,38 +41,57 @@ impl Renderer {
         self.prev_text_count = (text_vertices.len(), text_indices.len());
         self.cached_native_atlas_epoch = self.text_renderer.atlas_epoch();
 
-        let backgrounds = self.upload_native_buffers(bg_vertices, bg_indices, "native_bg");
-        let text = self.upload_native_buffers(text_vertices, text_indices, "native_text");
+        let bg_buffer = self
+            .upload_native_buffers(bg_vertices, bg_indices, "native_bg")
+            .map(|buffers| self.cached_native_buffers.push_buffers(buffers));
+        let text_buffer = self
+            .upload_native_buffers(text_vertices, text_indices, "native_text")
+            .map(|buffers| self.cached_native_buffers.push_buffers(buffers));
+        let image_buffer = if deferred_images.is_empty() {
+            None
+        } else {
+            let mut image_vertices = Vec::with_capacity(deferred_images.len() * 4);
+            let mut image_indices = Vec::with_capacity(deferred_images.len() * 6);
+            for image in deferred_images {
+                let base = image_vertices.len() as u32;
+                let (verts, idxs) = native_image_quad(image);
+                image_vertices.extend_from_slice(&verts);
+                image_indices.extend(idxs.into_iter().map(|i| base + i));
+            }
+            self.upload_native_buffers(&image_vertices, &image_indices, "native_image")
+                .map(|buffers| self.cached_native_buffers.push_buffers(buffers))
+        };
         let first = self.cached_native_buffers.order.len();
         for primitive in order {
             match primitive {
                 NativePrimitive::Background(range) => {
-                    if let Some((vertices, indices)) = &backgrounds {
-                        self.cached_native_buffers.push_bg((
-                            vertices.clone(),
-                            indices.clone(),
-                            range.clone(),
+                    if let Some(buffer) = bg_buffer {
+                        self.cached_native_buffers.push_bg(NativeBufferSlice {
+                            buffer,
+                            indices: range.clone(),
                             scissor,
-                        ));
+                        });
                     }
                 }
                 NativePrimitive::Text(range) => {
-                    if let Some((vertices, indices)) = &text {
-                        self.cached_native_buffers.push_text((
-                            vertices.clone(),
-                            indices.clone(),
-                            range.clone(),
+                    if let Some(buffer) = text_buffer {
+                        self.cached_native_buffers.push_text(NativeBufferSlice {
+                            buffer,
+                            indices: range.clone(),
                             scissor,
-                        ));
+                        });
                     }
                 }
                 NativePrimitive::Image(index) => {
-                    self.cached_native_buffers
-                        .order
-                        .push(NativeBufferDraw::Image(
-                            deferred_images[*index].clone(),
+                    if let Some(buffer) = image_buffer {
+                        let start = (*index as u32) * 6;
+                        self.cached_native_buffers.push_image(NativeImageSlice {
+                            buffer,
+                            indices: start..start + 6,
+                            resource: deferred_images[*index].resource,
                             scissor,
-                        ))
+                        });
+                    }
                 }
             }
         }
@@ -114,119 +141,123 @@ impl Renderer {
         view: &wgpu::TextureView,
         order: &[NativeBufferDraw],
     ) {
+        if order.is_empty() {
+            return;
+        }
+        let (surf_w, surf_h) = self.surface_size();
+        if surf_w == 0 || surf_h == 0 {
+            return;
+        }
+        let full_scissor = (0, 0, surf_w, surf_h);
+
+        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("native_ui_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+
+        let mut active_pipeline: Option<NativePassPipeline> = None;
+        let mut active_buffer: Option<usize> = None;
+        let mut active_scissor = full_scissor;
+
         for draw in order {
             match draw {
                 NativeBufferDraw::Background(index) => {
-                    let (vertex_buffer, index_buffer, indices, scissor) =
-                        &self.cached_native_buffers.bg[*index];
-                    self.draw_native_bg_buffers(
-                        encoder,
-                        view,
-                        vertex_buffer,
-                        index_buffer,
-                        indices.clone(),
-                        *scissor,
-                        "native_bg_pass_cached",
-                    );
+                    let slice = &self.cached_native_buffers.bg[*index];
+                    let target_scissor = slice.scissor.unwrap_or(full_scissor);
+                    if target_scissor != active_scissor {
+                        render_pass.set_scissor_rect(
+                            target_scissor.0,
+                            target_scissor.1,
+                            target_scissor.2,
+                            target_scissor.3,
+                        );
+                        active_scissor = target_scissor;
+                    }
+                    if active_pipeline != Some(NativePassPipeline::Bg) {
+                        render_pass.set_pipeline(self.bg_pipeline.pipeline());
+                        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        active_pipeline = Some(NativePassPipeline::Bg);
+                    }
+                    if active_buffer != Some(slice.buffer) {
+                        let (vb, ib) = &self.cached_native_buffers.buffers[slice.buffer];
+                        render_pass.set_vertex_buffer(0, vb.slice(..));
+                        render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        active_buffer = Some(slice.buffer);
+                    }
+                    render_pass.draw_indexed(slice.indices.clone(), 0, 0..1);
                 }
                 NativeBufferDraw::Text(index) => {
-                    let (vertex_buffer, index_buffer, indices, scissor) =
-                        &self.cached_native_buffers.text[*index];
-                    self.draw_native_text_buffers(
-                        encoder,
-                        view,
-                        vertex_buffer,
-                        index_buffer,
-                        indices.clone(),
-                        *scissor,
-                        "native_text_pass_cached",
-                    );
+                    let slice = &self.cached_native_buffers.text[*index];
+                    let target_scissor = slice.scissor.unwrap_or(full_scissor);
+                    if target_scissor != active_scissor {
+                        render_pass.set_scissor_rect(
+                            target_scissor.0,
+                            target_scissor.1,
+                            target_scissor.2,
+                            target_scissor.3,
+                        );
+                        active_scissor = target_scissor;
+                    }
+                    if active_pipeline != Some(NativePassPipeline::Text) {
+                        render_pass.set_pipeline(self.text_renderer.pipeline());
+                        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
+                        active_pipeline = Some(NativePassPipeline::Text);
+                    }
+                    if active_buffer != Some(slice.buffer) {
+                        let (vb, ib) = &self.cached_native_buffers.buffers[slice.buffer];
+                        render_pass.set_vertex_buffer(0, vb.slice(..));
+                        render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        active_buffer = Some(slice.buffer);
+                    }
+                    render_pass.draw_indexed(slice.indices.clone(), 0, 0..1);
                 }
-                NativeBufferDraw::Image(image, scissor) => self.render_deferred_native_images(
-                    encoder,
-                    view,
-                    std::slice::from_ref(image),
-                    *scissor,
-                ),
+                NativeBufferDraw::Image(index) => {
+                    let slice = &self.cached_native_buffers.images[*index];
+                    let Some(image_pipeline) = self.image_pipeline.as_ref() else {
+                        continue;
+                    };
+                    let Some(cached) = self.native_image_cache.get(&slice.resource) else {
+                        continue;
+                    };
+                    let target_scissor = slice.scissor.unwrap_or(full_scissor);
+                    if target_scissor != active_scissor {
+                        render_pass.set_scissor_rect(
+                            target_scissor.0,
+                            target_scissor.1,
+                            target_scissor.2,
+                            target_scissor.3,
+                        );
+                        active_scissor = target_scissor;
+                    }
+                    if active_pipeline != Some(NativePassPipeline::Image) {
+                        render_pass.set_pipeline(&image_pipeline.pipeline);
+                        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+                        active_pipeline = Some(NativePassPipeline::Image);
+                    }
+                    render_pass.set_bind_group(1, &cached.bind_group, &[]);
+                    if active_buffer != Some(slice.buffer) {
+                        let (vb, ib) = &self.cached_native_buffers.buffers[slice.buffer];
+                        render_pass.set_vertex_buffer(0, vb.slice(..));
+                        render_pass.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
+                        active_buffer = Some(slice.buffer);
+                    }
+                    render_pass.draw_indexed(slice.indices.clone(), 0, 0..1);
+                }
             }
         }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_native_bg_buffers(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        vertex_buffer: &wgpu::Buffer,
-        index_buffer: &wgpu::Buffer,
-        indices: std::ops::Range<u32>,
-        scissor: Option<Scissor>,
-        label: &'static str,
-    ) {
-        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        if let Some((x, y, width, height)) = scissor {
-            render_pass.set_scissor_rect(x, y, width, height);
-        }
-        render_pass.set_pipeline(self.bg_pipeline.pipeline());
-        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        render_pass.draw_indexed(indices, 0, 0..1);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_native_text_buffers(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        view: &wgpu::TextureView,
-        vertex_buffer: &wgpu::Buffer,
-        index_buffer: &wgpu::Buffer,
-        indices: std::ops::Range<u32>,
-        scissor: Option<Scissor>,
-        label: &'static str,
-    ) {
-        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-
-        if let Some((x, y, width, height)) = scissor {
-            render_pass.set_scissor_rect(x, y, width, height);
-        }
-        render_pass.set_pipeline(self.text_renderer.pipeline());
-        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-        render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
-        render_pass.set_vertex_buffer(0, vertex_buffer.slice(..));
-        render_pass.set_index_buffer(index_buffer.slice(..), wgpu::IndexFormat::Uint32);
-        render_pass.draw_indexed(indices, 0, 0..1);
     }
 }
 
@@ -406,7 +437,7 @@ mod tests {
             .sort_by_key(|draw| match draw {
                 crate::renderer::NativeBufferDraw::Background(_) => 0,
                 crate::renderer::NativeBufferDraw::Text(_) => 1,
-                crate::renderer::NativeBufferDraw::Image(_, _) => 2,
+                crate::renderer::NativeBufferDraw::Image(_) => 2,
             });
         let background_first = capture(&mut renderer, &terminal, &session, &path);
         assert_ne!(

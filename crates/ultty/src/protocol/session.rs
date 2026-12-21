@@ -25,9 +25,9 @@ use std::os::unix::net::UnixStream;
 use bytes::BytesMut;
 use tracing::{debug, error, info, warn};
 use ultty_protocol::{
-    AppMessage, Dimension, Display, FlexDirection, FrameId, LayoutTrigger, PushedOverride,
-    RegionId, TerminalMessage, CAP_APPEND_CONTENT, CAP_INLINE_SURFACES, CAP_INPUT_CURSOR,
-    CAP_LAYOUT_FLEXBOX, CAP_OVERRIDE_PUSH, CAP_REGION_METADATA, CAP_SEMANTICS,
+    AppMessage, ComputedRegionLayout, Dimension, Display, FlexDirection, FrameId, LayoutTrigger,
+    PushedOverride, RegionId, TerminalMessage, CAP_APPEND_CONTENT, CAP_INLINE_SURFACES,
+    CAP_INPUT_CURSOR, CAP_LAYOUT_FLEXBOX, CAP_OVERRIDE_PUSH, CAP_REGION_METADATA, CAP_SEMANTICS,
     CAP_SEMANTIC_ACTIONS, CAP_STREAM_LIFECYCLE, CAP_WIDGET_SCROLL, PROTOCOL_VERSION,
 };
 #[cfg(test)]
@@ -122,6 +122,9 @@ pub struct NativeSession {
     text_bytes_bound: usize,
     /// Layout engine.
     layout: LayoutEngine,
+    /// Last computed layout, reused on content/style/scroll-only frames when neither
+    /// the region tree nor constraints changed.
+    cached_layout: Option<Vec<ComputedRegionLayout>>,
     /// How the app is connected.
     link: Link,
     /// For a socket session, the process that connected (`SO_PEERCRED`).
@@ -325,6 +328,7 @@ impl NativeSession {
             scene,
             text_bytes_bound: 0,
             layout: LayoutEngine::new(),
+            cached_layout: None,
             link,
             peer_pid: None,
             read_buf: BytesMut::with_capacity(8192),
@@ -579,16 +583,48 @@ impl NativeSession {
         trigger: LayoutTrigger,
     ) -> io::Result<()> {
         let layout_start = std::time::Instant::now();
-        let regions = match self.layout.compute_scene_layout(
-            &mut self.scene,
-            self.viewport_width,
-            self.viewport_height,
-        ) {
-            Ok(regions) => regions,
-            Err(e) => {
-                warn!("Session {} layout error: {}", self.session_id, e);
-                self.queue_protocol_error(errors::NativeProtocolError::layout_failed(e));
-                return Ok(());
+        let needs_recompute =
+            self.tree_dirty || self.constraints_dirty || trigger == LayoutTrigger::Resize;
+        let regions = if !needs_recompute {
+            if let Some(cached) = self.cached_layout.as_ref() {
+                for &id in &self.dirty_regions {
+                    if let Some(region) = self.scene.get_mut(id) {
+                        region.dirty = false;
+                    }
+                }
+                cached.clone()
+            } else {
+                match self.layout.compute_scene_layout(
+                    &mut self.scene,
+                    self.viewport_width,
+                    self.viewport_height,
+                ) {
+                    Ok(regions) => {
+                        self.cached_layout = Some(regions.clone());
+                        regions
+                    }
+                    Err(e) => {
+                        warn!("Session {} layout error: {}", self.session_id, e);
+                        self.queue_protocol_error(errors::NativeProtocolError::layout_failed(e));
+                        return Ok(());
+                    }
+                }
+            }
+        } else {
+            match self.layout.compute_scene_layout(
+                &mut self.scene,
+                self.viewport_width,
+                self.viewport_height,
+            ) {
+                Ok(regions) => {
+                    self.cached_layout = Some(regions.clone());
+                    regions
+                }
+                Err(e) => {
+                    warn!("Session {} layout error: {}", self.session_id, e);
+                    self.queue_protocol_error(errors::NativeProtocolError::layout_failed(e));
+                    return Ok(());
+                }
             }
         };
         self.last_layout_duration = Some(layout_start.elapsed());
@@ -3730,5 +3766,93 @@ mod tests {
             .set_surface_view(RegionId::new(5), Some(0), false)
             .unwrap();
         assert!(moved(&session), "scrolled off the screen");
+    }
+
+    #[test]
+    fn poll_drains_frame_larger_than_4kib_in_one_call() {
+        use std::io::Write;
+        use ultty_protocol::{Encode, TextContent};
+
+        let (server, mut peer) = UnixStream::pair().unwrap();
+        let mut session = NativeSession::new(server, 1, TabId::new(0)).unwrap();
+        negotiate_all_test_capabilities(&mut session);
+        run_frame(&mut session, 1, vec![create_region(1, 0)]);
+        session.write_buf.clear();
+
+        let payload = "x".repeat(20 * 1024);
+        let mut wire = BytesMut::new();
+        AppMessage::BeginFrame {
+            frame_id: FrameId(2),
+        }
+        .encode(&mut wire);
+        AppMessage::SetContent {
+            id: RegionId::new(1),
+            content: Content::Text(TextContent::new(payload.clone())),
+        }
+        .encode(&mut wire);
+        AppMessage::EndFrame {
+            frame_id: FrameId(2),
+        }
+        .encode(&mut wire);
+        peer.write_all(&wire).unwrap();
+
+        assert!(session.poll().unwrap());
+        let region = session.scene().get(RegionId::new(1)).unwrap();
+        assert_eq!(region.content, Content::Text(TextContent::new(payload)));
+    }
+
+    #[test]
+    fn content_only_frame_reuses_cached_layout_and_updates_on_constraint_change() {
+        use ultty_protocol::{Constraints, TextContent};
+
+        let mut session = make_session();
+        negotiate_all_test_capabilities(&mut session);
+        run_frame(
+            &mut session,
+            1,
+            vec![AppMessage::CreateRegion {
+                id: RegionId::new(1),
+                parent: RegionId::ROOT,
+                insert_index: -1,
+                constraints: Constraints {
+                    width: Dimension::Cells(20.0),
+                    height: Dimension::Cells(4.0),
+                    ..Default::default()
+                },
+                style: Style::default(),
+            }],
+        );
+        let initial_cached = session.cached_layout.clone().expect("layout cached");
+        assert!(initial_cached
+            .iter()
+            .any(|r| r.id == RegionId::new(1) && (r.width - 20.0).abs() < 0.01));
+
+        run_frame(
+            &mut session,
+            2,
+            vec![AppMessage::SetContent {
+                id: RegionId::new(1),
+                content: Content::Text(TextContent::new("hello")),
+            }],
+        );
+        assert_eq!(session.cached_layout.as_ref(), Some(&initial_cached));
+        assert!(!session.scene().get(RegionId::new(1)).unwrap().dirty);
+
+        run_frame(
+            &mut session,
+            3,
+            vec![AppMessage::SetConstraints {
+                id: RegionId::new(1),
+                constraints: Constraints {
+                    width: Dimension::Cells(35.0),
+                    height: Dimension::Cells(6.0),
+                    ..Default::default()
+                },
+            }],
+        );
+        let updated = session.cached_layout.as_ref().expect("layout updated");
+        assert!(updated
+            .iter()
+            .any(|r| r.id == RegionId::new(1) && (r.width - 35.0).abs() < 0.01));
     }
 }

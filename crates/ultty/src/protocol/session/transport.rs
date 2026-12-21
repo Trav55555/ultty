@@ -10,6 +10,7 @@ use super::errors::NativeProtocolError;
 use super::{Link, NativeSession, MAX_READ_BUF};
 
 const MAX_WRITE_BUF: usize = 16 * 1024 * 1024;
+const MAX_READ_PER_POLL: usize = 4 * 1024 * 1024;
 
 impl NativeSession {
     /// Read data from socket into the session read buffer.
@@ -18,23 +19,44 @@ impl NativeSession {
             // In-band input is pushed by the server, never read here.
             return Err(io::ErrorKind::WouldBlock.into());
         };
-        let mut temp = [0u8; 4096];
-        let n = stream.read(&mut temp)?;
-        if n > 0 {
-            self.read_buf.extend_from_slice(&temp[..n]);
-            self.last_activity = std::time::Instant::now();
-            if self.read_buf.len() > MAX_READ_BUF {
-                warn!(
-                    "Session {} read buffer exceeded {} bytes, disconnecting",
-                    self.session_id, MAX_READ_BUF
-                );
-                return Err(io::Error::new(
-                    io::ErrorKind::OutOfMemory,
-                    "read buffer exceeded maximum size",
-                ));
+        let mut temp = [0u8; 65536];
+        let mut total = 0usize;
+        while total < MAX_READ_PER_POLL {
+            match stream.read(&mut temp) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.read_buf.extend_from_slice(&temp[..n]);
+                    total += n;
+                    if self.read_buf.len() > MAX_READ_BUF {
+                        warn!(
+                            "Session {} read buffer exceeded {} bytes, disconnecting",
+                            self.session_id, MAX_READ_BUF
+                        );
+                        return Err(io::Error::new(
+                            io::ErrorKind::OutOfMemory,
+                            "read buffer exceeded maximum size",
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if total == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
+                Err(e) => {
+                    if total == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
             }
         }
-        Ok(n)
+        if total > 0 {
+            self.last_activity = std::time::Instant::now();
+        }
+        Ok(total)
     }
 
     /// Try to decode a complete message from the session read buffer.
@@ -117,24 +139,20 @@ impl NativeSession {
 
     /// Queue a terminal message for the client.
     pub(super) fn send_message(&mut self, msg: &TerminalMessage) -> io::Result<()> {
-        let mut encoded = bytes::BytesMut::new();
-        msg.encode(&mut encoded);
         let outgoing = match &self.link {
             Link::InBand { outgoing, .. } => outgoing.len(),
             Link::Socket(_) => 0,
         };
-        if outgoing
-            .saturating_add(self.write_buf.len())
-            .saturating_add(encoded.len())
-            > MAX_WRITE_BUF
-        {
+        let prev_len = self.write_buf.len();
+        msg.encode(&mut self.write_buf);
+        if outgoing.saturating_add(self.write_buf.len()) > MAX_WRITE_BUF {
+            self.write_buf.truncate(prev_len);
             self.output_overflow = true;
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
                 "native output queue is full",
             ));
         }
-        self.write_buf.extend_from_slice(&encoded);
         debug!("Session {} queued message: {:?}", self.session_id, msg);
         Ok(())
     }

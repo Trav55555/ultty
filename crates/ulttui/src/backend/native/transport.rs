@@ -5,7 +5,7 @@ use std::os::fd::AsRawFd;
 use std::time::Duration;
 
 use bytes::Buf;
-use ultty_protocol::{AppMessage, Decode, Encode, TerminalMessage, FRAME_MAGIC};
+use ultty_protocol::{AppMessage, Decode, Encode, FrameId, TerminalMessage, FRAME_MAGIC};
 
 use super::NativeBackend;
 
@@ -61,13 +61,34 @@ impl NativeBackend {
     }
 
     pub(super) fn send_message(&mut self, msg: &AppMessage) -> crate::Result<()> {
-        let bytes = msg.encode_to_bytes();
+        self.write_buf.clear();
+        msg.encode(&mut self.write_buf);
+        self.flush_write_buf()
+    }
+
+    /// Encode a complete frame (`BeginFrame`, messages, `EndFrame`) into the
+    /// reusable write buffer and flush it in a single write.
+    pub(super) fn send_frame(
+        &mut self,
+        frame_id: FrameId,
+        messages: &[AppMessage],
+    ) -> crate::Result<()> {
+        self.write_buf.clear();
+        AppMessage::BeginFrame { frame_id }.encode(&mut self.write_buf);
+        for msg in messages {
+            msg.encode(&mut self.write_buf);
+        }
+        AppMessage::EndFrame { frame_id }.encode(&mut self.write_buf);
+        self.flush_write_buf()
+    }
+
+    fn flush_write_buf(&mut self) -> crate::Result<()> {
         if let Some(tty) = self.in_band.as_mut() {
-            tty.write_frames(&bytes)?;
+            tty.write_frames(&self.write_buf)?;
             return Ok(());
         }
         let stream = self.stream.as_mut().ok_or(crate::Error::NotConnected)?;
-        stream.write_all(&bytes)?;
+        stream.write_all(&self.write_buf)?;
         Ok(())
     }
 
@@ -94,7 +115,7 @@ impl NativeBackend {
         }
         let stream = self.stream.as_mut().ok_or(crate::Error::NotConnected)?;
 
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 65536];
         let mut wait = timeout;
         loop {
             // The socket blocks (for writes); read only what has arrived.

@@ -12,7 +12,7 @@ mod cache;
 mod images;
 mod widgets;
 
-fn selectable_chunk_end(text: &str, start: usize, columns: usize) -> Option<usize> {
+fn selectable_chunk(text: &str, start: usize, columns: usize) -> Option<(usize, usize)> {
     use unicode_segmentation::UnicodeSegmentation;
     let mut end = start;
     let mut used = 0;
@@ -24,7 +24,12 @@ fn selectable_chunk_end(text: &str, start: usize, columns: usize) -> Option<usiz
         used += width;
         end = start + offset + grapheme.len();
     }
-    (end > start).then_some(end)
+    (end > start).then_some((end, used))
+}
+
+#[cfg(test)]
+fn selectable_chunk_end(text: &str, start: usize, columns: usize) -> Option<usize> {
+    selectable_chunk(text, start, columns).map(|(end, _)| end)
 }
 
 // Keep a grapheme in one shaping run even when its source styles differ.
@@ -725,7 +730,10 @@ impl Renderer {
                     } else {
                         &rich_text.spans
                     };
-                    for span in spans {
+                    'spans: for span in spans {
+                        if cy + line_idx as f32 * cell_h >= clip_max_y {
+                            break 'spans;
+                        }
                         let resolved = span
                             .style
                             .fg
@@ -751,6 +759,9 @@ impl Renderer {
 
                         if max_cols == 0 {
                             let span_y = cy + line_idx as f32 * cell_h;
+                            if span_y + cell_h <= clip_min_y || span_y >= clip_max_y {
+                                break 'spans;
+                            }
                             let (verts, idxs, advance) =
                                 self.text_renderer.build_styled_text_vertices(
                                     &span.text, cursor_x, span_y, fg_color, bold, italic,
@@ -777,6 +788,9 @@ impl Renderer {
                                 cursor_x = cx;
                                 line_idx += 1;
                             }
+                            if cy + line_idx as f32 * cell_h >= clip_max_y {
+                                break 'spans;
+                            }
 
                             let mut byte_pos = 0usize;
 
@@ -787,20 +801,50 @@ impl Renderer {
                                 if cols_left == 0 {
                                     cursor_x = cx;
                                     line_idx += 1;
+                                    if cy + line_idx as f32 * cell_h >= clip_max_y {
+                                        break 'spans;
+                                    }
                                     continue;
                                 }
 
-                                let chunk_end = if selectable {
-                                    selectable_chunk_end(segment, byte_pos, cols_left)
+                                let (chunk_end, selectable_cells) = if selectable {
+                                    let Some((end, used)) =
+                                        selectable_chunk(segment, byte_pos, cols_left)
+                                    else {
+                                        break;
+                                    };
+                                    (end, used)
                                 } else {
-                                    next_display_width_chunk_end(segment, byte_pos, cols_left)
-                                };
-                                let Some(chunk_end) = chunk_end else {
-                                    break;
+                                    let Some(end) =
+                                        next_display_width_chunk_end(segment, byte_pos, cols_left)
+                                    else {
+                                        break;
+                                    };
+                                    (end, 0)
                                 };
                                 let chunk = &segment[byte_pos..chunk_end];
 
                                 let span_y = cy + line_idx as f32 * cell_h;
+                                if span_y >= clip_max_y {
+                                    break 'spans;
+                                }
+                                if span_y + cell_h <= clip_min_y {
+                                    if chunk_end == segment.len() {
+                                        let cells = if selectable {
+                                            selectable_cells
+                                        } else {
+                                            chunk.chars().count()
+                                        };
+                                        cursor_x += cells as f32 * cell_w;
+                                    }
+                                    byte_pos = chunk_end;
+                                    if byte_pos < segment.len() {
+                                        cursor_x = cx;
+                                        line_idx += 1;
+                                    }
+                                    continue;
+                                }
+
                                 let (verts, idxs, advance) = if selectable {
                                     self.text_renderer.build_cell_text_vertices(
                                         chunk, cursor_x, span_y, fg_color, bold, italic,

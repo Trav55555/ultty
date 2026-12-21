@@ -20,6 +20,7 @@ pub struct Table {
     rows: Vec<Vec<String>>,
     selected: usize,
     column_widths: Vec<f32>,
+    max_columns: usize,
 }
 
 impl std::fmt::Debug for Table {
@@ -46,6 +47,10 @@ impl Table {
 
     pub fn headers(mut self, headers: Vec<impl Into<String>>) -> Self {
         self.headers = headers.into_iter().map(Into::into).collect();
+        self.max_columns = self
+            .headers
+            .len()
+            .max(self.rows.iter().map(Vec::len).max().unwrap_or(0));
         self
     }
 
@@ -54,6 +59,10 @@ impl Table {
             .into_iter()
             .map(|row| row.into_iter().map(Into::into).collect())
             .collect();
+        self.max_columns = self
+            .headers
+            .len()
+            .max(self.rows.iter().map(Vec::len).max().unwrap_or(0));
         self
     }
 
@@ -99,9 +108,7 @@ impl Table {
     }
 
     fn column_count(&self) -> usize {
-        self.headers
-            .len()
-            .max(self.rows.iter().map(Vec::len).max().unwrap_or(0))
+        self.max_columns
     }
 
     /// Native row `index` (0 is the header row) with `cells`.
