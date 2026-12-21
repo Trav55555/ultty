@@ -317,8 +317,8 @@ pub fn serve_stdio(mut input: impl Read, mut output: impl Write) -> io::Result<(
                 "repeated Hello refused",
             ));
         }
-        let response = transport::exchange_local(&mut stream, &request)?;
-        wire::write(&mut output, &response, wire::MAX_RESPONSE_BYTES)?;
+        wire::write(&mut stream, &request, wire::MAX_REQUEST_BYTES)?;
+        wire::forward_frame(&mut stream, &mut output, wire::MAX_RESPONSE_BYTES)?;
     }
     Ok(())
 }

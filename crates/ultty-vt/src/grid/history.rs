@@ -639,6 +639,31 @@ impl<'a> HistoryRow<'a> {
         })
     }
 
+    /// Upper bound on non-blank cells stored for this row.
+    #[inline]
+    pub(super) fn used_len(self) -> u16 {
+        self.head.len
+    }
+
+    /// Whether this row holds any multi-codepoint grapheme extras.
+    #[inline]
+    pub(super) fn has_graphemes(self) -> bool {
+        !self.extras().is_empty()
+    }
+
+    /// The stored ASCII bytes and shared cell style when this row is stored in
+    /// [`Form::Ascii`].
+    #[inline]
+    pub(super) fn uniform_ascii(self) -> Option<(&'a [u8], Cell)> {
+        if self.head.form() != Form::Ascii {
+            return None;
+        }
+        let start = self.head.offset as usize;
+        let bytes = &self.page.ascii[start..start + usize::from(self.head.len)];
+        let template = self.style.cell(' ', CellFlags::NONE);
+        Some((bytes, template))
+    }
+
     /// The row's grapheme extras, by column.
     #[inline]
     fn extras(self) -> &'a [Extra] {

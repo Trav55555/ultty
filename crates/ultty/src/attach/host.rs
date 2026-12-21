@@ -666,7 +666,11 @@ pub fn serve_until(
         if stopping.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(());
         }
-        host.runtime.wait(Duration::from_millis(10))?;
+        if server.has_pending_output() {
+            server.wait_writable(Duration::from_millis(5));
+        } else {
+            host.runtime.wait(Duration::from_millis(10))?;
+        }
     }
 }
 
