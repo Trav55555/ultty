@@ -55,6 +55,36 @@ impl<'a> RowView<'a> {
         }
     }
 
+    /// Upper bound on non-blank columns in this row.
+    #[inline]
+    pub(crate) fn used_cols(&self) -> u16 {
+        match &self.inner {
+            Inner::Screen { row, .. } => row.used_cells().len() as u16,
+            Inner::History(row) => row.used_len(),
+            Inner::Row(row) => row.width(),
+        }
+    }
+
+    /// Whether this row may contain multi-codepoint grapheme extras.
+    #[inline]
+    pub(crate) fn has_graphemes(&self) -> bool {
+        match &self.inner {
+            Inner::Screen { row, .. } => row.has_graphemes(),
+            Inner::History(row) => row.has_graphemes(),
+            Inner::Row(_) => true,
+        }
+    }
+
+    /// Contiguous ASCII bytes and shared template cell when this row is stored
+    /// in compact uniform ASCII form.
+    #[inline]
+    pub(crate) fn uniform_ascii(&self) -> Option<(&[u8], Cell)> {
+        match &self.inner {
+            Inner::History(row) => row.uniform_ascii(),
+            Inner::Screen { .. } | Inner::Row(_) => None,
+        }
+    }
+
     /// The number of columns.
     pub fn width(&self) -> u16 {
         match &self.inner {

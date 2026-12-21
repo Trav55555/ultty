@@ -790,8 +790,9 @@ impl BufferSnapshot {
                 })
             })
             .collect();
+        let has_anchors = !anchors.is_empty();
         let live_tag = |tag: u16| {
-            if anchors.iter().any(|anchor| anchor.tag == tag) {
+            if has_anchors && tag != 0 && anchors.iter().any(|anchor| anchor.tag == tag) {
                 tag
             } else {
                 0
@@ -802,35 +803,34 @@ impl BufferSnapshot {
         let mut style_index = StyleIndex::default();
         for index in retained..buffer.total_lines() {
             let row = buffer.row_at(index).ok_or("missing snapshot row")?;
-            let used = (0..row.width())
-                .rev()
-                .find(|&col| row.cell(col).is_some_and(|cell| !cell.is_default()))
-                .map_or(0, |col| col + 1);
             charge(budget, ROW_COST)?;
-            let mut text = String::with_capacity(usize::from(used));
-            let mut runs: Vec<[u32; 2]> = Vec::new();
-            let mut extras = Vec::new();
-            for col in 0..used {
-                let cell = row.cell(col).ok_or("missing snapshot cell")?;
-                text.push(cell.char());
-                charge(budget, cell.char().len_utf8())?;
-                if let Some(extra) = row.grapheme_extra(col).filter(|extra| !extra.is_empty()) {
-                    let extra: String = extra.iter().collect();
-                    charge(budget, CLUSTER_COST + extra.len())?;
-                    extras.push((col, extra));
-                }
-                let mut flags = cell.flags();
-                flags.unset(CellFlags::HAS_COMBINING);
-                let style = CellStyle {
-                    fg: color(cell.fg()),
-                    bg: color(cell.bg()),
-                    underline: color(cell.underline_color()),
-                    flags: flags.bits(),
-                    hyperlink: cell.hyperlink_id(),
+            let (text, runs, extras) = if let Some((ascii, template)) = row.uniform_ascii() {
+                let used = if template.is_default() {
+                    ascii
+                        .iter()
+                        .rposition(|&b| b != b' ')
+                        .map_or(0, |pos| pos + 1)
+                } else {
+                    ascii.len()
                 };
-                let index = match runs.last() {
-                    Some(&[_, last]) if styles[last as usize] == style => last,
-                    _ => match style_index.get(&style) {
+                let slice = &ascii[..used];
+                charge(budget, used)?;
+                let mut text = String::with_capacity(used);
+                for &b in slice {
+                    text.push(char::from(b));
+                }
+                let mut runs = Vec::new();
+                if used > 0 {
+                    let mut flags = template.flags();
+                    flags.unset(CellFlags::HAS_COMBINING);
+                    let style = CellStyle {
+                        fg: color(template.fg()),
+                        bg: color(template.bg()),
+                        underline: color(template.underline_color()),
+                        flags: flags.bits(),
+                        hyperlink: template.hyperlink_id(),
+                    };
+                    let idx = match style_index.get(&style) {
                         Some(&index) => index,
                         None => {
                             charge(budget, STYLE_COST)?;
@@ -840,25 +840,77 @@ impl BufferSnapshot {
                             style_index.insert(style, index);
                             index
                         }
-                    },
-                };
-                match runs.last_mut() {
-                    Some([cells, last]) if *last == index => *cells += 1,
-                    _ => {
-                        charge(budget, RUN_COST)?;
-                        runs.push([1, index]);
+                    };
+                    charge(budget, RUN_COST)?;
+                    runs.push([used as u32, idx]);
+                }
+                (text, runs, Vec::new())
+            } else {
+                let bound = row.used_cols().min(row.width());
+                let used = (0..bound)
+                    .rev()
+                    .find(|&col| row.cell(col).is_some_and(|cell| !cell.is_default()))
+                    .map_or(0, |col| col + 1);
+                let has_graphemes = row.has_graphemes();
+                let mut text = String::with_capacity(usize::from(used));
+                let mut runs: Vec<[u32; 2]> = Vec::new();
+                let mut extras = Vec::new();
+                for col in 0..used {
+                    let cell = row.cell(col).ok_or("missing snapshot cell")?;
+                    text.push(cell.char());
+                    charge(budget, cell.char().len_utf8())?;
+                    if has_graphemes {
+                        if let Some(extra) =
+                            row.grapheme_extra(col).filter(|extra| !extra.is_empty())
+                        {
+                            let extra: String = extra.iter().collect();
+                            charge(budget, CLUSTER_COST + extra.len())?;
+                            extras.push((col, extra));
+                        }
+                    }
+                    let mut flags = cell.flags();
+                    flags.unset(CellFlags::HAS_COMBINING);
+                    let style = CellStyle {
+                        fg: color(cell.fg()),
+                        bg: color(cell.bg()),
+                        underline: color(cell.underline_color()),
+                        flags: flags.bits(),
+                        hyperlink: cell.hyperlink_id(),
+                    };
+                    let idx = match runs.last() {
+                        Some(&[_, last]) if styles[last as usize] == style => last,
+                        _ => match style_index.get(&style) {
+                            Some(&index) => index,
+                            None => {
+                                charge(budget, STYLE_COST)?;
+                                let index = u32::try_from(styles.len())
+                                    .map_err(|_| "too many snapshot styles")?;
+                                styles.push(style);
+                                style_index.insert(style, index);
+                                index
+                            }
+                        },
+                    };
+                    match runs.last_mut() {
+                        Some([cells, last]) if *last == idx => *cells += 1,
+                        _ => {
+                            charge(budget, RUN_COST)?;
+                            runs.push([1, idx]);
+                        }
                     }
                 }
-            }
+                (text, runs, extras)
+            };
             let marks = row.marks();
+            let anchor_tag = live_tag(row.anchor().tag());
             rows.push(RowSnapshot {
                 text,
                 runs,
                 extras,
                 wrapped: row.is_wrapped(),
                 marks: [marks.input_start, marks.output_start, marks.command_end],
-                anchor: live_tag(row.anchor().tag()),
-                anchor_first: live_tag(row.anchor().tag()) != 0 && row.anchor().is_first(),
+                anchor: anchor_tag,
+                anchor_first: anchor_tag != 0 && row.anchor().is_first(),
             });
         }
         let cursor = buffer.grid().cursor();
@@ -1164,6 +1216,13 @@ impl BufferSnapshot {
             buffer.images_mut().add(image.clone());
         }
         buffer.scroll_up(self.scroll_offset.min(buffer.history_len()));
+        if !self.images.is_empty()
+            || !self.virtual_placements.is_empty()
+            || !self.relative_virtual_placements.is_empty()
+        {
+            buffer.check_image_integrity()?;
+        }
+        #[cfg(debug_assertions)]
         buffer.check_integrity_from(self.retained_history)?;
         Ok(buffer)
     }

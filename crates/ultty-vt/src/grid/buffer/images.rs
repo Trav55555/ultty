@@ -210,7 +210,7 @@ impl Buffer {
 
     /// The image invariants: within the limits, byte counts that add up,
     /// and every Kitty placement showing a stored image.
-    pub(super) fn check_image_integrity(&self) -> Result<(), String> {
+    pub(in crate::grid) fn check_image_integrity(&self) -> Result<(), String> {
         let bytes = self.images.total_bytes() + self.kitty.bytes();
         let count = self.images.sixel_count() + self.kitty.len();
         let placements = self.images.len()
