@@ -1,6 +1,6 @@
 //! Rendered widget declarations and authoritative application-side action fence.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ultty_protocol::{
     valid_action_widget_id, AppMessage, RegionId, SemanticActionKind, SemanticActionRequest,
@@ -61,8 +61,22 @@ pub(super) fn declare_targets(
     let mut changed: Vec<_> = before.keys().chain(after.keys()).copied().collect();
     changed.sort_by_key(|id| id.0);
     changed.dedup();
+    let mut deleted: Option<HashSet<RegionId>> = None;
     for id in changed {
         if before.get(&id) == after.get(&id) {
+            continue;
+        }
+        let deleted = deleted.get_or_insert_with(|| {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    AppMessage::DeleteRegion { id } => Some(*id),
+                    _ => None,
+                })
+                .collect()
+        });
+        // A removed region needs no metadata; sending it would target a deleted ID.
+        if deleted.contains(&id) {
             continue;
         }
         // Metadata replaces the whole map. Preserve the reconciliation key.
@@ -85,12 +99,7 @@ pub(super) fn declare_targets(
                     .join(","),
             ));
         }
-        // A removed region needs no metadata; sending it would target a deleted ID.
-        if !messages.iter().any(
-            |message| matches!(message, AppMessage::DeleteRegion { id: removed } if *removed == id),
-        ) {
-            messages.push(AppMessage::SetRegionMetadata { id, metadata });
-        }
+        messages.push(AppMessage::SetRegionMetadata { id, metadata });
     }
 }
 

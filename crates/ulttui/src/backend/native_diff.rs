@@ -361,6 +361,7 @@ pub(crate) fn optimize_frame_messages(
             .map(|id| AppMessage::DeleteRegion { id }),
     );
 
+    let mut child_indices: Option<HashMap<RegionId, i32>> = None;
     for msg in frame_messages {
         match msg {
             AppMessage::CreateRegion {
@@ -383,12 +384,16 @@ pub(crate) fn optimize_frame_messages(
                         outgoing.push(AppMessage::SetStyle { id: stable, style });
                     }
                 } else {
-                    let insert_index = next
-                        .children_of(stable_parent)
-                        .iter()
-                        .position(|child| *child == stable)
-                        .map(|index| index as i32)
-                        .unwrap_or(-1);
+                    let indices = child_indices.get_or_insert_with(|| {
+                        let mut map = HashMap::with_capacity(next.regions.len());
+                        for children in next.children.values() {
+                            for (index, &child) in children.iter().enumerate() {
+                                map.insert(child, index as i32);
+                            }
+                        }
+                        map
+                    });
+                    let insert_index = indices.get(&stable).copied().unwrap_or(-1);
                     outgoing.push(AppMessage::CreateRegion {
                         id: stable,
                         parent: stable_parent,

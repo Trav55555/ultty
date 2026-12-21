@@ -22,7 +22,7 @@ use crate::widgets::View;
 
 use super::native_diff::{
     begin_frame_notes, optimize_frame_messages, record_native_key, take_frame_notes,
-    FrameCapabilities, FrameNotes, RetainedTree,
+    FrameCapabilities, FrameNotes, RegionSnapshot, RetainedTree,
 };
 use transport::{FrameError, ReadOutcome};
 use ultty_client::{detect, in_band};
@@ -30,6 +30,20 @@ use ultty_client::{detect, in_band};
 /// The metadata key that carries a region's native key (its widget id),
 /// which `ulttyctl regions` shows and tests select regions by.
 pub const REGION_ID_METADATA_KEY: &str = "id";
+
+fn effective_metadata(region: &RegionSnapshot) -> impl Iterator<Item = (&str, &str)> {
+    region
+        .metadata
+        .iter()
+        .filter(|(key, _)| key != REGION_ID_METADATA_KEY)
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .chain(
+            region
+                .key
+                .as_deref()
+                .map(|key| (REGION_ID_METADATA_KEY, key)),
+        )
+}
 
 /// Name every region this frame creates that has a native key, so tools
 /// reading the terminal's scene can find it. A retained region keeps its
@@ -43,22 +57,18 @@ fn update_region_metadata(
     ids.sort_by_key(|id| id.0);
     for id in ids {
         let region = &next.regions[&id];
-        let mut metadata = region.metadata.clone();
-        metadata.retain(|(key, _)| key != REGION_ID_METADATA_KEY);
-        if let Some(key) = &region.key {
-            metadata.push((REGION_ID_METADATA_KEY.into(), key.clone()));
+        let prev = previous.regions.get(&id);
+        let unchanged =
+            prev.is_some_and(|old| effective_metadata(old).eq(effective_metadata(region)));
+        if unchanged {
+            continue;
         }
-        let mut prior = previous.regions.get(&id).map(|old| {
-            let mut entries = old.metadata.clone();
-            entries.retain(|(key, _)| key != REGION_ID_METADATA_KEY);
-            if let Some(key) = &old.key {
-                entries.push((REGION_ID_METADATA_KEY.into(), key.clone()));
-            }
-            entries
-        });
-        if prior.as_ref() != Some(&metadata)
-            && (!metadata.is_empty() || prior.take().is_some_and(|p| !p.is_empty()))
-        {
+        let has_next = effective_metadata(region).next().is_some();
+        let has_prev = prev.is_some_and(|old| effective_metadata(old).next().is_some());
+        if has_next || has_prev {
+            let metadata = effective_metadata(region)
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                .collect();
             messages.push(AppMessage::SetRegionMetadata { id, metadata });
         }
     }
@@ -88,6 +98,7 @@ pub struct NativeBackend {
     viewport_width: u16,
     viewport_height: u16,
     read_buf: BytesMut,
+    write_buf: BytesMut,
     next_frame_id: u32,
     region_layouts: HashMap<RegionId, ComputedRegionLayout>,
     /// Regions the terminal retains from the last frame, with stable ids.
@@ -119,6 +130,7 @@ impl NativeBackend {
             viewport_width: 80,
             viewport_height: 24,
             read_buf: BytesMut::with_capacity(4096),
+            write_buf: BytesMut::with_capacity(4096),
             next_frame_id: 1,
             region_layouts: HashMap::new(),
             retained: RetainedTree::new(),
@@ -312,11 +324,7 @@ impl NativeBackend {
                     .ok_or(crate::Error::NativeUnavailable(
                         "native frame identity exhausted",
                     ))?;
-            self.send_message(&AppMessage::BeginFrame { frame_id })?;
-            for msg in optimized_messages {
-                self.send_message(&msg)?;
-            }
-            self.send_message(&AppMessage::EndFrame { frame_id })?;
+            self.send_frame(frame_id, &optimized_messages)?;
             self.next_frame_id = next_frame_id;
             self.presented_frame = Some(frame_id);
         }
