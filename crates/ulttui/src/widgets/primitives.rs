@@ -69,6 +69,22 @@ impl<V: View> View for Inset<V> {
         self.child.widget_id()
     }
 
+    fn semantics(&self) -> ultty_protocol::Semantics {
+        self.child.semantics()
+    }
+
+    fn native_key(&self) -> Option<&str> {
+        self.child.native_key()
+    }
+
+    fn native_metadata(&self) -> Vec<(String, String)> {
+        self.child.native_metadata()
+    }
+
+    fn scroll_offset(&self) -> Option<(f32, f32)> {
+        self.child.scroll_offset()
+    }
+
     fn is_focusable(&self) -> bool {
         self.child.is_focusable()
     }

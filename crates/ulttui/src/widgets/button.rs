@@ -88,7 +88,7 @@ impl Button {
 
 impl View for Button {
     fn constraints(&self) -> ultty_protocol::Constraints {
-        let label_width = crate::overrides::text_or(&self.label).chars().count() as f32 + 4.0;
+        let label_width = super::text_width(&crate::overrides::text_or(&self.label)) as f32 + 4.0;
         ultty_protocol::Constraints {
             width: ultty_protocol::Dimension::Cells(label_width),
             height: ultty_protocol::Dimension::Cells(1.0),

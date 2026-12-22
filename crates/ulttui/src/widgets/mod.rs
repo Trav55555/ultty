@@ -74,6 +74,12 @@ fn expand_tabs(text: &str) -> Cow<'_, str> {
     expand_tabs_from_column(text, &mut 0)
 }
 
+/// The width of one line of `text`, in cells: two for a CJK character or an
+/// emoji, none for a combining mark.
+pub(crate) fn text_width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
 fn expand_tabs_from_column<'a>(text: &'a str, column: &mut usize) -> Cow<'a, str> {
     let mut expanded = text
         .contains('\t')
@@ -436,6 +442,32 @@ impl<T: View> View for &T {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn labels_are_as_wide_as_the_cells_they_fill() {
+        let width = |view: &dyn View| view.constraints().width;
+        let cells = ultty_protocol::Dimension::Cells;
+        for (text, columns) in [("abc", 3.0), ("日本", 4.0), ("🦀", 2.0), ("e\u{301}", 1.0)] {
+            assert_eq!(width(&RichText::new().text(text)), cells(columns), "{text}");
+            assert_eq!(width(&Button::new(text)), cells(columns + 4.0), "{text}");
+            assert_eq!(width(&Badge::new(text)), cells(columns + 2.0), "{text}");
+            assert_eq!(width(&Title::new(text)), cells(columns), "{text}");
+        }
+    }
+
+    #[test]
+    fn padding_a_view_keeps_what_it_is_and_where_it_is_scrolled() {
+        let title = Inset::new(Title::new("Log").id("log"), 1.0);
+        assert_eq!(title.semantics(), Title::new("Log").semantics());
+        assert_eq!(title.native_key(), Some("log"));
+
+        let mut scroll = ScrollView::new();
+        scroll.set_content_height(20.0);
+        scroll.scroll_to(3.0);
+        let offset = scroll.scroll_offset();
+        assert!(offset.is_some());
+        assert_eq!(Inset::new(scroll, 1.0).scroll_offset(), offset);
+    }
 
     #[test]
     fn test_expand_tabs_no_tabs_borrowed() {

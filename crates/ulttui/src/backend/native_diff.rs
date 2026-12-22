@@ -508,38 +508,22 @@ pub(crate) fn optimize_frame_messages(
     // A region whose view no longer says more than its content goes back
     // to what the terminal derives.
     if capabilities.semantics {
-        let mut reset: Vec<RegionId> = next
-            .regions
-            .iter()
-            .filter(|(id, snapshot)| {
-                snapshot.semantics.is_none()
-                    && previous
-                        .regions
-                        .get(id)
-                        .is_some_and(|prev| prev.semantics.is_some())
-            })
-            .map(|(id, _)| *id)
-            .collect();
-        reset.sort_by_key(|id| id.0);
+        let reset = regions_that_lost(previous, &next, |region| region.semantics.is_some());
         outgoing.extend(reset.into_iter().map(|id| AppMessage::SetSemantics {
             id,
             semantics: Semantics::default(),
         }));
     }
 
-    let mut cleared: Vec<RegionId> = next
-        .regions
-        .iter()
-        .filter(|(id, snapshot)| {
-            snapshot.content == Content::None
-                && previous
-                    .regions
-                    .get(id)
-                    .is_some_and(|prev| prev.content != Content::None)
-        })
-        .map(|(id, _)| *id)
-        .collect();
-    cleared.sort_by_key(|id| id.0);
+    let unscrolled = regions_that_lost(previous, &next, |region| region.scroll.is_some());
+    outgoing.extend(unscrolled.into_iter().map(|id| AppMessage::Scroll {
+        id,
+        x: 0.0,
+        y: 0.0,
+        animate: false,
+    }));
+
+    let cleared = regions_that_lost(previous, &next, |region| region.content != Content::None);
     outgoing.extend(cleared.into_iter().map(|id| AppMessage::SetContent {
         id,
         content: Content::None,
@@ -918,6 +902,25 @@ fn cannot_be_link(rest: &str) -> bool {
         .is_some_and(|after| after != '(' && after != '[')
 }
 
+/// The regions in both frames that had something in the previous one, by
+/// `has`, and have it no more, in id order. The frame sends nothing for
+/// what is absent (an offset of a view scrolled back to the top, say), so
+/// the diff has to reset it.
+fn regions_that_lost(
+    previous: &RetainedTree,
+    next: &RetainedTree,
+    has: impl Fn(&RegionSnapshot) -> bool,
+) -> Vec<RegionId> {
+    let mut lost: Vec<RegionId> = next
+        .regions
+        .iter()
+        .filter(|(id, region)| !has(region) && previous.regions.get(id).is_some_and(&has))
+        .map(|(id, _)| *id)
+        .collect();
+    lost.sort_by_key(|id| id.0);
+    lost
+}
+
 /// Whether the frame said `region` is live.
 fn is_live(region: Option<&RegionSnapshot>) -> bool {
     region
@@ -1065,6 +1068,38 @@ mod tests {
     }
 
     const ROOT: RegionId = RegionId::ROOT;
+
+    #[test]
+    fn a_view_scrolled_back_to_the_top_resets_its_offset_once() {
+        let id = RegionId::new(1);
+        let scrolled_to = |previous: &RetainedTree, y: Option<f32>| {
+            let (mut messages, _) = frame(&[(1, ROOT, None, Some("body"))]);
+            messages.extend(y.map(|y| AppMessage::Scroll {
+                id,
+                x: 0.0,
+                y,
+                animate: false,
+            }));
+            let capabilities = FrameCapabilities::default();
+            optimize_frame_messages(previous, messages, &FrameNotes::default(), capabilities)
+        };
+        let offsets = |messages: &[AppMessage]| -> Vec<(f32, f32)> {
+            messages
+                .iter()
+                .filter_map(|message| match message {
+                    AppMessage::Scroll { x, y, .. } => Some((*x, *y)),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let (sent, tree) = scrolled_to(&RetainedTree::default(), Some(5.0));
+        assert_eq!(offsets(&sent), [(0.0, 5.0)]);
+        let (sent, tree) = scrolled_to(&tree, None);
+        assert_eq!(offsets(&sent), [(0.0, 0.0)]);
+        let (sent, _) = scrolled_to(&tree, None);
+        assert!(offsets(&sent).is_empty());
+    }
     const LIST: RegionId = RegionId::new(1);
 
     fn keyed_list(items: &[&str]) -> Vec<Spec<'static>> {

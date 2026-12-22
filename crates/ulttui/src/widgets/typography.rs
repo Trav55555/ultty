@@ -58,7 +58,9 @@ impl View for Title {
 
     fn constraints(&self) -> Constraints {
         Constraints {
-            width: Dimension::Cells(crate::overrides::text_or(&self.text).chars().count() as f32),
+            width: Dimension::Cells(
+                super::text_width(&crate::overrides::text_or(&self.text)) as f32
+            ),
             height: Dimension::Cells(1.0),
             flex_shrink: 0.0,
             ..Default::default()
@@ -114,7 +116,9 @@ impl View for Body {
 
     fn constraints(&self) -> Constraints {
         Constraints {
-            width: Dimension::Cells(crate::overrides::text_or(&self.text).chars().count() as f32),
+            width: Dimension::Cells(
+                super::text_width(&crate::overrides::text_or(&self.text)) as f32
+            ),
             height: Dimension::Cells(1.0),
             flex_shrink: 0.0,
             ..Default::default()
@@ -168,7 +172,9 @@ impl View for Muted {
 
     fn constraints(&self) -> Constraints {
         Constraints {
-            width: Dimension::Cells(crate::overrides::text_or(&self.text).chars().count() as f32),
+            width: Dimension::Cells(
+                super::text_width(&crate::overrides::text_or(&self.text)) as f32
+            ),
             height: Dimension::Cells(1.0),
             flex_shrink: 0.0,
             ..Default::default()
@@ -222,7 +228,9 @@ impl View for Accent {
 
     fn constraints(&self) -> Constraints {
         Constraints {
-            width: Dimension::Cells(crate::overrides::text_or(&self.text).chars().count() as f32),
+            width: Dimension::Cells(
+                super::text_width(&crate::overrides::text_or(&self.text)) as f32
+            ),
             height: Dimension::Cells(1.0),
             flex_shrink: 0.0,
             ..Default::default()
