@@ -705,6 +705,47 @@ fn modify_other_keys(ev: &Event, level: u8) -> Option<Vec<u8>> {
     Some(format!("\x1b[27;{};{}~", m.bits() + 1, u32::from(code)).into_bytes())
 }
 
+/// The native protocol's key for a winit logical key, or `None` for a key
+/// the protocol has no name for, such as a modifier on its own.
+#[cfg(feature = "gui")]
+pub fn protocol_key(key: &WinitKey) -> Option<ultty_protocol::Key> {
+    use ultty_protocol::Key;
+    Some(match key {
+        WinitKey::Character(text) => Key::Char(text.chars().next()?),
+        WinitKey::Named(named) => match named {
+            NamedKey::Space => Key::Char(' '),
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            NamedKey::Insert => Key::Insert,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::ArrowUp => Key::Up,
+            NamedKey::ArrowDown => Key::Down,
+            NamedKey::ArrowLeft => Key::Left,
+            NamedKey::ArrowRight => Key::Right,
+            NamedKey::F1 => Key::Function(1),
+            NamedKey::F2 => Key::Function(2),
+            NamedKey::F3 => Key::Function(3),
+            NamedKey::F4 => Key::Function(4),
+            NamedKey::F5 => Key::Function(5),
+            NamedKey::F6 => Key::Function(6),
+            NamedKey::F7 => Key::Function(7),
+            NamedKey::F8 => Key::Function(8),
+            NamedKey::F9 => Key::Function(9),
+            NamedKey::F10 => Key::Function(10),
+            NamedKey::F11 => Key::Function(11),
+            NamedKey::F12 => Key::Function(12),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
 /// The encoder's key for a winit key event.
 ///
 /// `logical` is the event's logical key, `unmodified` the same key without
@@ -1458,6 +1499,23 @@ mod tests {
     }
 
     // Translation from winit
+
+    #[cfg(feature = "gui")]
+    #[test]
+    fn winit_keys_translate_to_protocol_keys() {
+        use ultty_protocol::Key;
+        use winit::keyboard::SmolStr;
+        let named = |key| protocol_key(&WinitKey::Named(key));
+        assert_eq!(named(NamedKey::Space), Some(Key::Char(' ')));
+        assert_eq!(named(NamedKey::Enter), Some(Key::Enter));
+        assert_eq!(named(NamedKey::ArrowUp), Some(Key::Up));
+        assert_eq!(named(NamedKey::F12), Some(Key::Function(12)));
+        assert_eq!(named(NamedKey::Shift), None);
+        assert_eq!(
+            protocol_key(&WinitKey::Character(SmolStr::new("A"))),
+            Some(Key::Char('A'))
+        );
+    }
 
     #[cfg(feature = "gui")]
     #[test]
