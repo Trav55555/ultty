@@ -16,7 +16,7 @@ use crate::screen::{Screen, ScreenAction};
 use crate::theme::Theme;
 use crate::toast::{Toast, ToastSeverity};
 use crate::wake::{self, WakeListener, Waker};
-use crate::widgets::{render_view_to_native, Badge, BadgeVariant, Column, Spacer, View};
+use crate::widgets::{render_view_to_native, Badge, BadgeVariant, Column, View};
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
@@ -24,9 +24,24 @@ pub use crate::wake::Proxy;
 use ultty_protocol::{AppMessage, RegionId};
 use ultty_protocol::{SemanticActionKind, SemanticActionRequest};
 
+/// An app's root with its toasts, if any are showing, over the bottom rows.
 struct OverlayView<'a> {
     base: &'a dyn View,
+    /// One-row toasts, [`TOAST_GAP`] apart.
     overlay: Option<Column>,
+}
+
+/// Empty rows between two toasts.
+const TOAST_GAP: u16 = 1;
+
+/// The rows `toasts` cover. Natively they are a region beside the root, which
+/// fills the viewport, pulled up by this many rows: over the app, without
+/// moving anything in its layout.
+fn toast_rows(toasts: &Column) -> u16 {
+    let count = u16::try_from(toasts.children_count()).unwrap_or(u16::MAX);
+    count
+        .saturating_mul(1 + TOAST_GAP)
+        .saturating_sub(TOAST_GAP)
 }
 
 impl<'a> OverlayView<'a> {
@@ -90,12 +105,16 @@ impl View for OverlayView<'_> {
 
         if index == base_count {
             if let Some(overlay) = &self.overlay {
+                let rows = f32::from(toast_rows(overlay));
+                let mut constraints = overlay.constraints();
+                constraints.height = ultty_protocol::Dimension::Cells(rows);
+                constraints.margin.top = ultty_protocol::Dimension::Cells(-rows);
                 return Ok(Some(render_view_to_native(
                     overlay,
                     send_message,
-                    parent,
+                    RegionId::ROOT,
                     next_id,
-                    None,
+                    Some(constraints),
                 )?));
             }
         }
@@ -111,7 +130,13 @@ impl View for OverlayView<'_> {
             crate::widgets::paint_override(&user, frame, area);
         }
         if let Some(overlay) = &self.overlay {
-            crate::widgets::render_view_ansi(overlay, frame, area);
+            let rows = toast_rows(overlay).min(area.height);
+            let bottom = ratatui::layout::Rect {
+                y: area.bottom() - rows,
+                height: rows,
+                ..area
+            };
+            crate::widgets::render_view_ansi(overlay, frame, bottom);
         }
     }
 
@@ -1032,7 +1057,7 @@ impl<A: Application> App<A> {
     }
 
     fn toast_overlay_view(&self) -> Column {
-        let mut toast_list = Column::new().gap(1.0);
+        let mut toast_list = Column::new().gap(f32::from(TOAST_GAP));
         for (toast, _) in &self.active_toasts {
             let variant = match toast.severity {
                 ToastSeverity::Info => BadgeVariant::Primary,
@@ -1042,8 +1067,7 @@ impl<A: Application> App<A> {
             };
             toast_list = toast_list.child(Badge::new(&toast.message).variant(variant));
         }
-
-        Column::new().flex_grow(1.0).child(Spacer).child(toast_list)
+        toast_list
     }
 }
 
@@ -2504,6 +2528,30 @@ mod async_tests {
     }
 
     #[test]
+    fn toasts_lie_over_the_apps_last_rows_without_moving_it() {
+        let toasts = Column::new()
+            .gap(f32::from(TOAST_GAP))
+            .child(Badge::new("one"))
+            .child(Badge::new("two"));
+        let composed = OverlayView::new(&RootView, Some(toasts));
+        let messages = crate::widgets::render_view_messages(&composed).unwrap();
+        let top_level: Vec<_> = messages
+            .iter()
+            .filter_map(|message| match message {
+                AppMessage::CreateRegion {
+                    parent: RegionId::ROOT,
+                    constraints,
+                    ..
+                } => Some((constraints.height, constraints.margin.top)),
+                _ => None,
+            })
+            .collect();
+        let cells = ultty_protocol::Dimension::Cells;
+        assert_eq!(top_level.len(), 2, "the root and the toasts beside it");
+        assert_eq!(top_level[1], (cells(3.0), cells(-3.0)));
+    }
+
+    #[test]
     fn toasts_keep_the_roots_offset_and_metadata() {
         struct Scrolled;
         impl View for Scrolled {
@@ -2553,7 +2601,7 @@ mod async_tests {
         let (native, buffer) = crate::overrides::with_overrides(overrides, || {
             let native = crate::widgets::render_view_messages(&composed).unwrap();
             let mut terminal =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 2)).unwrap();
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(12, 3)).unwrap();
             terminal
                 .draw(|frame| crate::widgets::render_view_ansi(&composed, frame, frame.area()))
                 .unwrap();
@@ -2584,10 +2632,10 @@ mod async_tests {
         let app_cell = &buffer[(0, 1)];
         assert_eq!(app_cell.symbol(), "a");
         assert_eq!((app_cell.fg, app_cell.bg), (RColor::Red, RColor::Blue));
-        let toast_row: String = (0..12).map(|x| buffer[(x, 0)].symbol()).collect();
+        let toast_row: String = (0..12).map(|x| buffer[(x, 2)].symbol()).collect();
         assert!(toast_row.contains("saved"), "{toast_row:?}");
         let toast_cell = (0..12)
-            .map(|x| &buffer[(x, 0)])
+            .map(|x| &buffer[(x, 2)])
             .find(|cell| cell.symbol() == "s")
             .unwrap();
         assert_ne!(toast_cell.fg, RColor::Red, "the toast is not restyled");

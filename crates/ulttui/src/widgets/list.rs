@@ -3,7 +3,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
-use ratatui::widgets::{Block, Borders, List as RatatuiList, ListItem};
+use ratatui::widgets::{Block, Borders, List as RatatuiList, ListItem, ListState};
 use ratatui::Frame;
 
 use super::View;
@@ -322,7 +322,9 @@ impl<T: std::fmt::Display> View for List<T> {
                     .add_modifier(Modifier::BOLD),
             );
 
-        frame.render_widget(list, area);
+        let selected = (!self.filtered_indices.is_empty()).then_some(self.selected);
+        let mut state = ListState::default().with_selected(selected);
+        frame.render_stateful_widget(list, area, &mut state);
     }
 
     fn is_focusable(&self) -> bool {
