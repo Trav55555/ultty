@@ -53,6 +53,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Changed
 
+- `ultty-session host` sleeps until a socket, terminal output or a deadline
+  needs it instead of ticking every 10 ms: requests are answered as they
+  arrive, and an idle host wakes about once a second rather than ninety
+  times. An attached viewer asks for a snapshot right after sending input,
+  so an echo no longer waits for the 50 ms poll.
 - **Breaking for scripts:** control input must name its pane (#241).
   `send_text`, `send_key`, `send_raw`, `run_command` and
   `run_command_and_wait` without a `target` are refused with code 16

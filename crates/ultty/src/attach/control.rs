@@ -4,6 +4,7 @@
 //! attachment grants and their controller lease. It is never relayed over SSH.
 
 use std::io;
+use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
 use ultty_protocol::control::{
@@ -106,13 +107,32 @@ impl HostControl {
         self.server.capability_store()
     }
 
-    /// Publish observed events, complete bounded waits, and dispatch ready clients.
-    /// Call after runtime processing and before exited-pane cleanup.
+    #[cfg(test)]
+    pub(super) fn socket_path(&self) -> &std::path::Path {
+        self.server.socket_path()
+    }
+
+    pub(crate) fn poll_fd(&self) -> RawFd {
+        self.server.poll_fd()
+    }
+
+    /// When the earliest pending wait or semantic action is due.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.waits
+            .iter()
+            .map(PendingControlWait::deadline)
+            .chain(self.actions.iter().map(|action| action.expires))
+            .min()
+    }
+
+    /// Publish observed events, complete bounded waits, and dispatch ready
+    /// clients. Call after runtime processing and before exited-pane cleanup.
+    /// Returns whether a request was dispatched.
     pub fn poll(
         &mut self,
         host: &mut HostState,
         events: &[(TerminalId, Vec<TerminalEvent>)],
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         self.server.poll(Some(Duration::ZERO))?;
         for (pane, events) in events {
             for event in events {
@@ -123,13 +143,15 @@ impl HostControl {
         }
         self.publish_panes(host);
         self.complete(host, events);
-        for (client, request) in self.server.take_pending_requests() {
+        let requests = self.server.take_pending_requests();
+        let dispatched = !requests.is_empty();
+        for (client, request) in requests {
             if let Some(response) = self.dispatch(host, client, request, false) {
                 self.server.send_response(client, &response);
             }
             self.publish_panes(host);
         }
-        Ok(())
+        Ok(dispatched)
     }
 
     fn publish_panes(&mut self, host: &HostState) {
@@ -955,7 +977,7 @@ fn spawned(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
     use std::path::Path;
@@ -1008,10 +1030,91 @@ mod tests {
     /// open one take turns.
     static HOST_SOCKET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn host_socket_turn() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn host_socket_turn() -> std::sync::MutexGuard<'static, ()> {
         HOST_SOCKET
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn test_pending_waits_set_the_next_deadline() {
+        let mut fixture = Fixture::new();
+        let pane = fixture.open(Path::new("/bin/sh"), "sleep 30", &[]);
+        assert_eq!(fixture.bridge.next_deadline(), None);
+        let request = ControlRequest::WithToken {
+            token: fixture.token.clone(),
+            request: Box::new(ControlRequest::WaitFor {
+                pattern: String::new(),
+                regex: false,
+                timeout_ms: 60_000,
+                until: ultty_protocol::control::WaitCondition::Bell,
+                target: Some(pane),
+            }),
+        };
+        let mut stream = UnixStream::connect(fixture.bridge.server.socket_path()).unwrap();
+        let envelope = ControlEnvelope {
+            output_format: OutputFormat::Json,
+            request,
+        };
+        stream
+            .write_all(&serde_json::to_vec(&envelope).unwrap())
+            .unwrap();
+        stream.write_all(b"\n").unwrap();
+        let asked = Instant::now();
+        while fixture.bridge.next_deadline().is_none() {
+            assert!(asked.elapsed() < Duration::from_secs(30));
+            fixture.bridge.poll(&mut fixture.host, &[]).unwrap();
+        }
+        let deadline = fixture.bridge.next_deadline().unwrap();
+        assert!(deadline >= asked + Duration::from_secs(60));
+        assert!(deadline <= Instant::now() + Duration::from_secs(60));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_serving_host_with_nothing_due_sleeps() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let _turn = host_socket_turn();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let server = crate::attach::transport::Server::bind_at(directory.path(), "idle").unwrap();
+        let owner = super::super::auth::new_owner().unwrap();
+        let authority = super::super::auth::Authority::new("idle", owner.clone()).unwrap();
+        let control = HostControl::new(owner.clone()).unwrap();
+        let runtime = SessionRuntime::new(TerminalManager::empty(80, 24), None, (80, 24)).unwrap();
+        let host = HostState::new(runtime, owner, [80, 24]).unwrap();
+        // SAFETY: gettid has no preconditions and cannot fail.
+        let thread = unsafe { libc::syscall(libc::SYS_gettid) };
+        let status = format!("/proc/self/task/{thread}/status");
+        let sleeps = move || -> u64 {
+            std::fs::read_to_string(&status)
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("voluntary_ctxt_switches:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let shutdown = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let watcher = scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                let before = sleeps();
+                std::thread::sleep(Duration::from_secs(2));
+                let woken = sleeps() - before;
+                shutdown.store(true, Ordering::Release);
+                woken
+            });
+            crate::attach::host::serve_until(host, server, authority, control, &shutdown).unwrap();
+            let woken = watcher.join().unwrap();
+            assert!(
+                woken < 40,
+                "an idle host slept and woke {woken} times in 2 s"
+            );
+        });
     }
 
     #[test]

@@ -723,6 +723,11 @@ impl NativeSession {
         Ok(true)
     }
 
+    /// Whether a scroll or style transition still has steps to run.
+    pub fn is_animating(&self) -> bool {
+        !self.scroll_targets.is_empty() || self.has_active_style_animations()
+    }
+
     /// Returns true if there are active style animations in progress.
     pub fn has_active_style_animations(&self) -> bool {
         !self.style_animations.is_empty()

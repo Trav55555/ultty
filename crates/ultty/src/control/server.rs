@@ -348,6 +348,12 @@ impl ControlServer {
         &self.token_path
     }
 
+    /// A descriptor that is readable whenever [`Self::poll`] has something to
+    /// do. A deferred client hanging up does not make it readable.
+    pub fn poll_fd(&self) -> RawFd {
+        self.poller.as_raw_fd()
+    }
+
     /// File descriptors that should wake the UI loop when readable.
     pub fn readiness_fds(&self) -> Vec<RawFd> {
         let mut fds = Vec::with_capacity(self.clients.len() + 1);

@@ -10,16 +10,69 @@ use crate::attach::model::SessionSnapshot;
 use crate::attach::transport::AttachmentClient;
 use crate::attach::wire::{Command, ErrorCode, Reply};
 
-/// How often the worker polls for a snapshot. Queued input goes ahead of a
-/// due poll, so the next snapshot can already show its echo, but only until
-/// the poll is a whole interval late: an input flood cannot starve
-/// publication.
+/// How often the worker polls for a snapshot when nothing was just sent.
+/// Queued input goes ahead of a due poll, so the next snapshot can already
+/// show its echo, but only until the poll is a whole interval late: an input
+/// flood cannot starve publication.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(50);
+/// Delay of the first poll after a command, long enough for its echo.
+const ECHO_DELAY: Duration = Duration::from_millis(2);
+/// Least time between receiving a snapshot and asking for the next, so
+/// output floods stay coalesced however much is typed.
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(16);
 /// Undelivered continuing snapshots after which the next request asks for a
 /// complete one, which replaces them all.
 const MAX_PENDING_DELIVERIES: usize = 16;
 const AUTO_RECONNECT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const AUTO_RECONNECT_MAX_BACKOFF: Duration = Duration::from_secs(15);
+
+/// When the worker next asks for a snapshot: every `interval`, and soon after
+/// a command, doubling the delay until it is back to `interval`.
+struct PollCadence {
+    interval: Duration,
+    due: Instant,
+    eager: Option<Duration>,
+    captured: Option<Instant>,
+}
+
+impl PollCadence {
+    fn new(interval: Duration, now: Instant) -> Self {
+        Self {
+            interval,
+            due: now,
+            eager: None,
+            captured: None,
+        }
+    }
+
+    fn restart(&mut self, now: Instant) {
+        *self = Self::new(self.interval, now);
+    }
+
+    /// Bring the next poll forward for a command's effect; never postpones it.
+    fn command_sent(&mut self, now: Instant) {
+        let echo = now + ECHO_DELAY;
+        let soonest = self
+            .captured
+            .map_or(echo, |at| echo.max(at + CAPTURE_INTERVAL));
+        self.due = self.due.min(soonest);
+        self.eager = Some(ECHO_DELAY * 2);
+    }
+
+    /// Schedule after a poll that did or did not return a snapshot.
+    fn polled(&mut self, now: Instant, captured: bool) {
+        let mut delay = self.eager.unwrap_or(self.interval);
+        self.eager = self
+            .eager
+            .map(|delay| delay * 2)
+            .filter(|delay| *delay < self.interval);
+        if captured {
+            self.captured = Some(now);
+            delay = delay.max(CAPTURE_INTERVAL);
+        }
+        self.due = now + delay;
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConnectionState {
@@ -133,6 +186,7 @@ pub(super) fn spawn_with_options(
         closing,
         auto_reconnect,
         no_images,
+        SNAPSHOT_INTERVAL,
         AUTO_RECONNECT_INITIAL_BACKOFF,
         AUTO_RECONNECT_MAX_BACKOFF,
         wake,
@@ -147,6 +201,7 @@ fn spawn_with_backoff(
     closing: Arc<AtomicBool>,
     auto_reconnect: bool,
     no_images: bool,
+    snapshot_interval: Duration,
     initial_backoff: Duration,
     max_backoff: Duration,
     wake: impl Fn() -> bool + Send + 'static,
@@ -159,7 +214,7 @@ fn spawn_with_backoff(
             let mut refused = false;
             let mut retry = false;
             let mut wants_control = client.controller();
-            let mut snapshot_due = Instant::now();
+            let mut cadence = PollCadence::new(snapshot_interval, Instant::now());
             let mut after_sequence = None;
             let mut fresh_snapshot = false;
             let mut backoff = initial_backoff;
@@ -213,7 +268,7 @@ fn spawn_with_backoff(
                             fresh_snapshot = true;
                             backoff = initial_backoff;
                             next_auto_retry = None;
-                            snapshot_due = Instant::now();
+                            cadence.restart(Instant::now());
                         }
                         Err(error) => {
                             connected = false;
@@ -271,9 +326,9 @@ fn spawn_with_backoff(
                     continue;
                 }
                 let now = Instant::now();
-                let received = if now < snapshot_due {
-                    receiver.recv_timeout(snapshot_due - now)
-                } else if now - snapshot_due < SNAPSHOT_INTERVAL {
+                let received = if now < cadence.due {
+                    receiver.recv_timeout(cadence.due - now)
+                } else if now - cadence.due < snapshot_interval {
                     receiver.try_recv().map_err(|error| match error {
                         mpsc::TryRecvError::Empty => mpsc::RecvTimeoutError::Timeout,
                         mpsc::TryRecvError::Disconnected => mpsc::RecvTimeoutError::Disconnected,
@@ -297,7 +352,7 @@ fn spawn_with_backoff(
                         Action::Command(command) => command,
                     },
                     Ok(_) => continue,
-                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= snapshot_due => {
+                    Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() >= cadence.due => {
                         Command::Snapshot {
                             after_sequence,
                             no_images,
@@ -327,7 +382,13 @@ fn spawn_with_backoff(
                 let snapshot_request = matches!(command, Command::Snapshot { .. });
                 let mut result = client.request(command);
                 if snapshot_request {
-                    snapshot_due = Instant::now() + SNAPSHOT_INTERVAL;
+                    let captured = matches!(
+                        &result,
+                        Ok(response) if matches!(response.reply, Reply::Snapshot { .. })
+                    );
+                    cadence.polled(Instant::now(), captured);
+                } else {
+                    cadence.command_sent(Instant::now());
                 }
                 if let Ok(response) = &result {
                     if let Reply::Snapshot { snapshot } = &response.reply {
@@ -572,6 +633,88 @@ mod tests {
             AttachmentClient::connect_at(&endpoint, "fixture", "explicit-test-credential", true)
                 .unwrap();
         (client, server, directory)
+    }
+
+    fn millis(value: u64) -> Duration {
+        Duration::from_millis(value)
+    }
+
+    #[test]
+    fn test_polls_back_off_from_a_command_to_the_interval() {
+        let start = Instant::now();
+        let mut cadence = PollCadence::new(SNAPSHOT_INTERVAL, start);
+        cadence.polled(start, false);
+        assert_eq!(cadence.due, start + SNAPSHOT_INTERVAL);
+        cadence.command_sent(start);
+        let mut now = start;
+        for delay in [2, 4, 8, 16, 32, 50, 50] {
+            assert_eq!(cadence.due, now + millis(delay));
+            now = cadence.due;
+            cadence.polled(now, false);
+        }
+    }
+
+    #[test]
+    fn test_commands_never_hasten_a_capture_or_postpone_a_poll() {
+        let start = Instant::now();
+        let mut cadence = PollCadence::new(SNAPSHOT_INTERVAL, start);
+        cadence.command_sent(start + millis(1));
+        assert_eq!(cadence.due, start, "an overdue poll stays overdue");
+        cadence.polled(start, true);
+        cadence.command_sent(start);
+        assert_eq!(cadence.due, start + CAPTURE_INTERVAL);
+        cadence.command_sent(start + millis(15));
+        assert_eq!(cadence.due, start + CAPTURE_INTERVAL);
+        cadence.polled(cadence.due, true);
+        assert_eq!(cadence.due, start + CAPTURE_INTERVAL * 2);
+    }
+
+    #[test]
+    fn test_worker_polls_right_after_sending_a_command() {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (client, server, _directory) =
+            fixture(Some(ready_tx), None, Duration::ZERO, Some(2), false);
+        let (sender, receiver) = mpsc::sync_channel(1);
+        let delivery = Arc::new(Mutex::new(Delivery::default()));
+        let closing = Arc::new(AtomicBool::new(false));
+        let worker = spawn_with_backoff(
+            client,
+            receiver,
+            Arc::clone(&delivery),
+            closing,
+            false,
+            false,
+            Duration::from_secs(60),
+            AUTO_RECONNECT_INITIAL_BACKOFF,
+            AUTO_RECONNECT_MAX_BACKOFF,
+            || true,
+        )
+        .unwrap();
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        sender
+            .send(Request {
+                generation: 1,
+                action: Action::Command(Command::Input {
+                    pane: 7,
+                    data: b"x".to_vec(),
+                }),
+            })
+            .unwrap();
+        let commands = server.join().unwrap();
+        disconnected(&delivery);
+        drop(sender);
+        worker.join().unwrap();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [
+                    Command::Snapshot { .. },
+                    Command::Input { .. },
+                    Command::Snapshot { .. }
+                ]
+            ),
+            "the echo must not wait for the next interval: {commands:?}"
+        );
     }
 
     #[test]
@@ -1052,6 +1195,7 @@ mod tests {
             Arc::clone(&closing),
             true,
             false,
+            SNAPSHOT_INTERVAL,
             Duration::from_millis(20),
             Duration::from_millis(100),
             || true,

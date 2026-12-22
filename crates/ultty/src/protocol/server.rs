@@ -501,6 +501,27 @@ impl ProtocolServer {
         fds
     }
 
+    /// A descriptor that is readable whenever [`Self::poll`] has something to
+    /// do: a connection, session input, or a call to [`Self::wake_handle`].
+    pub fn poll_fd(&self) -> RawFd {
+        self.poller.as_raw_fd()
+    }
+
+    /// Sessions holding output their socket refused; it is retried by
+    /// [`Self::check_keepalives`] once one of them is writable.
+    pub fn writable_fds(&self) -> Vec<RawFd> {
+        self.sessions
+            .values()
+            .filter(|session| session.has_pending_writes())
+            .filter_map(|session| session.stream_fd().map(|fd| fd.as_raw_fd()))
+            .collect()
+    }
+
+    /// Whether any session has a scroll or style transition in progress.
+    pub fn is_animating(&self) -> bool {
+        self.sessions.values().any(NativeSession::is_animating)
+    }
+
     /// Update the viewport dimensions and propagate to all connected sessions.
     pub fn set_viewport(&mut self, width: f32, height: f32) {
         self.viewport_width = width;
