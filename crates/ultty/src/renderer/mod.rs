@@ -479,6 +479,14 @@ enum FontSource<'a> {
     Config(&'a FontConfig),
 }
 
+/// The build's wgpu flags without `DEBUG`, which has debug builds name every
+/// Vulkan object. The Vulkan loader looks the device up for each name without
+/// a lock, and crashes when another thread creates or drops a device then, as
+/// tests that each make a headless renderer do.
+fn headless_instance_flags() -> wgpu::InstanceFlags {
+    wgpu::InstanceFlags::from_build_config() - wgpu::InstanceFlags::DEBUG
+}
+
 /// Whether the cursor is drawn: visible, not in the hidden phase of its
 /// blink, and on screen. Scrolled back, its row shows unrelated history.
 fn cursor_shown(terminal: &Terminal, blink_visible: bool) -> bool {
@@ -852,6 +860,7 @@ impl Renderer {
     pub async fn new_headless(width: u32, height: u32) -> anyhow::Result<Self> {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: wgpu::Backends::all(),
+            flags: headless_instance_flags(),
             ..wgpu::InstanceDescriptor::new_without_display_handle()
         });
 
@@ -1106,6 +1115,46 @@ impl Renderer {
         }
     }
 
+    /// Draw overlay geometry in a pass of its own. The buffers hold one
+    /// upload per frame, so call this at most once in each.
+    fn draw_overlay_vertices(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        vertices: &[Vertex],
+        indices: &[u32],
+    ) {
+        self.overlay_buffers.upload(
+            &self.device,
+            &self.queue,
+            "overlay_buffers",
+            vertices,
+            indices,
+        );
+        if self.overlay_buffers.is_empty() {
+            return;
+        }
+        let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("overlay_render_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        render_pass.set_pipeline(self.bg_pipeline.pipeline());
+        render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+        self.overlay_buffers.draw(&mut render_pass);
+    }
+
     /// Render one frame into `view` (headless) and wait for the GPU.
     ///
     /// Used by benchmarks; create the target once with
@@ -1137,6 +1186,7 @@ impl Renderer {
         let scheme = self
             .color_scheme
             .for_terminal(terminal.palette(), terminal.modes().reverse_video);
+        let clear = self.clear_color(scheme.background);
         let text_draw = self.text_renderer.prepare_with_offset(
             terminal,
             &scheme,
@@ -1162,7 +1212,7 @@ impl Renderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        load: wgpu::LoadOp::Clear(clear),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1431,7 +1481,7 @@ impl Renderer {
             view,
             terminal,
             (0.0, self.tab_bar_height),
-            wgpu::Color::TRANSPARENT,
+            self.clear_color(self.terminal_background(terminal)),
         );
 
         if !has_below_text && !has_above_text {
@@ -1686,6 +1736,27 @@ impl Renderer {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    /// The background of `terminal`'s cells: its own (OSC 11, reverse video)
+    /// over the theme's.
+    fn terminal_background(&self, terminal: &Terminal) -> Rgba {
+        self.color_scheme
+            .for_terminal(terminal.palette(), terminal.modes().reverse_video)
+            .background
+    }
+
+    /// What a frame is cleared to: `background` at the window's opacity,
+    /// with premultiplied alpha as the compositor expects it.
+    fn clear_color(&self, background: Rgba) -> wgpu::Color {
+        let linear = background.to_linear();
+        let opacity = f64::from(self.opacity);
+        wgpu::Color {
+            r: f64::from(linear.r) * opacity,
+            g: f64::from(linear.g) * opacity,
+            b: f64::from(linear.b) * opacity,
+            a: opacity,
+        }
+    }
+
     /// Draw the prepared tab bar, if there is one: its backgrounds, then its
     /// titles.
     fn draw_tab_bar<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
@@ -1764,7 +1835,7 @@ impl Renderer {
             view,
             terminal,
             (0.0, self.tab_bar_height),
-            wgpu::Color::TRANSPARENT,
+            self.clear_color(self.terminal_background(terminal)),
         );
 
         if !has_below_text {
@@ -1893,6 +1964,21 @@ impl Renderer {
             self.cached_native_surfaces = surfaces;
             self.cached_native_panes.clear();
         }
+
+        let (vertices, indices) = if full_scene {
+            let mut border = (Vec::new(), Vec::new());
+            if overlay.bell_active {
+                self.emit_bell_border(&mut border.0, &mut border.1);
+            }
+            if overlay.control_input_active {
+                self.emit_control_input_border(&mut border.0, &mut border.1);
+            }
+            border
+        } else {
+            self.build_overlay_vertices(terminal, overlay)
+        };
+        self.draw_overlay_vertices(&mut encoder, view, &vertices, &indices);
+        self.render_copy_mode_indicator(&mut encoder, view, overlay);
 
         if let Some(preedit) = overlay.ime_preedit {
             self.render_ime_preedit(&mut encoder, view, preedit);
@@ -2137,6 +2223,7 @@ impl Renderer {
                             self.emit_quad(
                                 &mut vertices,
                                 &mut indices,
+                                (0.0, self.tab_bar_height),
                                 run_start,
                                 col_idx,
                                 row_idx,
@@ -2156,6 +2243,7 @@ impl Renderer {
                     self.emit_quad(
                         &mut vertices,
                         &mut indices,
+                        (0.0, self.tab_bar_height),
                         run_start,
                         dims.cols,
                         row_idx,
@@ -2299,18 +2387,20 @@ impl Renderer {
     }
 
     /// Emit a quad for a cell range (offset by tab bar height).
+    #[allow(clippy::too_many_arguments)]
     fn emit_quad(
         &self,
         vertices: &mut Vec<Vertex>,
         indices: &mut Vec<u32>,
+        (origin_x, origin_y): (f32, f32),
         start_col: u16,
         end_col: u16,
         row: u16,
         color: Rgba,
     ) {
-        let x0 = start_col as f32 * self.cell_width;
-        let x1 = end_col as f32 * self.cell_width;
-        let y0 = row as f32 * self.cell_height + self.tab_bar_height;
+        let x0 = start_col as f32 * self.cell_width + origin_x;
+        let x1 = end_col as f32 * self.cell_width + origin_x;
+        let y0 = row as f32 * self.cell_height + origin_y;
         let y1 = y0 + self.cell_height;
 
         let base_idx = vertices.len() as u32;

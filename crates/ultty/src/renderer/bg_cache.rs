@@ -346,13 +346,12 @@ impl GridBgCache {
             self.flat_indices.clear();
 
             if include_window_border {
-                emit_window_border_and_bg(
+                emit_window_border(
                     &mut self.flat_vertices,
                     &mut self.flat_indices,
                     surface_size.0 as f32,
                     surface_size.1 as f32,
                     base_background,
-                    scheme.background,
                 );
             }
 
@@ -558,13 +557,12 @@ fn emit_rect(
     indices.push(base_idx + 3);
 }
 
-fn emit_window_border_and_bg(
+fn emit_window_border(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u32>,
     w: f32,
     h: f32,
     base_bg: Rgba,
-    inner_bg: Rgba,
 ) {
     let border_color = Rgba::new(
         (base_bg.r + 0.12).min(1.0),
@@ -576,7 +574,6 @@ fn emit_window_border_and_bg(
     emit_rect(vertices, indices, 0.0, 0.0, 1.0, h, border_color);
     emit_rect(vertices, indices, w - 1.0, 0.0, 1.0, h, border_color);
     emit_rect(vertices, indices, 0.0, h - 1.0, w, 1.0, border_color);
-    emit_rect(vertices, indices, 1.0, 1.0, w - 2.0, h - 2.0, inner_bg);
 }
 
 #[allow(clippy::too_many_arguments)]

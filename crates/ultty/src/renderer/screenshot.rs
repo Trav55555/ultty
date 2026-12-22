@@ -361,18 +361,12 @@ impl Renderer {
 
         // Render pass for backgrounds
         {
-            let linear_bg = self.color_scheme.background.to_linear();
             let bg_load = self.images_under_backgrounds(
                 &mut encoder,
                 &view,
                 terminal,
                 (0.0, self.tab_bar_height),
-                wgpu::Color {
-                    r: linear_bg.r as f64 * self.opacity as f64,
-                    g: linear_bg.g as f64 * self.opacity as f64,
-                    b: linear_bg.b as f64 * self.opacity as f64,
-                    a: self.opacity as f64,
-                },
+                self.clear_color(self.color_scheme.background),
             );
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("screenshot_bg_pass"),
@@ -915,11 +909,114 @@ mod window_frame_tests {
             tab_bar,
             ..Default::default()
         };
+        draw_window(renderer, &terminal, &overlay, Some(session))
+    }
+
+    /// The frame a window draws for an unsplit tab showing `terminal`, by the
+    /// path for tabs with a native app or, without a `session`, the plain one.
+    fn draw_window(
+        renderer: &mut Renderer,
+        terminal: &Terminal,
+        overlay: &OverlayState,
+        session: Option<&NativeSession>,
+    ) -> Vec<u8> {
         let (texture, view) = renderer.create_screenshot_texture();
-        let sessions = std::iter::once(session as &dyn NativeRenderSource);
-        renderer.render_with_native_sessions(&view, &terminal, &overlay, sessions, None, 0);
+        match session {
+            Some(session) => {
+                let sessions = std::iter::once(session as &dyn NativeRenderSource);
+                renderer.render_with_native_sessions(&view, terminal, overlay, sessions, None, 0);
+            }
+            None => renderer.render_with_overlay(&view, terminal, overlay),
+        }
         let encoder = renderer.device.create_command_encoder(&Default::default());
         renderer.read_back_png(encoder, &texture).unwrap()
+    }
+
+    /// The colour of the cell `(col, row)` at its middle, in a frame without
+    /// a tab bar.
+    fn cell(renderer: &Renderer, png_bytes: &[u8], col: f32, row: f32) -> [u8; 4] {
+        let (width, height) = renderer.cell_dimensions();
+        let x = ((col + 0.5) * width) as usize;
+        let y = (renderer.tab_bar_height() + (row + 0.5) * height) as usize;
+        let mut reader = png::Decoder::new(std::io::Cursor::new(png_bytes))
+            .read_info()
+            .unwrap();
+        let mut data = vec![0; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut data).unwrap();
+        let at = (y * info.width as usize + x) * 4;
+        data[at..at + 4].try_into().unwrap()
+    }
+
+    /// A session with nothing on screen: the grid shows through it.
+    fn empty_session() -> NativeSession {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        NativeSession::new(socket, 94, TabId::new(0)).unwrap()
+    }
+
+    #[test]
+    fn an_unsplit_tab_is_as_transparent_as_its_window() {
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        renderer.set_opacity(0.5);
+        let terminal = Terminal::new(Dimensions::new(20, 4));
+        let overlay = OverlayState::default();
+        let session = empty_session();
+        for session in [None, Some(&session)] {
+            let frame = draw_window(&mut renderer, &terminal, &overlay, session);
+            let alpha = cell(&renderer, &frame, 5.0, 2.0)[3];
+            assert!((126..=129).contains(&alpha), "alpha {alpha}");
+        }
+    }
+
+    #[test]
+    fn an_unsplit_tab_shows_images_placed_under_backgrounds() {
+        use crate::grid::{ImageId, TerminalImage};
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let mut terminal = Terminal::new(Dimensions::new(20, 4));
+        terminal.images_mut().add(TerminalImage {
+            id: ImageId(0),
+            width: 1,
+            height: 1,
+            data: vec![255, 0, 0, 255].into(),
+            start_col: 0,
+            line: 0,
+            cell_width: 8,
+            cell_height: 3,
+            z: i32::MIN,
+            kitty: None,
+        });
+        let frame = draw_window(&mut renderer, &terminal, &OverlayState::default(), None);
+        assert_eq!(cell(&renderer, &frame, 2.0, 1.0), [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn a_connected_app_that_draws_nothing_hides_no_overlay() {
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let terminal = Terminal::new(Dimensions::new(20, 4));
+        let mut copy_mode = crate::vim::CopyMode::new();
+        copy_mode.enter(4, 4, 20);
+        let copying = OverlayState {
+            copy_mode: Some(&copy_mode),
+            ..Default::default()
+        };
+        let ringing = OverlayState {
+            bell_active: true,
+            ..Default::default()
+        };
+        let session = empty_session();
+        for overlay in [copying, ringing] {
+            let plain = draw_window(&mut renderer, &terminal, &overlay, None);
+            let connected = draw_window(&mut renderer, &terminal, &overlay, Some(&session));
+            assert!(plain == connected);
+        }
     }
 
     #[test]
