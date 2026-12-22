@@ -130,13 +130,30 @@ pub(crate) fn buffer_to_rich_text(buffer: &Buffer) -> RichText {
     RichText { spans }
 }
 
-/// Convert an Ultty `TerminalMessage` into a `crossterm::event::Event` when applicable.
-pub(crate) fn terminal_message_to_crossterm(msg: &TerminalMessage) -> Option<CtEvent> {
+/// The `crossterm` events an Ultty `TerminalMessage` stands for, if any.
+pub(crate) fn terminal_message_to_crossterm(msg: &TerminalMessage) -> Vec<CtEvent> {
     match msg {
-        TerminalMessage::Resize(r) => Some(CtEvent::Resize(r.width, r.height)),
-        TerminalMessage::Input(input) => input_event_to_crossterm(input),
-        _ => None,
+        TerminalMessage::Resize(r) => vec![CtEvent::Resize(r.width, r.height)],
+        TerminalMessage::Input(input) => match &input.event_type {
+            InputType::TextInput { text } => {
+                text_to_crossterm(text, proto_mods_to_crossterm(input.modifiers))
+            }
+            _ => input_event_to_crossterm(input).into_iter().collect(),
+        },
+        _ => Vec::new(),
     }
+}
+
+/// Typed, composed or pasted `text`: a key press per character, as crossterm
+/// reports it from a terminal. Text with control characters is one paste
+/// event instead, so a pasted newline is not taken for Enter.
+fn text_to_crossterm(text: &str, modifiers: KeyModifiers) -> Vec<CtEvent> {
+    if text.chars().any(char::is_control) {
+        return vec![CtEvent::Paste(text.to_owned())];
+    }
+    text.chars()
+        .map(|c| CtEvent::Key(KeyEvent::new(KeyCode::Char(c), modifiers)))
+        .collect()
 }
 
 fn proto_mods_to_crossterm(mods: Modifiers) -> KeyModifiers {
@@ -201,16 +218,7 @@ fn input_event_to_crossterm(input: &InputEvent) -> Option<CtEvent> {
                 state: KeyEventState::NONE,
             }))
         }
-        InputType::KeyUp { .. } => None,
-        InputType::TextInput { text } => {
-            let ch = text.chars().next()?;
-            Some(CtEvent::Key(KeyEvent {
-                code: KeyCode::Char(ch),
-                modifiers: base_mods,
-                kind: KeyEventKind::Press,
-                state: KeyEventState::NONE,
-            }))
-        }
+        InputType::KeyUp { .. } | InputType::TextInput { .. } => None,
         InputType::MouseDown { button } => Some(CtEvent::Mouse(MouseEvent {
             kind: MouseEventKind::Down(proto_mouse_button(*button)),
             column: col,
@@ -276,7 +284,7 @@ mod tests {
         });
         assert_eq!(
             terminal_message_to_crossterm(&resize),
-            Some(CtEvent::Resize(100, 30))
+            [CtEvent::Resize(100, 30)]
         );
 
         let key_msg = TerminalMessage::Input(InputEvent {
@@ -291,10 +299,28 @@ mod tests {
         });
         assert_eq!(
             terminal_message_to_crossterm(&key_msg),
-            Some(CtEvent::Key(KeyEvent::new(
+            [CtEvent::Key(KeyEvent::new(
                 KeyCode::Char('q'),
                 KeyModifiers::CONTROL,
-            )))
+            ))]
         );
+    }
+
+    #[test]
+    fn every_character_of_typed_and_pasted_text_arrives() {
+        let text = |text: &str| {
+            terminal_message_to_crossterm(&TerminalMessage::Input(InputEvent {
+                region_id: RegionId::ROOT,
+                event_type: InputType::TextInput { text: text.into() },
+                x: 0.0,
+                y: 0.0,
+                modifiers: Modifiers::NONE,
+            }))
+        };
+        let key = |c| CtEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+        assert_eq!(text("a"), [key('a')]);
+        assert_eq!(text("日本 x"), [key('日'), key('本'), key(' '), key('x')]);
+        assert_eq!(text("ls\npwd"), [CtEvent::Paste("ls\npwd".into())]);
+        assert!(text("").is_empty());
     }
 }
