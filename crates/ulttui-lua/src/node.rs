@@ -470,14 +470,23 @@ pub fn parse_node(spec: &CtorSpec, arg: Value) -> Result<Node, String> {
         },
         Body::Children => {
             for (i, value) in positional {
-                push_children(&mut node.children, value, &format!("[{i}]"))?;
+                push_children(&mut node.children, value, &format!("[{i}]"), 0)?;
             }
         }
     }
     Ok(node)
 }
 
-fn push_children(out: &mut Vec<Rc<Node>>, value: Value, at: &str) -> Result<(), String> {
+/// How many lists deep children may be nested. A list that contains itself
+/// would otherwise be followed until the stack ran out.
+const MAX_LIST_DEPTH: usize = 32;
+
+fn push_children(
+    out: &mut Vec<Rc<Node>>,
+    value: Value,
+    at: &str,
+    depth: usize,
+) -> Result<(), String> {
     match value {
         Value::Nil | Value::Boolean(false) => Ok(()),
         Value::UserData(ud) => {
@@ -494,6 +503,9 @@ fn push_children(out: &mut Vec<Rc<Node>>, value: Value, at: &str) -> Result<(), 
             )));
             Ok(())
         }
+        Value::Table(_) if depth >= MAX_LIST_DEPTH => Err(format!(
+            "children are nested more than {MAX_LIST_DEPTH} lists deep; does a list contain itself?"
+        )),
         Value::Table(list) => {
             let mut items = Vec::new();
             for pair in list.pairs::<Value, Value>() {
@@ -510,7 +522,7 @@ fn push_children(out: &mut Vec<Rc<Node>>, value: Value, at: &str) -> Result<(), 
             }
             items.sort_by_key(|(i, _)| *i);
             for (i, item) in items {
-                push_children(out, item, &format!("{at}[{i}]"))?;
+                push_children(out, item, &format!("{at}[{i}]"), depth + 1)?;
             }
             Ok(())
         }
