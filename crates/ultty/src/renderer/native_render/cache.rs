@@ -20,6 +20,7 @@ impl Renderer {
 
     pub(crate) fn clear_cached_native_buffers(&mut self) {
         self.cached_native_buffers.clear();
+        self.native_animation_due = None;
     }
 
     pub(super) fn upload_draw_and_cache_native_buffers(
@@ -502,5 +503,97 @@ mod tests {
             visible_green > 0,
             "underlying image must actually render outside modal"
         );
+    }
+
+    /// A spinner in a scene the app never touches again must keep turning,
+    /// so the cached scene is given up when the next glyph is due, and only
+    /// then.
+    #[test]
+    fn a_cached_spinner_turns_without_help_from_the_app() {
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(256, 96)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut session = NativeSession::new(socket, 92, TabId::new(0)).unwrap();
+        session.set_viewport(10.0, 4.0);
+        let set_content = |session: &mut NativeSession, frame, content| {
+            for message in [
+                AppMessage::BeginFrame {
+                    frame_id: FrameId(frame),
+                },
+                AppMessage::SetContent {
+                    id: RegionId::new(1),
+                    content,
+                },
+                AppMessage::EndFrame {
+                    frame_id: FrameId(frame),
+                },
+            ] {
+                session.handle_message(message).unwrap();
+            }
+        };
+        for message in [
+            AppMessage::ClientHello {
+                version: PROTOCOL_VERSION,
+                requested_capabilities: CLIENT_DEFAULT_CAPABILITIES,
+            },
+            AppMessage::CreateRegion {
+                id: RegionId::new(1),
+                parent: RegionId::ROOT,
+                insert_index: -1,
+                constraints: Constraints {
+                    width: Dimension::Cells(10.0),
+                    height: Dimension::Cells(2.0),
+                    ..Default::default()
+                },
+                style: Style::default(),
+            },
+        ] {
+            session.handle_message(message).unwrap();
+        }
+        let spinner = ultty_protocol::SpinnerWidget {
+            label: None,
+            style: ultty_protocol::SpinnerStyle::Braille,
+        };
+        set_content(
+            &mut session,
+            1,
+            Content::Widget(ultty_protocol::WidgetContent::Spinner(spinner)),
+        );
+        let terminal = Terminal::new(Dimensions::new(10, 4));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spinner.png");
+        let draw = |renderer: &mut Renderer, session: &NativeSession| {
+            let pane = PaneDraw {
+                selection: Vec::new(),
+                terminal: &terminal,
+                info: PaneInfo::new(0.0, 0.0, 256.0, 96.0, true),
+                sessions: vec![session],
+            };
+            renderer
+                .capture_panes_screenshot(&[pane], &OverlayState::default(), &path)
+                .unwrap();
+            std::fs::read(&path).unwrap()
+        };
+
+        let first = draw(&mut renderer, &session);
+        session.clear_render_dirty();
+        session.clear_scroll_dirty();
+        let due = renderer.native_animation_due().expect("a spinner moves");
+
+        renderer.expire_native_animation(due - std::time::Duration::from_millis(1));
+        assert!(renderer.has_cached_native_buffers());
+        std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+        renderer.expire_native_animation(std::time::Instant::now());
+        assert!(
+            draw(&mut renderer, &session) != first,
+            "the next glyph is drawn"
+        );
+        assert!(renderer.native_animation_due().is_some_and(|at| at > due));
+
+        set_content(&mut session, 2, Content::Text(TextContent::new("done")));
+        draw(&mut renderer, &session);
+        assert_eq!(renderer.native_animation_due(), None);
     }
 }

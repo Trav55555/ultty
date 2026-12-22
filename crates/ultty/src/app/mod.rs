@@ -125,11 +125,8 @@ const WINDOW_CORNER_RADIUS: f32 = 10.0;
 /// Tolerance for recognizing compositor-tiled half/quarter window sizes.
 const TILED_WINDOW_SIZE_TOLERANCE_PX: u32 = 48;
 
-/// Minimum spacing between rendered frames.
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
-
 /// How soon after the user's input PTY output still counts as its echo and
-/// is drawn without waiting out [`FRAME_INTERVAL`]; see `should_render`.
+/// is drawn without waiting out the frame interval; see `should_render`.
 const INPUT_ECHO_WINDOW: Duration = Duration::from_millis(50);
 
 /// Maximum time to suppress drawing during synchronized update mode.
@@ -301,6 +298,7 @@ struct WindowState {
     tab_bar: TabBarState,
     tab_width_freeze: Option<TabWidthFreeze>,
     last_render: Instant,
+    frame_interval: pacing::FrameInterval,
     input_sent_at: Option<Instant>,
     output_since_input: bool,
     last_tab_title_refresh: Instant,
@@ -655,6 +653,7 @@ impl WindowState {
             tab_bar,
             tab_width_freeze: None,
             last_render: Instant::now(),
+            frame_interval: pacing::FrameInterval::default(),
             input_sent_at: None,
             output_since_input: false,
             last_tab_title_refresh: Instant::now() - TAB_TITLE_REFRESH_INTERVAL,

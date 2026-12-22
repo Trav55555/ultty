@@ -49,8 +49,24 @@ impl WindowState {
             .filter(|_| self.output_since_input)
             .map(|sent| now.saturating_duration_since(sent));
         let needs_redraw = self.needs_redraw && self.can_draw();
-        should_render(needs_redraw, frame_elapsed, sync_active, echo_after)
-            .then_some((frame_elapsed, sync_active))
+        let interval = self.frame_interval.get();
+        should_render(
+            needs_redraw,
+            frame_elapsed,
+            interval,
+            sync_active,
+            echo_after,
+        )
+        .then_some((frame_elapsed, sync_active))
+    }
+
+    /// When an animated native widget in view needs its next frame. Not
+    /// while a frame is pending anyway, or up to the window system.
+    fn native_animation_due(&self) -> Option<Instant> {
+        if self.needs_redraw || !self.frame_pacing.frame_timer_applies() {
+            return None;
+        }
+        self.renderer.ready()?.native_animation_due()
     }
 
     fn next_window_wake(
@@ -62,6 +78,8 @@ impl WindowState {
             needs_redraw: self.needs_redraw,
             frame_timer: self.frame_pacing.frame_timer_applies() && self.can_draw(),
             last_render: self.last_render,
+            frame_interval: self.frame_interval.get(),
+            native_animation: self.native_animation_due(),
             sync_active: self.needs_redraw && self.sync_update_active(manager),
             cursor_blink: self.cursor_blink.next_toggle(),
             tab_width_freeze: self.tab_width_freeze.map(|freeze| freeze.until),
@@ -100,8 +118,17 @@ impl WindowCtx<'_> {
                 "pipeline_render_scheduled"
             );
         }
+        if let Some(renderer) = self.win.renderer.ready_mut() {
+            renderer.expire_native_animation(now);
+        }
         self.render();
         self.win.last_render = now;
+        self.win.frame_interval.refresh(now, || {
+            self.win
+                .window
+                .current_monitor()
+                .and_then(|monitor| monitor.refresh_rate_millihertz())
+        });
         if self.win.output_since_input {
             self.win.input_sent_at = None;
             self.win.output_since_input = false;
@@ -123,6 +150,8 @@ impl App {
             needs_redraw: false,
             frame_timer: false,
             last_render: now,
+            frame_interval: super::pacing::MAX_FRAME_INTERVAL,
+            native_animation: None,
             sync_active: false,
             cursor_blink: None,
             tab_width_freeze: None,
@@ -522,6 +551,10 @@ impl App {
                 }
             }
 
+            if win.native_animation_due().is_some_and(|due| due <= now) {
+                win.needs_redraw = true;
+            }
+
             let due = win.frame_due(&self.shared.runtime.manager, now).is_some();
             if win.frame_pacing.should_request(due) {
                 win.window.request_redraw();
@@ -554,37 +587,39 @@ impl App {
     }
 }
 
-fn render_delay_for_sync_state(sync_active: bool) -> std::time::Duration {
+fn render_delay_for_sync_state(frame_interval: Duration, sync_active: bool) -> Duration {
     if sync_active {
         super::SYNC_UPDATE_TIMEOUT
     } else {
-        super::FRAME_INTERVAL
+        frame_interval
     }
 }
 
 /// Whether to draw a frame now.
 ///
-/// Frames are paced to at most one per [`FRAME_INTERVAL`](super::FRAME_INTERVAL)
-/// since the last one, so a flood of output is drawn in coalesced frames
-/// instead of one per chunk. Waiting out that interval would add up to a
-/// frame of latency to every keystroke, though, so the output that follows
-/// user input is the exception: `echo_after` is how long after the input
-/// the focused terminal's output arrived (`None` if none has since), and if
-/// that is within [`INPUT_ECHO_WINDOW`](super::INPUT_ECHO_WINDOW) the frame
-/// is drawn at once. That is one early frame per input, so a command that
-/// floods output after Enter is paced again from its second frame on.
-/// A synchronized update (mode 2026) holds every frame, the echo included.
+/// Frames are paced to at most one per `frame_interval`, the monitor's (see
+/// [`FrameInterval`](super::pacing::FrameInterval)), so a flood of output is
+/// drawn in coalesced frames instead of one per chunk. Waiting out that
+/// interval would add up to a frame of latency to every keystroke, though,
+/// so the output that follows user input is the exception: `echo_after` is
+/// how long after the input the focused terminal's output arrived (`None` if
+/// none has since), and if that is within
+/// [`INPUT_ECHO_WINDOW`](super::INPUT_ECHO_WINDOW) the frame is drawn at
+/// once. That is one early frame per input, so a command that floods output
+/// after Enter is paced again from its second frame on. A synchronized
+/// update (mode 2026) holds every frame, the echo included.
 fn should_render(
     needs_redraw: bool,
-    frame_elapsed: std::time::Duration,
+    frame_elapsed: Duration,
+    frame_interval: Duration,
     sync_active: bool,
-    echo_after: Option<std::time::Duration>,
+    echo_after: Option<Duration>,
 ) -> bool {
     if !needs_redraw {
         return false;
     }
     let echo_due = !sync_active && echo_after.is_some_and(|d| d <= super::INPUT_ECHO_WINDOW);
-    echo_due || frame_elapsed >= render_delay_for_sync_state(sync_active)
+    echo_due || frame_elapsed >= render_delay_for_sync_state(frame_interval, sync_active)
 }
 
 /// Whether to refresh the tab titles (foreground program, directory and
@@ -622,6 +657,10 @@ struct WakeState {
     /// flight or an occluded window; see `FramePacing::frame_timer_applies`.
     frame_timer: bool,
     last_render: Instant,
+    /// The least time between frames on the window's monitor.
+    frame_interval: Duration,
+    /// When an animated native widget in view needs its next frame.
+    native_animation: Option<Instant>,
     /// The focused pane holds frames for a synchronized update.
     sync_active: bool,
     /// The cursor's next blink toggle, if it blinks.
@@ -656,8 +695,9 @@ impl WakeState {
     /// window with a steady cursor and no native or control clients has no
     /// timer at all.
     fn next_wake(&self, now: Instant) -> Option<Instant> {
-        let frame = (self.needs_redraw && self.frame_timer)
-            .then(|| self.last_render + render_delay_for_sync_state(self.sync_active));
+        let frame = (self.needs_redraw && self.frame_timer).then(|| {
+            self.last_render + render_delay_for_sync_state(self.frame_interval, self.sync_active)
+        });
         let maintenance =
             (self.native_sessions > 0).then(|| now + super::MAINTENANCE_POLL_INTERVAL);
         let title_animation =
@@ -668,6 +708,7 @@ impl WakeState {
             .map(|_| self.last_tab_title_refresh + super::TAB_TITLE_REFRESH_INTERVAL);
         [
             frame,
+            self.native_animation,
             self.cursor_blink,
             self.tab_width_freeze,
             self.bell,
@@ -731,6 +772,8 @@ mod tests {
     };
     use ultty::config::BehaviorConfig;
 
+    const FRAME: Duration = Duration::from_millis(16);
+
     #[test]
     fn bell_flashes_only_the_focused_pane() {
         let behavior = BehaviorConfig::default();
@@ -771,48 +814,96 @@ mod tests {
 
     #[test]
     fn should_render_when_dirty_and_frame_interval_elapsed() {
-        assert!(should_render(true, Duration::from_millis(16), false, None));
-        assert!(!should_render(true, Duration::from_millis(15), false, None));
+        assert!(should_render(
+            true,
+            Duration::from_millis(16),
+            FRAME,
+            false,
+            None
+        ));
+        assert!(!should_render(
+            true,
+            Duration::from_millis(15),
+            FRAME,
+            false,
+            None
+        ));
     }
 
     #[test]
     fn should_not_render_when_redraw_is_not_dirty() {
-        assert!(!should_render(false, Duration::from_secs(1), false, None));
+        assert!(!should_render(
+            false,
+            Duration::from_secs(1),
+            FRAME,
+            false,
+            None
+        ));
         let echo = Some(Duration::from_millis(1));
-        assert!(!should_render(false, Duration::ZERO, false, echo));
+        assert!(!should_render(false, Duration::ZERO, FRAME, false, echo));
     }
 
     #[test]
     fn should_hold_synchronized_update_until_timeout() {
-        assert!(!should_render(true, Duration::from_millis(199), true, None));
-        assert!(should_render(true, Duration::from_millis(200), true, None));
+        assert!(!should_render(
+            true,
+            Duration::from_millis(199),
+            FRAME,
+            true,
+            None
+        ));
+        assert!(should_render(
+            true,
+            Duration::from_millis(200),
+            FRAME,
+            true,
+            None
+        ));
     }
 
     #[test]
     fn echo_of_input_renders_without_waiting_for_the_frame_interval() {
         let just_drew = Duration::from_millis(2);
         let echo = |ms| Some(Duration::from_millis(ms));
-        assert!(should_render(true, just_drew, false, echo(3)));
-        assert!(should_render(true, just_drew, false, echo(50)));
+        assert!(should_render(true, just_drew, FRAME, false, echo(3)));
+        assert!(should_render(true, just_drew, FRAME, false, echo(50)));
     }
 
     #[test]
     fn output_long_after_input_is_paced_like_any_output() {
         let late = Some(Duration::from_millis(51));
-        assert!(!should_render(true, Duration::from_millis(2), false, late));
-        assert!(should_render(true, Duration::from_millis(16), false, late));
+        assert!(!should_render(
+            true,
+            Duration::from_millis(2),
+            FRAME,
+            false,
+            late
+        ));
+        assert!(should_render(
+            true,
+            Duration::from_millis(16),
+            FRAME,
+            false,
+            late
+        ));
     }
 
     #[test]
     fn synchronized_update_holds_the_echo_too() {
         let echo = Some(Duration::from_millis(3));
-        assert!(!should_render(true, Duration::from_millis(2), true, echo));
+        assert!(!should_render(
+            true,
+            Duration::from_millis(2),
+            FRAME,
+            true,
+            echo
+        ));
     }
 
     #[test]
     fn render_delay_uses_frame_interval_without_sync() {
         assert_eq!(
-            render_delay_for_sync_state(false),
+            render_delay_for_sync_state(FRAME, false),
             Duration::from_millis(16)
         );
     }
@@ -820,7 +911,7 @@ mod tests {
     #[test]
     fn render_delay_uses_sync_timeout_with_sync() {
         assert_eq!(
-            render_delay_for_sync_state(true),
+            render_delay_for_sync_state(FRAME, true),
             Duration::from_millis(200)
         );
     }
@@ -898,6 +989,8 @@ mod tests {
             needs_redraw: false,
             frame_timer: true,
             last_render: now - Duration::from_secs(5),
+            frame_interval: FRAME,
+            native_animation: None,
             sync_active: false,
             cursor_blink: None,
             tab_width_freeze: None,
@@ -1020,10 +1113,36 @@ mod tests {
             last_render: now,
             ..idle(now)
         };
-        assert_eq!(
-            state.next_wake(now),
-            Some(now + super::super::FRAME_INTERVAL)
-        );
+        assert_eq!(state.next_wake(now), Some(now + FRAME));
+    }
+
+    #[test]
+    fn a_fast_monitor_draws_sooner() {
+        let interval = Duration::from_millis(4);
+        let due = |ms| should_render(true, Duration::from_millis(ms), interval, false, None);
+        assert!(due(4));
+        assert!(!due(3));
+
+        let now = Instant::now();
+        let state = WakeState {
+            needs_redraw: true,
+            last_render: now,
+            frame_interval: interval,
+            ..idle(now)
+        };
+        assert_eq!(state.next_wake(now), Some(now + interval));
+    }
+
+    #[test]
+    fn an_animated_widget_wakes_the_loop_for_its_next_frame() {
+        let now = Instant::now();
+        let due = now + Duration::from_millis(80);
+        let state = WakeState {
+            native_sessions: 1,
+            native_animation: Some(due),
+            ..idle(now)
+        };
+        assert_eq!(state.next_wake(now), Some(due));
     }
 
     #[test]

@@ -53,6 +53,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Changed
 
+- Frames follow the monitor's refresh rate instead of stopping at about 60 a
+  second, so scrolling and output are smoother on 120, 144 and 240 Hz
+  monitors. The rate is followed when a window moves to another monitor; 60 Hz
+  monitors and those whose rate is unknown are paced as before. Smooth
+  scrolling and animated progress bars move at the same speed at every rate.
 - **Breaking for scripts:** control input must name its pane (#241).
   `send_text`, `send_key`, `send_raw`, `run_command` and
   `run_command_and_wait` without a `target` are refused with code 16
@@ -223,6 +228,12 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Fixed
 
+- Native spinners and moving progress bars animate in the main window. They
+  were drawn once and stood still until something else changed the scene. The
+  indeterminate bar's highlight also moves now: its clock was too coarse to
+  tell two minutes apart. An idle window with none of these in view still sets
+  no animation timer.
+- The last step of a smooth scroll or a style transition is always drawn.
 - Erasing in the line (EL 0, 1, 2) or erasing characters (ECH) with a wrap
   pending now clears it, as Ghostty (following xterm) does. Before, EL 0
   erased the last column but kept the wrap, so the next character wrapped

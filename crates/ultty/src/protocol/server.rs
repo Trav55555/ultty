@@ -1405,8 +1405,9 @@ impl ProtocolServer {
     /// Returns true if any session still has active animations.
     pub fn update_animations(&mut self) -> bool {
         let mut any_active = false;
+        let now = std::time::Instant::now();
         for session in self.sessions.values_mut() {
-            if session.update_scroll_animations() {
+            if session.update_scroll_animations(now) {
                 any_active = true;
             }
             if session.update_style_animations() {

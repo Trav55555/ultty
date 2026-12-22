@@ -1045,14 +1045,15 @@ fn test_scroll_animated_converges() {
     let (_, sy) = session.scroll_offset(region_id);
     assert!(sy < 100.0, "Should not immediately reach target");
 
-    // Run animation frames until convergence
-    let mut iterations = 0;
-    loop {
-        let still_animating = server.update_animations();
+    let started = std::time::Instant::now();
+    let mut iterations = 1;
+    while server.update_animations() {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "Scroll animation did not converge"
+        );
+        std::thread::sleep(Duration::from_millis(4));
         iterations += 1;
-        if !still_animating || iterations > 200 {
-            break;
-        }
     }
 
     let session = server.sessions().next().unwrap();

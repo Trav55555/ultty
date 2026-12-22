@@ -2,9 +2,9 @@
 //! it says to.
 //!
 //! Every frame is drawn from `WindowEvent::RedrawRequested`. The update loop
-//! decides that a frame is due (`update::should_render`: the 16 ms frame
-//! interval, the input echo, synchronized updates) and asks for a redraw;
-//! winit delivers it when the window system is ready. On Wayland that is
+//! decides that a frame is due (`update::should_render`: the monitor's
+//! [`FrameInterval`], the input echo, synchronized updates) and asks for a
+//! redraw; winit delivers it when the window system is ready. On Wayland that is
 //! when the compositor's frame callback for the last frame has arrived, so
 //! frames follow the compositor's pace and stop while it withholds callbacks
 //! (a hidden or minimized window), and presenting never waits on a callback
@@ -18,6 +18,59 @@
 //!
 //! An occluded window draws nothing and asks for nothing until it is shown
 //! again; output is still parsed meanwhile.
+
+use std::time::{Duration, Instant};
+
+/// The longest spacing between frames, for a 60 Hz monitor and for one whose
+/// rate is unknown.
+pub(super) const MAX_FRAME_INTERVAL: Duration = Duration::from_millis(16);
+
+/// The shortest spacing between frames, whatever rate a monitor reports.
+const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(2);
+
+/// The spacing between frames on a monitor refreshing at `millihertz`: 4%
+/// under its refresh period, so a frame is due by the time each refresh
+/// comes round.
+fn interval_for_refresh_rate(millihertz: Option<u32>) -> Duration {
+    millihertz
+        .and_then(|rate| 960_000_000_000_u64.checked_div(u64::from(rate)))
+        .map_or(MAX_FRAME_INTERVAL, Duration::from_nanos)
+        .clamp(MIN_FRAME_INTERVAL, MAX_FRAME_INTERVAL)
+}
+
+/// Minimum spacing between a window's frames, following the monitor it is on.
+///
+/// Wayland reports neither a window's first monitor nor a move to another as
+/// a window event, so the rate is looked up again as frames are drawn.
+#[derive(Debug, Default)]
+pub(super) struct FrameInterval {
+    interval: Option<Duration>,
+    looked_up_at: Option<Instant>,
+}
+
+impl FrameInterval {
+    const LOOKUP_INTERVAL: Duration = Duration::from_secs(1);
+
+    pub(super) fn get(&self) -> Duration {
+        self.interval.unwrap_or(MAX_FRAME_INTERVAL)
+    }
+
+    /// Follow the refresh rate `lookup` reports in millihertz, asking at
+    /// most once per [`Self::LOOKUP_INTERVAL`].
+    pub(super) fn refresh(&mut self, now: Instant, lookup: impl FnOnce() -> Option<u32>) {
+        let fresh = self
+            .looked_up_at
+            .is_some_and(|at| now.saturating_duration_since(at) < Self::LOOKUP_INTERVAL);
+        if fresh {
+            return;
+        }
+        self.looked_up_at = Some(now);
+        let interval = interval_for_refresh_rate(lookup());
+        if self.interval.replace(interval) != Some(interval) {
+            tracing::debug!(interval_us = interval.as_micros(), "frame interval");
+        }
+    }
+}
 
 /// Redraw requests in flight and the window's occlusion.
 #[derive(Debug, Default)]
@@ -68,7 +121,47 @@ impl FramePacing {
 
 #[cfg(test)]
 mod tests {
-    use super::FramePacing;
+    use super::{
+        interval_for_refresh_rate, FrameInterval, FramePacing, MAX_FRAME_INTERVAL,
+        MIN_FRAME_INTERVAL,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn frames_keep_up_with_the_monitor() {
+        for hertz in [60, 75, 120, 144, 240] {
+            let period = Duration::from_secs(1) / hertz;
+            let interval = interval_for_refresh_rate(Some(hertz * 1000));
+            assert!(interval < period, "{hertz} Hz: {interval:?}");
+            assert!(interval > period * 9 / 10, "{hertz} Hz: {interval:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_and_implausible_rates_stay_in_bounds() {
+        assert_eq!(interval_for_refresh_rate(None), MAX_FRAME_INTERVAL);
+        assert_eq!(interval_for_refresh_rate(Some(0)), MAX_FRAME_INTERVAL);
+        assert_eq!(interval_for_refresh_rate(Some(1_000)), MAX_FRAME_INTERVAL);
+        assert_eq!(
+            interval_for_refresh_rate(Some(u32::MAX)),
+            MIN_FRAME_INTERVAL
+        );
+    }
+
+    #[test]
+    fn a_window_moved_to_another_monitor_follows_its_rate() {
+        let start = Instant::now();
+        let mut interval = FrameInterval::default();
+        assert_eq!(interval.get(), MAX_FRAME_INTERVAL);
+        interval.refresh(start, || Some(240_000));
+        assert_eq!(interval.get(), Duration::from_millis(4));
+
+        interval.refresh(start + Duration::from_millis(5), || {
+            unreachable!("the rate was just looked up")
+        });
+        interval.refresh(start + Duration::from_secs(1), || Some(60_000));
+        assert_eq!(interval.get(), MAX_FRAME_INTERVAL);
+    }
 
     #[test]
     fn a_due_frame_is_requested_once_until_it_is_delivered() {
