@@ -70,6 +70,39 @@ impl<'a> TerminalHandler<'a> {
         self.terminal.buffer_mut().write_char(c);
     }
 
+    /// OSC 66: print `text` in `width` cells, or as ordinary output without
+    /// an explicit width. Out of line so that the printing it inlines does
+    /// not widen the stack frame every control sequence pays for.
+    #[inline(never)]
+    fn print_sized_text(&mut self, width: Option<u8>, text: &str) {
+        if let Some(w) = width {
+            self.terminal
+                .buffer_mut()
+                .write_text_with_width(text, u16::from(w));
+        } else {
+            for c in text.chars() {
+                self.terminal.buffer_mut().write_char(c);
+            }
+        }
+    }
+
+    /// EL: erase in the cursor's line and drop a pending wrap; unknown modes
+    /// do nothing.
+    ///
+    /// Out of [`Self::handle_other`] so that it has no early `return`: a
+    /// second exit there stops the compiler merging the drop of `action`,
+    /// which then costs a call for every control.
+    #[inline(never)]
+    fn erase_in_line(&mut self, mode: u8) {
+        match mode {
+            0 => self.terminal.buffer_mut().erase_line_right(),
+            1 => self.terminal.buffer_mut().erase_line_left(),
+            2 => self.terminal.buffer_mut().erase_line(),
+            _ => return,
+        }
+        self.terminal.grid_mut().cursor_mut().wrap_pending = false;
+    }
+
     /// [`Self::handle`] for everything but printing.
     #[inline(never)]
     fn handle_other(&mut self, action: Action) {
@@ -80,17 +113,7 @@ impl<'a> TerminalHandler<'a> {
                 width,
                 scale: _,
                 text,
-            } => {
-                if let Some(w) = width {
-                    self.terminal
-                        .buffer_mut()
-                        .write_text_with_width(&text, u16::from(w));
-                } else {
-                    for c in text.chars() {
-                        self.terminal.buffer_mut().write_char(c);
-                    }
-                }
-            }
+            } => self.print_sized_text(width, &text),
 
             Action::Execute(_code) => {
                 // C0 controls handled separately
@@ -187,15 +210,7 @@ impl<'a> TerminalHandler<'a> {
                 3 => self.terminal.buffer_mut().clear_history(),
                 _ => {}
             },
-            Action::EraseInLine(mode) => {
-                match mode {
-                    0 => self.terminal.buffer_mut().erase_line_right(),
-                    1 => self.terminal.buffer_mut().erase_line_left(),
-                    2 => self.terminal.buffer_mut().erase_line(),
-                    _ => return,
-                }
-                self.terminal.grid_mut().cursor_mut().wrap_pending = false;
-            }
+            Action::EraseInLine(mode) => self.erase_in_line(mode),
             Action::EraseCharacters(n) => {
                 self.terminal.buffer_mut().erase_characters(n);
                 self.terminal.grid_mut().cursor_mut().wrap_pending = false;

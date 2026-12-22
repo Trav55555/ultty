@@ -88,6 +88,8 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 - A font family that is not installed, the default one on a fresh machine
   included, is replaced by the system monospace font with one warning, so the
   grid is never drawn in a proportional face.
+- The VT core does less work per character again: scrolling text takes 8%
+  fewer instructions, plain ASCII 5% and combining marks 22%.
 - **Breaking, `ulttui-lua`:** while an `input` with an `id` has focus, its
   editing keys (characters, arrows, Home, End, Backspace, Delete, Ctrl+A,
   E, K, U and W, Ctrl or Alt with the arrows) no longer arrive as `key`

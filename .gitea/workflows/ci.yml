@@ -180,8 +180,9 @@ jobs:
 
   # Instruction counts (callgrind) of the VT core, this commit against its
   # merge-base, built and measured in this job so toolchain and libc cancel
-  # out. Fails when a corpus regresses by more than 3%; the per-case table is
-  # in the log. See docs/perf/README.md, "Deterministic gate".
+  # out. Fails when a corpus regresses by more than 3%, or by more than 5%
+  # against the pinned bench/baselines/icount-reference commit; the per-case
+  # tables are in the log. See docs/perf/README.md, "Deterministic gate".
   vt-icount:
     name: VT icount
     runs-on: ultty

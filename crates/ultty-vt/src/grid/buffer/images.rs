@@ -245,10 +245,18 @@ impl Buffer {
     /// that is only partly covered is split into the cell rectangles that
     /// remain, each cropped from the picture and given a fresh id, rather
     /// than deleted whole.
+    #[inline]
     pub fn overwrite_images(&mut self, rows: RangeInclusive<u16>, cols: Range<u16>) {
         if self.images.is_empty() || cols.is_empty() {
             return;
         }
+        self.cut_images(rows, cols);
+    }
+
+    /// [`Buffer::overwrite_images`] on a screen that holds images, out of
+    /// line so that screens without any pay only for the check.
+    #[inline(never)]
+    fn cut_images(&mut self, rows: RangeInclusive<u16>, cols: Range<u16>) {
         let top = self.screen_top_line();
         let first = top + usize::from(*rows.start());
         let last = top + usize::from(*rows.end());
@@ -327,10 +335,15 @@ impl Buffer {
     }
 
     /// Remove the images whose last line has left scrollback.
+    #[inline]
     pub(super) fn prune_evicted_images(&mut self) {
-        if self.images.is_empty() {
-            return;
+        if !self.images.is_empty() {
+            self.prune_images_past_scrollback();
         }
+    }
+
+    #[inline(never)]
+    fn prune_images_past_scrollback(&mut self) {
         let evicted = self.evicted;
         self.images
             .retain_mut(|image| image.line + usize::from(image.cell_height.max(1)) > evicted);
@@ -343,10 +356,15 @@ impl Buffer {
     /// screen rows do not move, are one `saved` lines further down.
     /// Otherwise the rows that leave are discarded, and the images in the
     /// region move up with their text, or are removed when pushed out.
+    #[inline]
     pub(super) fn shift_images_for_scroll_up(&mut self, region: ScrollRegion, n: usize) {
-        if self.images.is_empty() {
-            return;
+        if !self.images.is_empty() {
+            self.move_images_for_scroll_up(region, n);
         }
+    }
+
+    #[inline(never)]
+    fn move_images_for_scroll_up(&mut self, region: ScrollRegion, n: usize) {
         let height = usize::from(region.bottom - region.top) + 1;
         let top = self.screen_top_line();
         let saved = if region.top == 0 && self.max_history > 0 {
@@ -380,10 +398,15 @@ impl Buffer {
     /// Rows `from..=to` (screen rows) are about to move down by `n`: the
     /// images on them move with them, and those pushed past `to` are
     /// removed.
+    #[inline]
     pub(super) fn shift_images_down(&mut self, from: u16, to: u16, n: u16) {
-        if self.images.is_empty() {
-            return;
+        if !self.images.is_empty() {
+            self.move_images_down(from, to, n);
         }
+    }
+
+    #[inline(never)]
+    fn move_images_down(&mut self, from: u16, to: u16, n: u16) {
         let top = self.screen_top_line();
         let first = top + usize::from(from);
         let last = top + usize::from(to);
@@ -399,10 +422,15 @@ impl Buffer {
     /// Rows `from..=to` (screen rows) are about to move up by `n`, the top
     /// `n` of them deleted: the images on them move with them, and those on
     /// the deleted rows are removed.
+    #[inline]
     pub(super) fn shift_images_up(&mut self, from: u16, to: u16, n: u16) {
-        if self.images.is_empty() {
-            return;
+        if !self.images.is_empty() {
+            self.move_images_up(from, to, n);
         }
+    }
+
+    #[inline(never)]
+    fn move_images_up(&mut self, from: u16, to: u16, n: u16) {
         let top = self.screen_top_line();
         let first = top + usize::from(from);
         let last = top + usize::from(to);

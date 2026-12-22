@@ -195,12 +195,29 @@ committed file. The runner image has a different rustc build, glibc and
 valgrind, and the same source differed from the committed baseline by up to
 3% in one case there (`vt/combining`), which is the whole threshold. So the job
 builds the merge-base and the PR in the same environment, writes the base's
-counts with `--update --baseline`, and gates the PR against them at +3%. It
-costs two release builds of `ultty-bench` and 44 callgrind runs. It installs
-valgrind with apt when the image lacks it (add `valgrind` to the image to drop
-that). The heap budgets run in the Gitea test job
-(`cargo test -p ultty --bench memory`). To reproduce locally, run
-`scripts/ci-icount.sh <base-commit>`.
+counts with `--update --baseline`, and gates the PR against them at +3%.
+
+Steps under 3% would add up unseen (six of them made `vt/scroll` 9% slower
+between 2026-11-11 and 2026-12-17, see
+[2026-12-22-vt-icount-drift.md](2026-12-22-vt-icount-drift.md)), so the job
+also builds the commit named in `bench/baselines/icount-reference`, with the
+PR's toolchain, and fails when any case is more than 5% above it
+(`CI_ICOUNT_DRIFT` overrides the limit). Move the reference only on purpose:
+
+- after an intended cost (a feature or fix worth its instructions), or to lock
+  in a speed-up so that it cannot drain away;
+- when `corpus.rs` or `bin/ultty-bench.rs` in `tools/ultty-bench` changes,
+  which the job refuses to compare across;
+- in its own commit, naming a commit already on `main` (or already pushed on
+  the branch) by its full hash, with the drift table that justifies it.
+
+The job costs three release builds of `ultty-bench` and 66 callgrind runs: the
+reference adds one build (about a minute) and 22 runs, and nothing when it is
+the merge-base. A PR that touches neither the VT core, the harness, the
+toolchain nor the reference skips the job. It installs valgrind with apt when
+the image lacks it (add `valgrind` to the image to drop that). The heap budgets
+run in the Gitea test job (`cargo test -p ultty --bench memory`). To reproduce
+locally, run `scripts/ci-icount.sh <base-commit>`.
 
 ### Criterion micro benches
 

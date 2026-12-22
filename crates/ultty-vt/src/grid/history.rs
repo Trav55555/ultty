@@ -1258,15 +1258,25 @@ impl History {
     }
 
     /// Append screen row `row`, whose style keys are ids of `screen`.
+    ///
+    /// Spells out [`History::newest_page`]: borrowing only `pages` keeps one
+    /// lookup of the page on the path every scrolled line takes.
     #[inline]
     pub(super) fn push(&mut self, row: ScreenRow<'_>, screen: &StyleTable) {
         let stamp = screen.stamp();
-        let _ = self.newest_page();
+        let page_rows = self.page_rows();
+        let page = match self.pages.back_mut() {
+            Some(page) if page.heads.len() < page_rows => page,
+            _ => {
+                self.remap_stamp = None;
+                self.newest_page_gen = self.newest_page_gen.wrapping_add(1);
+                start_page(&mut self.pages, &mut self.spare)
+            }
+        };
         if self.remap_stamp != Some(stamp) {
             self.remap.clear();
             self.remap_stamp = Some(stamp);
         }
-        let page = self.pages.back_mut().expect("newest_page ensured a page");
         let remap = &mut self.remap;
         let head = page.append(row, &mut |styles, key| remapped(remap, styles, screen, key));
         page.heads.push(head);
