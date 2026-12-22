@@ -247,6 +247,13 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   shift its layout; `RichText` with several lines shows all of them; in ANSI
   mode `List` and `Table` scroll to keep the selected row on screen; a
   sideways wheel turn is not a scroll down.
+- `ulttui`: a native `List` or `Table` with more rows than fit takes the
+  height its parent has left and scrolls to keep the selected row on screen;
+  a table's header stays in place. A click on a scrolled item reports where
+  the item is drawn.
+- `ulttui`: a native `Table` shows its header and rows; only its border was
+  drawn.
+- Rows scrolled out of a bordered native region no longer cover its border.
 - `ratatui-ultty`: the wheel no longer scrolls the wrong way, and sideways
   turns arrive as `ScrollLeft` and `ScrollRight`.
 - A scrolled-back split pane no longer draws its cursor over history.

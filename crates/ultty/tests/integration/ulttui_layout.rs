@@ -3,7 +3,7 @@
 //! layout engine. Catches layouts that differ from the widget's ANSI
 //! rendering, such as children drawn on a border.
 
-use ulttui::widgets::{render_view_messages, List, Modal, ScrollView, Table, Text, View};
+use ulttui::widgets::{render_view_messages, Column, List, Modal, ScrollView, Table, Text, View};
 use ultty::scene::layout::LayoutEngine;
 use ultty::scene::{Region, SceneTree};
 use ultty_protocol::{AppMessage, ComputedRegionLayout, Content, RegionId};
@@ -120,4 +120,67 @@ fn a_bordered_modal_keeps_its_body_inside_the_border() {
         .buttons(vec!["Yes", "No"])
         .visible(true);
     assert_inside_border(&view, "Apply the change?");
+}
+
+/// Between two lines of text in a 10-row window, a list or table with 50
+/// rows takes the 8 rows left and no more, so its bottom border and the text
+/// under it show, and its own rows are what scrolls.
+#[test]
+fn a_long_list_or_table_takes_the_height_left_in_its_column() {
+    let names: Vec<String> = (0..50).map(|n| format!("row{n}")).collect();
+    let rows = names.iter().map(|name| vec![name.clone()]).collect();
+    let list = Column::new()
+        .child(Text::new("above"))
+        .child(List::new().items(names))
+        .child(Text::new("below"));
+    let table = Column::new()
+        .child(Text::new("above"))
+        .child(Table::new().headers(vec!["Name"]).rows(rows))
+        .child(Text::new("below"));
+
+    let (scene, regions) = layout(&fill(list), 40.0, 10.0);
+    let parent = |id: RegionId| {
+        let id = scene.get(id).unwrap().parent.unwrap();
+        *regions.iter().find(|r| r.id == id).unwrap()
+    };
+    let row = region_with_text(&scene, &regions, "row0");
+    let outer = parent(row.id);
+    assert_eq!(
+        (outer.y, outer.height, outer.content_height),
+        (1.0, 8.0, 6.0)
+    );
+    assert_eq!(row.height, 1.0, "rows keep their height");
+    assert_eq!(region_with_text(&scene, &regions, "below").y, 9.0);
+
+    let (scene, regions) = layout(&fill(table), 40.0, 10.0);
+    let parent = |id: RegionId| {
+        let id = scene.get(id).unwrap().parent.unwrap();
+        *regions.iter().find(|r| r.id == id).unwrap()
+    };
+    let header = region_with_text(&scene, &regions, "Name");
+    let row = parent(region_with_text(&scene, &regions, "row0").id);
+    let body = parent(row.id);
+    let outer = parent(body.id);
+    assert_eq!((outer.y, outer.height), (1.0, 8.0));
+    assert_eq!((header.y, header.height), (2.0, 1.0));
+    assert_eq!((body.y, body.height), (3.0, 5.0), "under the header");
+    assert_eq!(parent(parent(header.id).id).id, outer.id);
+    assert_eq!(row.height, 1.0);
+    assert_eq!(region_with_text(&scene, &regions, "below").y, 9.0);
+}
+
+/// `column` as tall as the window, as the app's root view is.
+fn fill(column: Column) -> Column {
+    column.height(ultty_protocol::Dimension::Cells(10.0))
+}
+
+/// In a parent as tall as its content, a list is as tall as its items.
+#[test]
+fn a_list_in_an_unbounded_column_shows_every_item() {
+    let view = Column::new().child(List::new().items(vec!["a", "b", "c"]));
+    let (scene, regions) = layout(&view, 40.0, 10.0);
+    let column = first_child_of_root(&scene, &regions);
+    let list = scene.get(column.id).unwrap().children[0];
+    let list = regions.iter().find(|r| r.id == list).unwrap();
+    assert_eq!((column.height, list.height), (5.0, 5.0));
 }

@@ -17,6 +17,11 @@ use ultty_protocol::{
 };
 
 /// A selectable list with vim navigation.
+///
+/// A list with more items than fit scrolls to keep the selected one on
+/// screen. In native mode that takes a parent that bounds its height, such
+/// as a [`Column`](super::Column) filling the window; in a parent as tall as
+/// its content the list is as tall as its items.
 #[derive(Debug)]
 pub struct List<T> {
     id: Option<String>,
@@ -194,7 +199,7 @@ impl<T: std::fmt::Display> View for List<T> {
             flex_direction: FlexDirection::Column,
             width: Dimension::Percent(100.0),
             padding: super::BORDER_PADDING,
-            ..Default::default()
+            ..super::scrolling_rows()
         }
     }
 
@@ -273,6 +278,9 @@ impl<T: std::fmt::Display> View for List<T> {
             ..Default::default()
         };
         super::send_semantics(send_message, region_id, row, &content)?;
+        if is_selected {
+            crate::backend::native_diff::record_keep_in_view(region_id);
+        }
         send_message(&AppMessage::SetContent {
             id: region_id,
             content,
