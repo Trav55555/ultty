@@ -690,8 +690,8 @@ impl HostControl {
                     WaitCondition::Bell => Condition::Bell,
                     WaitCondition::Quiet { ms } => Condition::quiet(self::timeout(ms)?, now),
                 };
-                let wait = PendingControlWait::new(client, pane, condition, timeout, now);
-                if let Some(response) = wait_response(host, &wait, now) {
+                let mut wait = PendingControlWait::new(client, pane, condition, timeout, now);
+                if let Some(response) = wait_response(host, &mut wait, now) {
                     return Ok(Some(response));
                 }
                 self.waits.push(wait);
@@ -822,7 +822,7 @@ impl HostControl {
                     }
                 }
             }
-            if let Some(response) = response.or_else(|| wait_response(host, &wait, now)) {
+            if let Some(response) = response.or_else(|| wait_response(host, &mut wait, now)) {
                 self.server.send_response(wait.client_key(), &response);
             } else {
                 self.waits.push(wait);
@@ -880,7 +880,7 @@ impl HostControl {
 
 fn wait_response(
     host: &HostState,
-    wait: &PendingControlWait,
+    wait: &mut PendingControlWait,
     now: Instant,
 ) -> Option<ControlResponse> {
     if wait.is_process_job() {
@@ -897,20 +897,15 @@ fn wait_response(
                 return Some(shell_command_response(wait.pane(), sequence, outcome));
             }
         }
-        if let Some(matcher) = wait.matcher() {
+        let found = {
             let terminal = terminal.event_loop.terminal();
-            let buffer = terminal.buffer();
-            for line in 0..buffer.total_lines() {
-                if let Some(col) = buffer
-                    .row_at(line)
-                    .and_then(|row| matcher.find_in(&row.text_trimmed()))
-                {
-                    return Some(ControlResponse::Data(ControlData::WaitMatched {
-                        line,
-                        col,
-                    }));
-                }
-            }
+            wait.scan_text(terminal.snapshot_generation(), &terminal)
+        };
+        if let Some((line, col)) = found {
+            return Some(ControlResponse::Data(ControlData::WaitMatched {
+                line,
+                col,
+            }));
         }
         if wait.is_quiet(now) {
             return Some(ControlResponse::Data(ControlData::WaitQuiet));

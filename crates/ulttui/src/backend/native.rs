@@ -733,8 +733,10 @@ impl NativeBackend {
             InputType::MouseScroll { delta_y, .. } => {
                 let kind = if delta_y > 0.0 {
                     crate::event::MouseEventKind::ScrollUp
-                } else {
+                } else if delta_y < 0.0 {
                     crate::event::MouseEventKind::ScrollDown
+                } else {
+                    return None;
                 };
                 Some(Event::Mouse(crate::event::MouseEvent {
                     kind,

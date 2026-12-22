@@ -235,6 +235,20 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Fixed
 
+- Split panes show the copy-mode cursor and selection, underlined links while
+  Ctrl is held, and the visual bell. So does an unsplit tab with a native app
+  connected that is not covering the grid.
+- `behavior.opacity` applies to unsplit tabs too, not only to split ones.
+- Images placed under cell backgrounds (kitty `z` below -1073741824) show in
+  unsplit tabs.
+- `ulttyctl wait-for` on a persistent session no longer searches the whole
+  scrollback again on every wake, only what is new.
+- `ulttui`: toasts lie over the app's last rows in native mode and no longer
+  shift its layout; `RichText` with several lines shows all of them; in ANSI
+  mode `List` and `Table` scroll to keep the selected row on screen; a
+  sideways wheel turn is not a scroll down.
+- `ratatui-ultty`: the wheel no longer scrolls the wrong way, and sideways
+  turns arrive as `ScrollLeft` and `ScrollRight`.
 - A scrolled-back split pane no longer draws its cursor over history.
 - An unsplit tab running a native app shows its tab titles again, and an idle
   native app takes the colours of a new theme at once.

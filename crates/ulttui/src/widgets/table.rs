@@ -2,7 +2,9 @@
 
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::widgets::{Block, Borders, Cell, Row as RatatuiRow, Table as RatatuiTable};
+use ratatui::widgets::{
+    Block, Borders, Cell, Row as RatatuiRow, Table as RatatuiTable, TableState,
+};
 use ratatui::Frame;
 
 use super::View;
@@ -373,7 +375,9 @@ impl View for Table {
             .header(header)
             .block(Block::default().borders(Borders::ALL).title("Table"));
 
-        frame.render_widget(table, area);
+        let selected = (!self.rows.is_empty()).then_some(self.selected);
+        let mut state = TableState::default().with_selected(selected);
+        frame.render_stateful_widget(table, area, &mut state);
     }
 
     fn is_focusable(&self) -> bool {

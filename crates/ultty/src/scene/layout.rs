@@ -386,6 +386,30 @@ mod tests {
         engine.taffy.dirty(engine.region_to_node[&id]).unwrap()
     }
 
+    /// How `ulttui` lays its toasts over an app: a second region under the
+    /// root, pulled up by its own height.
+    #[test]
+    fn a_negative_margin_lays_a_region_over_the_one_before_it() {
+        let mut scene = SceneTree::new();
+        let mut add = |id, height, top| {
+            let mut region = Region::new(RegionId::new(id));
+            region.parent = Some(RegionId::ROOT);
+            region.constraints.width = ProtoDimension::Cells(80.0);
+            region.constraints.height = ProtoDimension::Cells(height);
+            region.constraints.margin.top = ProtoDimension::Cells(top);
+            scene.insert(region);
+        };
+        add(1, 24.0, 0.0);
+        add(2, 3.0, -3.0);
+        let mut engine = LayoutEngine::new();
+        engine.sync(&scene).unwrap();
+        engine.compute(80.0, 24.0).unwrap();
+        let app = engine.get_layout(RegionId::new(1)).unwrap();
+        assert_eq!((app.location.y, app.size.height), (0.0, 24.0));
+        let toasts = engine.get_layout(RegionId::new(2)).unwrap();
+        assert_eq!((toasts.location.y, toasts.size.height), (21.0, 3.0));
+    }
+
     #[test]
     fn resync_of_unchanged_scene_keeps_layout_caches() {
         let scene = build_scene();

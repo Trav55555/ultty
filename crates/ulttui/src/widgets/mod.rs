@@ -456,6 +456,53 @@ mod tests {
     }
 
     #[test]
+    fn the_selected_row_is_on_screen_however_far_down() {
+        let shown = |view: &dyn View| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(20, 6)).unwrap();
+            terminal
+                .draw(|frame| view.render_ansi(frame, frame.area()))
+                .unwrap();
+            format!("{:?}", terminal.backend().buffer())
+        };
+        let names: Vec<String> = (0..30).map(|n| format!("item-{n}")).collect();
+        let list = shown(&List::new().items(names.clone()).selected(25));
+        assert!(
+            list.contains("item-25") && !list.contains("item-0 "),
+            "{list}"
+        );
+
+        let rows = names.into_iter().map(|name| vec![name]).collect();
+        let mut table = Table::new().headers(vec!["Name"]).rows(rows);
+        table.move_selection(25);
+        let table = shown(&table);
+        assert!(
+            table.contains("item-25") && table.contains("Name"),
+            "{table}"
+        );
+    }
+
+    #[test]
+    fn rich_text_gives_every_line_a_row() {
+        let red = ultty_protocol::Style::new().fg(ultty_protocol::Color::RED);
+        let text = RichText::new().span("ab\nlonger", red).text(" end\nc");
+        let constraints = text.constraints();
+        assert_eq!(constraints.height, ultty_protocol::Dimension::Cells(3.0));
+        assert_eq!(constraints.width, ultty_protocol::Dimension::Cells(10.0));
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(10, 3)).unwrap();
+        terminal
+            .draw(|frame| text.render_ansi(frame, frame.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| -> String { (0..10).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert_eq!(row(0).trim_end(), "ab");
+        assert_eq!(row(1).trim_end(), "longer end");
+        assert_eq!(row(2).trim_end(), "c");
+    }
+
+    #[test]
     fn padding_a_view_keeps_what_it_is_and_where_it_is_scrolled() {
         let title = Inset::new(Title::new("Log").id("log"), 1.0);
         assert_eq!(title.semantics(), Title::new("Log").semantics());

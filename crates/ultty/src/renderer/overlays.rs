@@ -32,11 +32,33 @@ fn indicator_width(text: &str, cell_width: f32) -> f32 {
 }
 
 impl Renderer {
-    /// Build overlay vertex data (vim cursor, selection, URL underlines).
+    /// Build the overlays of an unsplit tab: those over its grid, then the
+    /// borders that flash around the window.
     pub(super) fn build_overlay_vertices(
         &self,
         terminal: &Terminal,
         overlay: &OverlayState,
+    ) -> (Vec<Vertex>, Vec<u32>) {
+        let origin = (0.0, self.tab_bar_height);
+        let (mut vertices, mut indices) =
+            self.build_grid_overlay_vertices(terminal, overlay, origin);
+        if overlay.bell_active {
+            self.emit_bell_border(&mut vertices, &mut indices);
+        }
+        if overlay.control_input_active {
+            self.emit_control_input_border(&mut vertices, &mut indices);
+        }
+        (vertices, indices)
+    }
+
+    /// Build what is drawn over the cells of the focused pane, whose grid
+    /// starts at pixel `origin`: copy-mode cursor and selection, search
+    /// matches, and URL underlines.
+    pub(super) fn build_grid_overlay_vertices(
+        &self,
+        terminal: &Terminal,
+        overlay: &OverlayState,
+        origin: (f32, f32),
     ) -> (Vec<Vertex>, Vec<u32>) {
         let mut vertices = Vec::new();
         let mut indices = Vec::new();
@@ -56,6 +78,7 @@ impl Renderer {
                     self.emit_quad(
                         &mut vertices,
                         &mut indices,
+                        origin,
                         cursor_col as u16,
                         cursor_col as u16 + 1,
                         visible_row,
@@ -69,6 +92,7 @@ impl Renderer {
                     self.emit_vim_selection(
                         &mut vertices,
                         &mut indices,
+                        origin,
                         &selection,
                         scroll_offset,
                         dims.rows as usize,
@@ -81,12 +105,12 @@ impl Renderer {
                 self.emit_search_matches(
                     &mut vertices,
                     &mut indices,
+                    origin,
                     matches,
                     current_match,
                     scroll_offset,
                     dims.rows as usize,
                     dims.cols,
-                    false,
                 );
             }
         }
@@ -99,12 +123,12 @@ impl Renderer {
                     self.emit_search_matches(
                         &mut vertices,
                         &mut indices,
+                        origin,
                         matches,
                         current_match,
                         viewport_top,
                         dims.rows as usize,
                         dims.cols,
-                        false,
                     );
                 }
             }
@@ -117,10 +141,9 @@ impl Renderer {
 
             for url in overlay.urls {
                 if url.row < dims.rows {
-                    let x0 = url.start_col as f32 * self.cell_width;
-                    let x1 = url.end_col as f32 * self.cell_width;
-                    let y = (url.row as f32 + 1.0) * self.cell_height - underline_height
-                        + self.tab_bar_height;
+                    let x0 = url.start_col as f32 * self.cell_width + origin.0;
+                    let x1 = url.end_col as f32 * self.cell_width + origin.0;
+                    let y = (url.row as f32 + 1.0) * self.cell_height - underline_height + origin.1;
 
                     let base_idx = vertices.len() as u32;
                     let color_arr = underline_color.to_array();
@@ -158,15 +181,6 @@ impl Renderer {
                     indices.push(base_idx + 3);
                 }
             }
-        }
-
-        // Render visual bell (border flash)
-        if overlay.bell_active {
-            self.emit_bell_border(&mut vertices, &mut indices);
-        }
-
-        if overlay.control_input_active {
-            self.emit_control_input_border(&mut vertices, &mut indices);
         }
 
         (vertices, indices)
@@ -260,12 +274,12 @@ impl Renderer {
         &self,
         vertices: &mut Vec<Vertex>,
         indices: &mut Vec<u32>,
+        origin: (f32, f32),
         matches: &[crate::vim::search::SearchMatch],
         current_match: usize,
         viewport_top: usize,
         rows: usize,
         cols: u16,
-        use_pane_offset: bool,
     ) {
         let first = matches.partition_point(|m| m.end_row < viewport_top);
         let match_color = Rgba::new(0.8, 0.6, 0.2, 0.4);
@@ -288,11 +302,7 @@ impl Renderer {
                 };
                 let start = (from as u16).min(cols);
                 let end = to.map_or(cols, |last| (last as u16 + 1).min(cols));
-                if use_pane_offset {
-                    self.emit_quad_with_offset(vertices, indices, start, end, visible_row, color);
-                } else {
-                    self.emit_quad(vertices, indices, start, end, visible_row, color);
-                }
+                self.emit_quad(vertices, indices, origin, start, end, visible_row, color);
             }
         }
     }
@@ -303,6 +313,7 @@ impl Renderer {
         &self,
         vertices: &mut Vec<Vertex>,
         indices: &mut Vec<u32>,
+        origin: (f32, f32),
         selection: &VimSelection,
         scroll_offset: usize,
         viewport_rows: usize,
@@ -331,6 +342,7 @@ impl Renderer {
                     self.emit_quad(
                         vertices,
                         indices,
+                        origin,
                         sc as u16,
                         (ec + 1) as u16,
                         visible_row,
@@ -347,6 +359,7 @@ impl Renderer {
                     self.emit_quad(
                         vertices,
                         indices,
+                        origin,
                         0,
                         viewport_cols as u16,
                         visible_row,
@@ -368,6 +381,7 @@ impl Renderer {
                     self.emit_quad(
                         vertices,
                         indices,
+                        origin,
                         *start_col as u16,
                         (*end_col + 1) as u16,
                         visible_row,

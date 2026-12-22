@@ -198,6 +198,22 @@ impl RichText {
         &self.spans
     }
 
+    /// The columns of the widest line and the number of lines, at least one.
+    fn size(&self) -> (usize, usize) {
+        let (mut widest, mut column, mut rows) = (0, 0, 1);
+        for (text, _) in self.shown_spans().iter() {
+            for (index, line) in text.split('\n').enumerate() {
+                if index > 0 {
+                    rows += 1;
+                    column = 0;
+                }
+                column += super::text_width(line);
+                widest = widest.max(column);
+            }
+        }
+        (widest, rows)
+    }
+
     /// The spans drawn: replacement text from a user override (ADR 0023)
     /// becomes one span in the first span's style.
     fn shown_spans(&self) -> std::borrow::Cow<'_, [(String, ultty_protocol::Style)]> {
@@ -221,21 +237,17 @@ impl View for RichText {
     }
 
     fn constraints(&self) -> ultty_protocol::Constraints {
+        let (columns, rows) = self.size();
         let width = if self.fill_width {
             ultty_protocol::Dimension::Percent(100.0)
         } else {
-            let cells: usize = self
-                .shown_spans()
-                .iter()
-                .map(|(text, _)| super::text_width(text))
-                .sum();
-            ultty_protocol::Dimension::Cells(cells as f32)
+            ultty_protocol::Dimension::Cells(columns as f32)
         };
         ultty_protocol::Constraints {
             display: ultty_protocol::Display::Flex,
             width,
             max_width: ultty_protocol::Dimension::Percent(100.0),
-            height: ultty_protocol::Dimension::Cells(1.0),
+            height: ultty_protocol::Dimension::Cells(rows as f32),
             flex_shrink: 1.0,
             ..Default::default()
         }
@@ -253,10 +265,9 @@ impl View for RichText {
         use ratatui::style::{Modifier, Style as RStyle};
         use ratatui::text::Span;
 
-        let spans: Vec<Span> = self
-            .shown_spans()
-            .iter()
-            .map(|(text, style)| {
+        let mut lines = vec![Line::default()];
+        for (text, style) in self.shown_spans().iter() {
+            let style = {
                 let mut rstyle = RStyle::default();
 
                 if let Some(fg) = &style.fg {
@@ -278,12 +289,18 @@ impl View for RichText {
                     rstyle = rstyle.add_modifier(Modifier::DIM);
                 }
 
-                Span::styled(text.clone(), rstyle)
-            })
-            .collect();
-
-        let line = Line::from(spans);
-        let paragraph = Paragraph::new(line);
+                rstyle
+            };
+            for (index, line) in text.split('\n').enumerate() {
+                if index > 0 {
+                    lines.push(Line::default());
+                }
+                if let Some(last) = lines.last_mut() {
+                    last.push_span(Span::styled(line.to_owned(), style));
+                }
+            }
+        }
+        let paragraph = Paragraph::new(lines);
         frame.render_widget(paragraph, area);
     }
 }

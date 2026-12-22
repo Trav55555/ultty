@@ -65,7 +65,6 @@ impl Renderer {
         self.bg_caches.truncate(panes.len().max(1));
         self.prepare_tab_bar(overlay.tab_bar);
 
-        let linear_bg = self.color_scheme.background.to_linear();
         {
             let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("clear_and_chrome_pass"),
@@ -74,12 +73,7 @@ impl Renderer {
                     resolve_target: None,
                     depth_slice: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: linear_bg.r as f64 * self.opacity as f64,
-                            g: linear_bg.g as f64 * self.opacity as f64,
-                            b: linear_bg.b as f64 * self.opacity as f64,
-                            a: self.opacity as f64,
-                        }),
+                        load: wgpu::LoadOp::Clear(self.clear_color(self.color_scheme.background)),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -285,64 +279,10 @@ impl Renderer {
                     }
                 }
                 if info.is_focused {
-                    if let Some(search_bar) = overlay.search_bar {
-                        let (matches, current_match) = search_bar.matches();
-                        if search_bar.is_open() && !matches.is_empty() {
-                            let dims = terminal.grid().dimensions();
-                            let mut hl_v = Vec::new();
-                            let mut hl_i = Vec::new();
-                            self.emit_search_matches(
-                                &mut hl_v,
-                                &mut hl_i,
-                                matches,
-                                current_match,
-                                terminal.buffer().top_row(),
-                                dims.rows as usize,
-                                dims.cols,
-                                true,
-                            );
-                            if !hl_v.is_empty() {
-                                let vb = self.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("pane_search_hl_vb"),
-                                        contents: bytemuck::cast_slice(&hl_v),
-                                        usage: wgpu::BufferUsages::VERTEX,
-                                    },
-                                );
-                                let ib = self.device.create_buffer_init(
-                                    &wgpu::util::BufferInitDescriptor {
-                                        label: Some("pane_search_hl_ib"),
-                                        contents: bytemuck::cast_slice(&hl_i),
-                                        usage: wgpu::BufferUsages::INDEX,
-                                    },
-                                );
-                                let mut rp =
-                                    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                        label: Some("pane_search_hl_pass"),
-                                        color_attachments: &[Some(
-                                            wgpu::RenderPassColorAttachment {
-                                                view,
-                                                resolve_target: None,
-                                                depth_slice: None,
-                                                ops: wgpu::Operations {
-                                                    load: wgpu::LoadOp::Load,
-                                                    store: wgpu::StoreOp::Store,
-                                                },
-                                            },
-                                        )],
-                                        depth_stencil_attachment: None,
-                                        timestamp_writes: None,
-                                        occlusion_query_set: None,
-                                        multiview_mask: None,
-                                    });
-                                rp.set_pipeline(self.bg_pipeline.pipeline());
-                                rp.set_bind_group(0, &self.uniform_bind_group, &[]);
-                                rp.set_vertex_buffer(0, vb.slice(..));
-                                rp.set_index_buffer(ib.slice(..), wgpu::IndexFormat::Uint32);
-                                rp.draw_indexed(0..hl_i.len() as u32, 0, 0..1);
-                            }
-                        }
-                    }
+                    let origin = (self.pane_offset_x, self.pane_offset_y);
+                    let (vertices, indices) =
+                        self.build_grid_overlay_vertices(terminal, overlay, origin);
+                    self.draw_overlay_vertices(encoder, view, &vertices, &indices);
                 }
                 if let Some(scissor) = scissor_for(pane_bounds(info), surface) {
                     self.render_images(
@@ -448,6 +388,9 @@ impl Renderer {
             let base = all_border_v.len() as u32;
             all_border_v.extend(bv);
             all_border_i.extend(bi.into_iter().map(|idx| idx + base));
+        }
+        if overlay.bell_active {
+            self.emit_bell_border(&mut all_border_v, &mut all_border_i);
         }
         if !all_border_v.is_empty() {
             self.pane_border_buffers.upload(
@@ -603,57 +546,6 @@ impl Renderer {
         }
     }
 
-    /// Emit a quad with pane offset.
-    pub(super) fn emit_quad_with_offset(
-        &self,
-        vertices: &mut Vec<Vertex>,
-        indices: &mut Vec<u32>,
-        start_col: u16,
-        end_col: u16,
-        row: u16,
-        color: Rgba,
-    ) {
-        let x0 = (start_col as f32 * self.cell_width + self.pane_offset_x).round();
-        let x1 = (end_col as f32 * self.cell_width + self.pane_offset_x).round();
-        let y0 = (row as f32 * self.cell_height + self.pane_offset_y).round();
-        let y1 = (y0 + self.cell_height).round();
-
-        let base_idx = vertices.len() as u32;
-        let color_arr = color.to_array();
-
-        vertices.push(Vertex {
-            position: [x0, y0],
-            tex_coord: [0.0, 0.0],
-            color: color_arr,
-            is_color: 0,
-        });
-        vertices.push(Vertex {
-            position: [x1, y0],
-            tex_coord: [1.0, 0.0],
-            color: color_arr,
-            is_color: 0,
-        });
-        vertices.push(Vertex {
-            position: [x1, y1],
-            tex_coord: [1.0, 1.0],
-            color: color_arr,
-            is_color: 0,
-        });
-        vertices.push(Vertex {
-            position: [x0, y1],
-            tex_coord: [0.0, 1.0],
-            color: color_arr,
-            is_color: 0,
-        });
-
-        indices.push(base_idx);
-        indices.push(base_idx + 1);
-        indices.push(base_idx + 2);
-        indices.push(base_idx);
-        indices.push(base_idx + 2);
-        indices.push(base_idx + 3);
-    }
-
     /// Build pane border vertices.
     #[allow(dead_code)]
     pub(super) fn build_pane_border_vertices(
@@ -766,6 +658,66 @@ mod image_tests {
         let channels = info.color_type.samples();
         let at = (y as usize * info.width as usize + x as usize) * channels;
         [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+    }
+
+    #[test]
+    fn the_focused_pane_shows_copy_mode_urls_and_the_bell() {
+        use ultty_protocol::{Key, Modifiers};
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let terminal = Terminal::new(Dimensions::new(10, 4));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("panes.png");
+        let mut frame = |overlay: &OverlayState| {
+            let panes = [(0.0, false), (200.0, true)].map(|(x, focused)| PaneDraw {
+                selection: Vec::new(),
+                terminal: &terminal,
+                info: PaneInfo::new(x, 0.0, 190.0, 200.0, focused),
+                sessions: Vec::new(),
+            });
+            renderer
+                .capture_panes_screenshot(&panes, overlay, &path)
+                .expect("screenshot");
+            std::fs::read(&path).expect("png")
+        };
+        let plain = frame(&OverlayState::default());
+
+        let mut copy_mode = crate::vim::CopyMode::new();
+        copy_mode.enter(4, 4, 10);
+        for key in ['g', 'g', 'v', 'l', 'l', 'l'] {
+            copy_mode.handle_key(&Key::Char(key), Modifiers::NONE);
+        }
+        let copying = frame(&OverlayState {
+            copy_mode: Some(&copy_mode),
+            ..Default::default()
+        });
+        let urls = [crate::url::DetectedUrl {
+            url: "http://a".into(),
+            start_col: 0,
+            end_col: 8,
+            row: 1,
+        }];
+        let linked = frame(&OverlayState {
+            urls: &urls,
+            ctrl_held: true,
+            ..Default::default()
+        });
+        let ringing = frame(&OverlayState {
+            bell_active: true,
+            ..Default::default()
+        });
+
+        let (cell_w, cell_h) = renderer.cell_dimensions();
+        let top = renderer.tab_bar_height();
+        let selected = ((1.5 * cell_w) as u32, (top + 0.5 * cell_h) as u32);
+        let underline = ((1.5 * cell_w) as u32, (top + 2.0 * cell_h - 1.0) as u32);
+        for (shown, (x, y)) in [(&copying, selected), (&linked, underline)] {
+            assert_ne!(pixel(shown, 200 + x, y), pixel(&plain, 200 + x, y));
+            assert_eq!(pixel(shown, x, y), pixel(&plain, x, y), "the other pane");
+        }
+        assert_ne!(pixel(&ringing, 300, 1), pixel(&plain, 300, 1));
     }
 
     #[test]

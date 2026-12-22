@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crate::event_loop::TerminalEvent;
+use crate::grid::Terminal;
 use crate::terminal_manager::TerminalId;
 use regex::Regex;
 
@@ -77,12 +78,12 @@ impl PendingControlWait {
     }
 
     /// Whether a text wait needs to rescan for `generation`.
-    pub fn should_scan_text(&self, generation: u64) -> bool {
+    fn should_scan_text(&self, generation: u64) -> bool {
         self.last_text_generation != Some(generation)
     }
 
     /// First buffer row index to scan given the current buffer's history and shape.
-    pub fn text_scan_start(
+    fn text_scan_start(
         &self,
         screen_top_line: usize,
         history_len: usize,
@@ -99,7 +100,7 @@ impl PendingControlWait {
     }
 
     /// Record that `generation` and immutable history up to `screen_top_line` were scanned.
-    pub fn record_text_scan(
+    fn record_text_scan(
         &mut self,
         generation: u64,
         screen_top_line: usize,
@@ -109,6 +110,30 @@ impl PendingControlWait {
         self.last_text_generation = Some(generation);
         self.scanned_history_end = screen_top_line;
         self.scanned_shape = Some((cols, rewrite_count));
+    }
+
+    /// Look for this text wait's match in `terminal`, whose content is at
+    /// `generation`, and return its row and column. Unchanged content, and
+    /// history an earlier call searched, are not searched again. `None` for a
+    /// wait on something else.
+    pub fn scan_text(&mut self, generation: u64, terminal: &Terminal) -> Option<(usize, usize)> {
+        let matcher = self.matcher()?;
+        if !self.should_scan_text(generation) {
+            return None;
+        }
+        let buffer = terminal.buffer();
+        let top = buffer.screen_top_line();
+        let cols = terminal.dimensions().cols;
+        let rewrites = buffer.rewrite_count();
+        let start = self.text_scan_start(top, buffer.history_len(), cols, rewrites);
+        let found = (start..buffer.total_lines()).find_map(|line| {
+            let col = matcher.find_in(&buffer.row_at(line)?.text_trimmed())?;
+            Some((line, col))
+        });
+        if found.is_none() {
+            self.record_text_scan(generation, top, cols, rewrites);
+        }
+        found
     }
 
     /// Control connection waiting for this result.
@@ -370,6 +395,30 @@ mod tests {
         assert_eq!(w.text_scan_start(120, 100, 80, 0), 80);
         assert_eq!(w.text_scan_start(120, 120, 100, 0), 0);
         assert_eq!(w.text_scan_start(120, 120, 80, 1), 0);
+    }
+
+    #[test]
+    fn a_text_wait_searches_only_new_content_and_finds_what_arrives() {
+        use crate::grid::{Dimensions, TerminalHandler};
+        let now = Instant::now();
+        let mut terminal = Terminal::new(Dimensions::new(20, 4));
+        let mut parser = crate::protocol::ansi::AnsiParser::new();
+        let mut feed = |terminal: &mut Terminal, bytes: &[u8]| {
+            let mut handler = TerminalHandler::new(terminal);
+            parser.feed(bytes, |action| handler.handle(action));
+        };
+        let matcher = WaitMatcher::new("done", false).unwrap();
+        let mut w = wait(Condition::Text(matcher), now);
+
+        feed(&mut terminal, &b"line\r\n".repeat(50));
+        assert_eq!(w.scan_text(1, &terminal), None);
+        assert_eq!(w.scanned_history_end, terminal.buffer().screen_top_line());
+
+        feed(&mut terminal, b"all DONE\r\n");
+        assert_eq!(w.scan_text(1, &terminal), None, "same generation");
+        feed(&mut terminal, &b"line\r\n".repeat(20));
+        assert_eq!(w.scan_text(2, &terminal), Some((50, 4)));
+        assert_eq!(wait(Condition::Bell, now).scan_text(2, &terminal), None);
     }
 
     #[test]
