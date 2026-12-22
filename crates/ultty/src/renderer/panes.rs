@@ -167,8 +167,7 @@ impl Renderer {
                 }
             }
 
-            let cursor = terminal.buffer().grid().cursor();
-            let show_cursor = cursor.visible && (!cursor.blinking || cursor_blink_visible);
+            let show_cursor = super::cursor_shown(terminal, cursor_blink_visible);
             self.prepare_bg_slot(
                 pane_idx,
                 "pane_bg_buffers",
@@ -767,6 +766,42 @@ mod image_tests {
         let channels = info.color_type.samples();
         let at = (y as usize * info.width as usize + x as usize) * channels;
         [buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]
+    }
+
+    #[test]
+    fn a_scrolled_back_pane_shows_no_cursor() {
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("panes.png");
+        let mut frame = |cursor: &[u8], scrolled_back: usize| {
+            let mut terminal = Terminal::new(Dimensions::new(10, 4));
+            let mut parser = AnsiParser::new();
+            let mut handler = TerminalHandler::new(&mut terminal);
+            for bytes in [b"one\r\n".repeat(10).as_slice(), cursor] {
+                parser.feed(bytes, |action| handler.handle(action));
+            }
+            terminal.buffer_mut().scroll_up(scrolled_back);
+            let pane = PaneDraw {
+                selection: Vec::new(),
+                terminal: &terminal,
+                info: PaneInfo::new(0.0, 0.0, 400.0, 200.0, true),
+                sessions: Vec::new(),
+            };
+            let overlay = OverlayState {
+                cursor_blink_visible: true,
+                ..Default::default()
+            };
+            renderer
+                .capture_panes_screenshot(&[pane], &overlay, &path)
+                .expect("screenshot");
+            std::fs::read(&path).expect("png")
+        };
+        let (shown, hidden) = (b"\x1b[?25h", b"\x1b[?25l");
+        assert!(frame(shown, 0) != frame(hidden, 0), "at the bottom");
+        assert!(frame(shown, 3) == frame(hidden, 3), "scrolled back");
     }
 
     #[test]

@@ -848,3 +848,117 @@ mod tests {
         assert_eq!(decoded, &[0, 0, 255, 255, 0, 255, 0, 128]);
     }
 }
+
+#[cfg(test)]
+mod window_frame_tests {
+    use std::os::unix::net::UnixStream;
+
+    use ultty_protocol::{
+        AppMessage, Constraints, Content, Dimension, FrameId, RegionId, Style, TextContent,
+        CLIENT_DEFAULT_CAPABILITIES, PROTOCOL_VERSION,
+    };
+
+    use crate::grid::{Dimensions, Terminal};
+    use crate::protocol::NativeSession;
+    use crate::renderer::{ColorScheme, OverlayState, Renderer, Rgba};
+    use crate::scene::view::NativeRenderSource;
+    use crate::tabs::TabBarState;
+    use crate::terminal_manager::{Tab, TabId, TerminalId};
+
+    /// An idle app showing "native" in the theme's own colours.
+    fn idle_session() -> NativeSession {
+        let (socket, _peer) = UnixStream::pair().unwrap();
+        let mut session = NativeSession::new(socket, 93, TabId::new(0)).unwrap();
+        session.set_viewport(20.0, 4.0);
+        for message in [
+            AppMessage::ClientHello {
+                version: PROTOCOL_VERSION,
+                requested_capabilities: CLIENT_DEFAULT_CAPABILITIES,
+            },
+            AppMessage::BeginFrame {
+                frame_id: FrameId(1),
+            },
+            AppMessage::CreateRegion {
+                id: RegionId::new(1),
+                parent: RegionId::ROOT,
+                insert_index: -1,
+                constraints: Constraints {
+                    width: Dimension::Cells(20.0),
+                    height: Dimension::Cells(1.0),
+                    ..Default::default()
+                },
+                style: Style::default(),
+            },
+            AppMessage::SetContent {
+                id: RegionId::new(1),
+                content: Content::Text(TextContent::new("native")),
+            },
+            AppMessage::EndFrame {
+                frame_id: FrameId(1),
+            },
+        ] {
+            session.handle_message(message).unwrap();
+        }
+        session.clear_render_dirty();
+        session.clear_scroll_dirty();
+        session
+    }
+
+    /// The frame a window draws for an unsplit tab running `session`.
+    fn window_frame(
+        renderer: &mut Renderer,
+        tab_bar: Option<&TabBarState>,
+        session: &NativeSession,
+    ) -> Vec<u8> {
+        let terminal = Terminal::new(Dimensions::new(20, 4));
+        let overlay = OverlayState {
+            tab_bar,
+            ..Default::default()
+        };
+        let (texture, view) = renderer.create_screenshot_texture();
+        let sessions = std::iter::once(session as &dyn NativeRenderSource);
+        renderer.render_with_native_sessions(&view, &terminal, &overlay, sessions, None, 0);
+        let encoder = renderer.device.create_command_encoder(&Default::default());
+        renderer.read_back_png(encoder, &texture).unwrap()
+    }
+
+    #[test]
+    fn a_tab_running_a_native_app_has_its_titles_drawn() {
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let tabs = [0, 1].map(|id| Tab::new(TabId::new(id), TerminalId::new(id)));
+        let mut titled = TabBarState::new();
+        titled.update(&tabs, TabId::new(0), 400.0);
+        for tab in &mut titled.tabs {
+            tab.title = "MMMM".into();
+        }
+        let mut untitled = titled.clone();
+        for tab in &mut untitled.tabs {
+            tab.title.clear();
+        }
+        let session = idle_session();
+        let with = window_frame(&mut renderer, Some(&titled), &session);
+        let without = window_frame(&mut renderer, Some(&untitled), &session);
+        assert!(with != without, "the titles are drawn");
+    }
+
+    #[test]
+    fn an_idle_native_app_takes_the_colours_of_a_new_theme() {
+        let Ok(mut renderer) = pollster::block_on(Renderer::new_headless(400, 200)) else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let session = idle_session();
+        let before = window_frame(&mut renderer, None, &session);
+        let mut scheme = ColorScheme::default();
+        scheme.foreground = Rgba::new(1.0, 0.0, 0.0, 1.0);
+        renderer.set_color_scheme(scheme);
+        let after = window_frame(&mut renderer, None, &session);
+        renderer.clear_cached_native_buffers();
+        let rebuilt = window_frame(&mut renderer, None, &session);
+        assert!(after != before, "the text changed colour");
+        assert!(after == rebuilt, "nothing is left of the old theme");
+    }
+}
