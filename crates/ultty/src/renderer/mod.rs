@@ -479,6 +479,13 @@ enum FontSource<'a> {
     Config(&'a FontConfig),
 }
 
+/// Whether the cursor is drawn: visible, not in the hidden phase of its
+/// blink, and on screen. Scrolled back, its row shows unrelated history.
+fn cursor_shown(terminal: &Terminal, blink_visible: bool) -> bool {
+    let cursor = terminal.buffer().grid().cursor();
+    cursor.visible && (!cursor.blinking || blink_visible) && !terminal.buffer().is_scrolled()
+}
+
 impl Renderer {
     /// Create a new renderer with configuration. `paced_by_frame_callbacks`
     /// is whether the window system paces frames (see [`present_mode`]).
@@ -1116,10 +1123,7 @@ impl Renderer {
         self.text_renderer.begin_frame();
         self.bg_caches.truncate(1);
 
-        let cursor = terminal.buffer().grid().cursor();
-        let show_cursor = cursor.visible
-            && (!cursor.blinking || overlay.cursor_blink_visible)
-            && !terminal.buffer().is_scrolled();
+        let show_cursor = cursor_shown(terminal, overlay.cursor_blink_visible);
         self.prepare_bg_slot(
             0,
             "bg_buffers",
@@ -1308,9 +1312,13 @@ impl Renderer {
             .retain(|id, _| live_regions.contains(id));
     }
 
-    /// Set the color scheme.
+    /// Set the color scheme. Native scenes drawn in the old one are drawn
+    /// again, though nothing in them changed.
     pub fn set_color_scheme(&mut self, scheme: ColorScheme) {
-        self.color_scheme = scheme;
+        if self.color_scheme != scheme {
+            self.color_scheme = scheme;
+            self.clear_cached_native_buffers();
+        }
     }
 
     /// Set window opacity (0.0-1.0).
@@ -1390,10 +1398,7 @@ impl Renderer {
                 label: Some("render_encoder"),
             });
 
-        let cursor = terminal.buffer().grid().cursor();
-        let show_cursor = cursor.visible
-            && (!cursor.blinking || overlay.cursor_blink_visible)
-            && !terminal.buffer().is_scrolled();
+        let show_cursor = cursor_shown(terminal, overlay.cursor_blink_visible);
         self.prepare_bg_slot(
             0,
             "bg_buffers",
@@ -1450,14 +1455,7 @@ impl Renderer {
             render_pass.set_pipeline(self.bg_pipeline.pipeline());
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             self.bg_caches[0].buffers().draw(&mut render_pass);
-            self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
-
-            if !self.tab_bar_cache.title_buffers().is_empty() {
-                render_pass.set_pipeline(self.text_renderer.pipeline());
-                render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
-                self.tab_bar_cache.title_buffers().draw(&mut render_pass);
-            }
+            self.draw_tab_bar(&mut render_pass);
             if let Some((slot, quads)) = text_draw {
                 self.text_renderer.draw_prepared(
                     &mut render_pass,
@@ -1524,17 +1522,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
 
-                if !self.tab_bar_cache.bg_buffers().is_empty() {
-                    render_pass.set_pipeline(self.bg_pipeline.pipeline());
-                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
-                }
-                if !self.tab_bar_cache.title_buffers().is_empty() {
-                    render_pass.set_pipeline(self.text_renderer.pipeline());
-                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
-                    self.tab_bar_cache.title_buffers().draw(&mut render_pass);
-                }
+                self.draw_tab_bar(&mut render_pass);
                 if let Some((slot, quads)) = text_draw {
                     self.text_renderer.draw_prepared(
                         &mut render_pass,
@@ -1698,6 +1686,22 @@ impl Renderer {
         self.queue.submit(std::iter::once(encoder.finish()));
     }
 
+    /// Draw the prepared tab bar, if there is one: its backgrounds, then its
+    /// titles.
+    fn draw_tab_bar<'a>(&'a self, render_pass: &mut wgpu::RenderPass<'a>) {
+        if !self.tab_bar_cache.bg_buffers().is_empty() {
+            render_pass.set_pipeline(self.bg_pipeline.pipeline());
+            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            self.tab_bar_cache.bg_buffers().draw(render_pass);
+        }
+        if !self.tab_bar_cache.title_buffers().is_empty() {
+            render_pass.set_pipeline(self.text_renderer.pipeline());
+            render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
+            render_pass.set_bind_group(1, self.text_renderer.atlas_bind_group(), &[]);
+            self.tab_bar_cache.title_buffers().draw(render_pass);
+        }
+    }
+
     /// Draw the terminal and the visible native sessions into `view`,
     /// without presenting the frame.
     pub fn render_with_native_sessions<'a>(
@@ -1724,10 +1728,7 @@ impl Renderer {
         let sessions: Vec<_> = sessions.collect();
         let full_scene = sessions.iter().any(|session| session.is_full_scene());
 
-        let cursor = terminal.buffer().grid().cursor();
-        let show_cursor = cursor.visible
-            && (!cursor.blinking || overlay.cursor_blink_visible)
-            && !terminal.buffer().is_scrolled();
+        let show_cursor = cursor_shown(terminal, overlay.cursor_blink_visible);
         self.prepare_bg_slot(
             0,
             "bg_buffers",
@@ -1787,7 +1788,7 @@ impl Renderer {
             render_pass.set_pipeline(self.bg_pipeline.pipeline());
             render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
             self.bg_caches[0].buffers().draw(&mut render_pass);
-            self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
+            self.draw_tab_bar(&mut render_pass);
             if let Some((slot, quads)) = text_draw {
                 self.text_renderer.draw_prepared(
                     &mut render_pass,
@@ -1847,11 +1848,7 @@ impl Renderer {
                     multiview_mask: None,
                 });
 
-                if !self.tab_bar_cache.bg_buffers().is_empty() {
-                    render_pass.set_pipeline(self.bg_pipeline.pipeline());
-                    render_pass.set_bind_group(0, &self.uniform_bind_group, &[]);
-                    self.tab_bar_cache.bg_buffers().draw(&mut render_pass);
-                }
+                self.draw_tab_bar(&mut render_pass);
                 if let Some((slot, quads)) = text_draw {
                     self.text_renderer.draw_prepared(
                         &mut render_pass,
@@ -2278,14 +2275,7 @@ impl Renderer {
 
         // Draw cursor
         let cursor = terminal.buffer().grid().cursor();
-        // Only draw if visible, (not blinking or blink phase is visible) and
-        // the viewport is not scrolled back: the cursor's row is not on screen
-        // then and drawing it would mark an unrelated history row.
-        let should_show_cursor = cursor.visible
-            && (!cursor.blinking || overlay.cursor_blink_visible)
-            && !terminal.buffer().is_scrolled();
-
-        if should_show_cursor {
+        if cursor_shown(terminal, overlay.cursor_blink_visible) {
             let cursor_color = scheme.cursor;
             let col = cursor.position.col;
             let row = cursor.position.row;

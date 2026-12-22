@@ -80,7 +80,7 @@ impl View for Badge {
     }
 
     fn constraints(&self) -> Constraints {
-        let width = self.text.chars().count() + 2; // +2 for padding spaces
+        let width = super::text_width(&self.text) + 2; // +2 for padding spaces
         Constraints {
             display: ultty_protocol::Display::Flex,
             width: Dimension::Cells(width as f32),

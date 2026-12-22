@@ -224,12 +224,12 @@ impl View for RichText {
         let width = if self.fill_width {
             ultty_protocol::Dimension::Percent(100.0)
         } else {
-            let total_chars: usize = self
+            let cells: usize = self
                 .shown_spans()
                 .iter()
-                .map(|(t, _)| t.chars().count())
+                .map(|(text, _)| super::text_width(text))
                 .sum();
-            ultty_protocol::Dimension::Cells(total_chars as f32)
+            ultty_protocol::Dimension::Cells(cells as f32)
         };
         ultty_protocol::Constraints {
             display: ultty_protocol::Display::Flex,

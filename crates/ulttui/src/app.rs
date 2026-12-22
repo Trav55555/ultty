@@ -62,6 +62,14 @@ impl View for OverlayView<'_> {
         self.base.native_key()
     }
 
+    fn native_metadata(&self) -> Vec<(String, String)> {
+        self.base.native_metadata()
+    }
+
+    fn scroll_offset(&self) -> Option<(f32, f32)> {
+        self.base.scroll_offset()
+    }
+
     fn children_count(&self) -> usize {
         self.base.children_count() + usize::from(self.overlay.is_some())
     }
@@ -2493,6 +2501,23 @@ mod async_tests {
         assert_eq!(typed, "join/");
         assert_eq!(keys.last(), Some(&(Key::Down, Some("search".to_string()))));
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn toasts_keep_the_roots_offset_and_metadata() {
+        struct Scrolled;
+        impl View for Scrolled {
+            fn scroll_offset(&self) -> Option<(f32, f32)> {
+                Some((0.0, 7.0))
+            }
+
+            fn native_metadata(&self) -> Vec<(String, String)> {
+                vec![("source".into(), "log".into())]
+            }
+        }
+        let composed = OverlayView::new(&Scrolled, None);
+        assert_eq!(composed.scroll_offset(), Scrolled.scroll_offset());
+        assert_eq!(composed.native_metadata(), Scrolled.native_metadata());
     }
 
     /// An app root with an id: "app" on its second row.

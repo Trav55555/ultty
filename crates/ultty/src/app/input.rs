@@ -1088,52 +1088,39 @@ impl WindowCtx<'_> {
             return;
         }
 
-        {
-            let adjusted_y = self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64;
-            let delta_y = match delta {
-                MouseScrollDelta::LineDelta(_, y) => y,
-                MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
-            };
-            self.forward_mouse_to_native_sessions(
-                ultty_protocol::InputType::MouseScroll {
-                    delta_x: 0.0,
-                    delta_y,
-                },
-                self.win.mouse_pos.x,
-                adjusted_y.max(0.0),
-            );
-        }
+        let adjusted_y = self.win.mouse_pos.y - self.win.tab_bar.content_top() as f64;
+        let delta_y = match delta {
+            MouseScrollDelta::LineDelta(_, y) => y,
+            MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+        };
+        let taken = self.forward_mouse_to_native_sessions(
+            ultty_protocol::InputType::MouseScroll {
+                delta_x: 0.0,
+                delta_y,
+            },
+            self.win.mouse_pos.x,
+            adjusted_y.max(0.0),
+        );
 
-        let in_alternate = self.terminal().is_some_and(|t| t.is_alternate_screen());
-        let alternate_scroll = self.terminal().is_some_and(|t| t.modes().alternate_scroll);
-
-        if in_alternate && alternate_scroll {
-            let app_cursor = self
-                .terminal()
-                .is_some_and(|t| t.modes().application_cursor_keys);
-            let count = lines.unsigned_abs() as usize;
-            let arrow: &[u8] = if lines > 0 {
-                if app_cursor {
-                    b"\x1bOA"
-                } else {
-                    b"\x1b[A"
+        let action = self.terminal().map(|t| {
+            let modes = t.modes();
+            wheel_action(
+                taken,
+                t.is_alternate_screen(),
+                modes.alternate_scroll,
+                modes.application_cursor_keys,
+                lines > 0,
+            )
+        });
+        match action {
+            Some(WheelAction::Arrows(arrow)) => {
+                for _ in 0..lines.unsigned_abs() {
+                    let _ = self.send_input(arrow);
                 }
-            } else if app_cursor {
-                b"\x1bOB"
-            } else {
-                b"\x1b[B"
-            };
-            for _ in 0..count {
-                let _ = self.send_input(arrow);
             }
-            return;
+            Some(WheelAction::Scrollback) => self.scroll_scrollback(lines),
+            Some(WheelAction::Nothing) | None => {}
         }
-
-        if in_alternate {
-            return;
-        }
-
-        self.scroll_scrollback(lines);
     }
 
     fn scroll_scrollback(&mut self, lines: i32) {
@@ -1612,40 +1599,7 @@ impl WindowCtx<'_> {
     }
 
     fn convert_key_event(&self, event: &InputKeyEvent) -> Option<(ProtocolKey, ProtocolModifiers)> {
-        let protocol_key = match &event.logical_key {
-            Key::Named(named) => match named {
-                NamedKey::Escape => Some(ProtocolKey::Escape),
-                NamedKey::Enter => Some(ProtocolKey::Enter),
-                NamedKey::Tab => Some(ProtocolKey::Tab),
-                NamedKey::Backspace => Some(ProtocolKey::Backspace),
-                NamedKey::Delete => Some(ProtocolKey::Delete),
-                NamedKey::Insert => Some(ProtocolKey::Insert),
-                NamedKey::Home => Some(ProtocolKey::Home),
-                NamedKey::End => Some(ProtocolKey::End),
-                NamedKey::PageUp => Some(ProtocolKey::PageUp),
-                NamedKey::PageDown => Some(ProtocolKey::PageDown),
-                NamedKey::ArrowUp => Some(ProtocolKey::Up),
-                NamedKey::ArrowDown => Some(ProtocolKey::Down),
-                NamedKey::ArrowLeft => Some(ProtocolKey::Left),
-                NamedKey::ArrowRight => Some(ProtocolKey::Right),
-                NamedKey::Space => Some(ProtocolKey::Char(' ')),
-                NamedKey::F1 => Some(ProtocolKey::Function(1)),
-                NamedKey::F2 => Some(ProtocolKey::Function(2)),
-                NamedKey::F3 => Some(ProtocolKey::Function(3)),
-                NamedKey::F4 => Some(ProtocolKey::Function(4)),
-                NamedKey::F5 => Some(ProtocolKey::Function(5)),
-                NamedKey::F6 => Some(ProtocolKey::Function(6)),
-                NamedKey::F7 => Some(ProtocolKey::Function(7)),
-                NamedKey::F8 => Some(ProtocolKey::Function(8)),
-                NamedKey::F9 => Some(ProtocolKey::Function(9)),
-                NamedKey::F10 => Some(ProtocolKey::Function(10)),
-                NamedKey::F11 => Some(ProtocolKey::Function(11)),
-                NamedKey::F12 => Some(ProtocolKey::Function(12)),
-                _ => None,
-            },
-            Key::Character(c) => c.chars().next().map(ProtocolKey::Char),
-            _ => None,
-        }?;
+        let protocol_key = keys::protocol_key(&event.logical_key)?;
 
         let mut modifiers = ProtocolModifiers::NONE;
         if self.win.modifiers.shift_key() {
@@ -1765,7 +1719,8 @@ impl WindowCtx<'_> {
         if !self.win.copy_mode.is_active() {
             return;
         }
-        let protocol_key = self.winit_key_to_protocol(&event.logical_key);
+        let protocol_key =
+            keys::protocol_key(&event.logical_key).unwrap_or(ProtocolKey::Char('\0'));
         let protocol_mods = self.winit_mods_to_protocol();
 
         let (cursor_row, _) = self.win.copy_mode.cursor_position();
@@ -1822,48 +1777,6 @@ impl WindowCtx<'_> {
         }
     }
 
-    fn winit_key_to_protocol(&self, key: &Key) -> ProtocolKey {
-        match key {
-            Key::Named(named) => match named {
-                NamedKey::Escape => ProtocolKey::Escape,
-                NamedKey::Enter => ProtocolKey::Enter,
-                NamedKey::Tab => ProtocolKey::Tab,
-                NamedKey::Backspace => ProtocolKey::Backspace,
-                NamedKey::Delete => ProtocolKey::Delete,
-                NamedKey::Insert => ProtocolKey::Insert,
-                NamedKey::Home => ProtocolKey::Home,
-                NamedKey::End => ProtocolKey::End,
-                NamedKey::PageUp => ProtocolKey::PageUp,
-                NamedKey::PageDown => ProtocolKey::PageDown,
-                NamedKey::ArrowUp => ProtocolKey::Up,
-                NamedKey::ArrowDown => ProtocolKey::Down,
-                NamedKey::ArrowLeft => ProtocolKey::Left,
-                NamedKey::ArrowRight => ProtocolKey::Right,
-                NamedKey::F1 => ProtocolKey::Function(1),
-                NamedKey::F2 => ProtocolKey::Function(2),
-                NamedKey::F3 => ProtocolKey::Function(3),
-                NamedKey::F4 => ProtocolKey::Function(4),
-                NamedKey::F5 => ProtocolKey::Function(5),
-                NamedKey::F6 => ProtocolKey::Function(6),
-                NamedKey::F7 => ProtocolKey::Function(7),
-                NamedKey::F8 => ProtocolKey::Function(8),
-                NamedKey::F9 => ProtocolKey::Function(9),
-                NamedKey::F10 => ProtocolKey::Function(10),
-                NamedKey::F11 => ProtocolKey::Function(11),
-                NamedKey::F12 => ProtocolKey::Function(12),
-                _ => ProtocolKey::Char('\0'),
-            },
-            Key::Character(c) => {
-                if let Some(ch) = c.chars().next() {
-                    ProtocolKey::Char(ch)
-                } else {
-                    ProtocolKey::Char('\0')
-                }
-            }
-            _ => ProtocolKey::Char('\0'),
-        }
-    }
-
     fn winit_mods_to_protocol(&self) -> ProtocolModifiers {
         let mut mods = ProtocolModifiers::NONE;
         if self.win.modifiers.control_key() {
@@ -1902,6 +1815,41 @@ impl WindowCtx<'_> {
             ),
         }
     }
+}
+
+/// What a wheel turn does in the focused terminal.
+#[derive(Debug, PartialEq, Eq)]
+enum WheelAction {
+    Nothing,
+    /// Send this arrow key once per line (xterm's alternate scroll).
+    Arrows(&'static [u8]),
+    Scrollback,
+}
+
+/// Choose what a wheel turn does. `taken` is set when a native app under the
+/// pointer got the event: it covers the grid, so nothing else moves.
+fn wheel_action(
+    taken: bool,
+    alternate_screen: bool,
+    alternate_scroll: bool,
+    application_cursor_keys: bool,
+    up: bool,
+) -> WheelAction {
+    if taken {
+        return WheelAction::Nothing;
+    }
+    if !alternate_screen {
+        return WheelAction::Scrollback;
+    }
+    if !alternate_scroll {
+        return WheelAction::Nothing;
+    }
+    WheelAction::Arrows(match (up, application_cursor_keys) {
+        (true, true) => b"\x1bOA",
+        (true, false) => b"\x1b[A",
+        (false, true) => b"\x1bOB",
+        (false, false) => b"\x1b[B",
+    })
 }
 
 /// Open `url` on this machine, as it is.
@@ -2012,6 +1960,32 @@ fn open_settings() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wheel_turn_a_native_app_took_moves_nothing_else() {
+        for alternate_screen in [false, true] {
+            assert_eq!(
+                wheel_action(true, alternate_screen, true, false, true),
+                WheelAction::Nothing
+            );
+        }
+        assert_eq!(
+            wheel_action(false, false, true, false, true),
+            WheelAction::Scrollback
+        );
+        assert_eq!(
+            wheel_action(false, true, true, false, true),
+            WheelAction::Arrows(b"\x1b[A")
+        );
+        assert_eq!(
+            wheel_action(false, true, true, true, false),
+            WheelAction::Arrows(b"\x1bOB")
+        );
+        assert_eq!(
+            wheel_action(false, true, false, false, true),
+            WheelAction::Nothing
+        );
+    }
     use std::time::Duration;
 
     #[test]

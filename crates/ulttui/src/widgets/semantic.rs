@@ -227,6 +227,10 @@ impl<V: View> View for Semantic<V> {
         self.child.native_key()
     }
 
+    fn native_metadata(&self) -> Vec<(String, String)> {
+        self.child.native_metadata()
+    }
+
     fn is_focusable(&self) -> bool {
         self.child.is_focusable()
     }

@@ -59,48 +59,50 @@ impl NativeSession {
         Ok(total)
     }
 
-    /// Try to decode a complete message from the session read buffer.
+    /// Decode the next complete message in the session read buffer.
     ///
-    /// Returns the message together with the number of wire bytes it occupied.
+    /// Returns the message together with the number of wire bytes it
+    /// occupied, or `None` when the buffer holds no complete message. Bytes
+    /// that are no message (a bad header, a payload that does not decode)
+    /// are skipped, so valid messages behind them are not held back until
+    /// more bytes arrive. Every skip shortens the buffer, which ends the loop.
     pub(super) fn try_decode_message(&mut self) -> io::Result<Option<(AppMessage, usize)>> {
-        if self.read_buf.len() < 8 {
-            return Ok(None);
-        }
-
-        let magic = u16::from_le_bytes([self.read_buf[0], self.read_buf[1]]);
-        if magic != u16::from_le_bytes(FRAME_MAGIC) {
-            self.resync_read_buffer(magic);
-            return Ok(None);
-        }
-
-        let payload_len = u32::from_le_bytes([
-            self.read_buf[4],
-            self.read_buf[5],
-            self.read_buf[6],
-            self.read_buf[7],
-        ]) as usize;
-
-        let total_len = 8 + payload_len;
-        if self.read_buf.len() < total_len {
-            return Ok(None);
-        }
-
-        let mut cursor = &self.read_buf[..total_len];
-        match AppMessage::decode(&mut cursor) {
-            Ok(msg) => {
-                self.read_buf.advance(total_len);
-                Ok(Some((msg, total_len)))
+        while self.read_buf.len() >= 8 {
+            let magic = u16::from_le_bytes([self.read_buf[0], self.read_buf[1]]);
+            if magic != u16::from_le_bytes(FRAME_MAGIC) {
+                self.resync_read_buffer(magic);
+                continue;
             }
-            Err(e) => {
-                warn!(
-                    "Session {} decode error (skipping {} byte message): {}",
-                    self.session_id, total_len, e
-                );
-                self.queue_protocol_error(NativeProtocolError::decode_failure(total_len, e));
-                self.read_buf.advance(total_len);
-                Ok(None)
+
+            let payload_len = u32::from_le_bytes([
+                self.read_buf[4],
+                self.read_buf[5],
+                self.read_buf[6],
+                self.read_buf[7],
+            ]) as usize;
+
+            let total_len = 8 + payload_len;
+            if self.read_buf.len() < total_len {
+                return Ok(None);
+            }
+
+            let mut cursor = &self.read_buf[..total_len];
+            match AppMessage::decode(&mut cursor) {
+                Ok(msg) => {
+                    self.read_buf.advance(total_len);
+                    return Ok(Some((msg, total_len)));
+                }
+                Err(e) => {
+                    warn!(
+                        "Session {} decode error (skipping {} byte message): {}",
+                        self.session_id, total_len, e
+                    );
+                    self.queue_protocol_error(NativeProtocolError::decode_failure(total_len, e));
+                    self.read_buf.advance(total_len);
+                }
             }
         }
+        Ok(None)
     }
 
     fn resync_read_buffer(&mut self, magic: u16) {

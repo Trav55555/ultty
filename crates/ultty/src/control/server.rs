@@ -316,6 +316,7 @@ impl ControlServer {
                 "workspace_save",
                 "program_status",
                 "regions",
+                "images",
                 "invoke_action",
                 "get_info",
                 "push_override",
@@ -2863,7 +2864,13 @@ mod tests {
             panic!("expected Description");
         };
         assert_eq!(schema_version, 2);
-        for op in ["list_windows", "new_window", "close_window", "move_tab"] {
+        for op in [
+            "list_windows",
+            "new_window",
+            "close_window",
+            "move_tab",
+            "images",
+        ] {
             assert!(
                 supported_operations.iter().any(|item| item == op),
                 "missing operation {op}"

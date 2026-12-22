@@ -602,9 +602,8 @@ impl NativeState {
             if let TerminalMessage::Resize(_) = &msg {
                 self.sync_scratch_size()?;
             }
-            if let Some(ev) = terminal_message_to_crossterm(&msg) {
-                self.pending_events.push_back(ev);
-            }
+            self.pending_events
+                .extend(terminal_message_to_crossterm(&msg));
         }
         Ok(())
     }

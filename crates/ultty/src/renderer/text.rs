@@ -244,14 +244,11 @@ fn extend_quad_indices(indices: &mut Vec<u32>, quads: usize) {
 
 /// Cell the block cursor is drawn over, if it is drawn this frame.
 ///
-/// Mirrors the visibility rule of the background pass, which paints the
-/// cursor block: visible, not in a hidden blink phase, and not scrolled back.
+/// Shares the visibility rule of the background pass, which paints the
+/// cursor block.
 fn block_cursor_cell(terminal: &Terminal, blink_visible: bool) -> Option<(u16, u16)> {
     let cursor = terminal.buffer().grid().cursor();
-    let shown = cursor.visible
-        && (!cursor.blinking || blink_visible)
-        && !terminal.buffer().is_scrolled()
-        && cursor.shape == CursorShape::Block;
+    let shown = super::cursor_shown(terminal, blink_visible) && cursor.shape == CursorShape::Block;
     shown.then_some((cursor.position.col, cursor.position.row))
 }
 

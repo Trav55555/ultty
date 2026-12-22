@@ -799,6 +799,18 @@ impl View for LuaView {
     fn scroll_offset(&self) -> Option<(f32, f32)> {
         self.inner.scroll_offset()
     }
+
+    fn semantics(&self) -> ultty_protocol::Semantics {
+        self.inner.semantics()
+    }
+
+    fn native_key(&self) -> Option<&str> {
+        self.id.as_deref().or_else(|| self.inner.native_key())
+    }
+
+    fn native_metadata(&self) -> Vec<(String, String)> {
+        self.inner.native_metadata()
+    }
 }
 
 /// Turn a node tree into ulttui widgets.
@@ -985,4 +997,20 @@ fn clock_frame() -> usize {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
     (millis / 80) as usize % Spinner::frame_count()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_built_node_keeps_its_widgets_semantics_and_its_id_as_key() {
+        let mut node = Node::text("");
+        node.kind = "progress";
+        node.props.insert("id", PropValue::Str("load".into()));
+        let view = build(&node);
+        assert_ne!(view.semantics(), ultty_protocol::Semantics::default());
+        assert_eq!(view.semantics(), ProgressBar::new(0.0).semantics());
+        assert_eq!(view.native_key(), Some("load"));
+    }
 }

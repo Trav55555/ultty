@@ -13,13 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ultty_protocol::control::{PaneState, PaneStatus, SplitDirection as WireSplitDirection};
-use ultty_protocol::{
-    Encode, InputEvent, InputType, Key as NativeKey, Modifiers, RegionId, TerminalMessage,
-};
+use ultty_protocol::{Encode, InputEvent, InputType, Modifiers, RegionId, TerminalMessage};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{UserAttentionType, Window, WindowId};
 
@@ -723,7 +721,7 @@ impl Viewer {
             .rev()
             .find(|native| native.is_full_scene())
         {
-            let Some(key) = native_key(&event.logical_key) else {
+            let Some(key) = keys::protocol_key(&event.logical_key) else {
                 return;
             };
             let event_type = if event.state == ElementState::Pressed {
@@ -1215,42 +1213,6 @@ fn native_modifiers(state: ModifiersState) -> Modifiers {
     }
     mods
 }
-fn native_key(key: &Key) -> Option<NativeKey> {
-    Some(match key {
-        Key::Character(text) => NativeKey::Char(text.chars().next()?),
-        Key::Named(key) => match key {
-            NamedKey::Escape => NativeKey::Escape,
-            NamedKey::Enter => NativeKey::Enter,
-            NamedKey::Tab => NativeKey::Tab,
-            NamedKey::Backspace => NativeKey::Backspace,
-            NamedKey::Delete => NativeKey::Delete,
-            NamedKey::Insert => NativeKey::Insert,
-            NamedKey::Home => NativeKey::Home,
-            NamedKey::End => NativeKey::End,
-            NamedKey::PageUp => NativeKey::PageUp,
-            NamedKey::PageDown => NativeKey::PageDown,
-            NamedKey::ArrowUp => NativeKey::Up,
-            NamedKey::ArrowDown => NativeKey::Down,
-            NamedKey::ArrowLeft => NativeKey::Left,
-            NamedKey::ArrowRight => NativeKey::Right,
-            NamedKey::F1 => NativeKey::Function(1),
-            NamedKey::F2 => NativeKey::Function(2),
-            NamedKey::F3 => NativeKey::Function(3),
-            NamedKey::F4 => NativeKey::Function(4),
-            NamedKey::F5 => NativeKey::Function(5),
-            NamedKey::F6 => NativeKey::Function(6),
-            NamedKey::F7 => NativeKey::Function(7),
-            NamedKey::F8 => NativeKey::Function(8),
-            NamedKey::F9 => NativeKey::Function(9),
-            NamedKey::F10 => NativeKey::Function(10),
-            NamedKey::F11 => NativeKey::Function(11),
-            NamedKey::F12 => NativeKey::Function(12),
-            _ => return None,
-        },
-        _ => return None,
-    })
-}
-
 fn terminal_button(button: Option<MouseButton>) -> TerminalMouseButton {
     match button {
         Some(MouseButton::Left) => TerminalMouseButton::Left,
