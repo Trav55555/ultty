@@ -10,7 +10,10 @@ use ultty_protocol::{
     CAP_REGION_METADATA, CAP_SEMANTICS, CAP_STREAM_LIFECYCLE, PROTOCOL_VERSION,
 };
 
-use super::content_limits::{text_bytes, trim_region_text, MAX_SESSION_TEXT_BYTES};
+use super::content_limits::{
+    image_bytes, is_full_for, metadata_bytes, semantics_bytes, text_bytes, trim_region_text,
+    MAX_SESSION_IMAGE_BYTES, MAX_SESSION_TEXT_BYTES,
+};
 use super::errors::NativeProtocolError;
 use super::{NativeSession, StyleAnimation};
 use crate::scene::region::Region;
@@ -112,7 +115,9 @@ impl NativeSession {
             }
 
             AppMessage::StreamStart { id, stream_id } => {
-                if self.has_capability(CAP_STREAM_LIFECYCLE) {
+                if is_full_for(&self.active_streams, id) {
+                    self.refuse_region_state("stream_start", id);
+                } else if self.has_capability(CAP_STREAM_LIFECYCLE) {
                     debug!("Stream {} started on region {:?}", stream_id, id);
                     self.active_streams.insert(id, stream_id);
                     if let Some(region) = self.scene.get_mut(id) {
@@ -199,6 +204,8 @@ impl NativeSession {
                         "subscribe: region {} is in a surface, which gets no key events",
                         id.0
                     )));
+                } else if is_full_for(&self.subscriptions, id) {
+                    self.refuse_region_state("subscribe", id);
                 } else {
                     self.subscriptions.insert(id, events);
                 }
@@ -211,6 +218,10 @@ impl NativeSession {
                         self.subscriptions.remove(&id);
                     }
                 }
+            }
+
+            AppMessage::Scroll { id, .. } if is_full_for(&self.scroll_offsets, id) => {
+                self.refuse_region_state("scroll", id);
             }
 
             AppMessage::Scroll { id, x, y, animate } => {
@@ -457,9 +468,22 @@ impl NativeSession {
 
     /// Handle SetContent.
     fn handle_set_content(&mut self, id: RegionId, content: Content) {
-        if self.scene.get(id).is_some() && !self.admit_text(text_bytes(&content)) {
-            self.refuse_text_over_limit(id);
-            return;
+        if self.scene.get(id).is_some() {
+            if !self.admit_text(text_bytes(&content)) {
+                self.refuse_text_over_limit(id);
+                return;
+            }
+            if !self.admit_image(image_bytes(&content)) {
+                warn!(
+                    "Session {} image for region {id:?} refused",
+                    self.session_id
+                );
+                self.queue_protocol_error(NativeProtocolError::bad_request(format!(
+                    "session images would exceed {MAX_SESSION_IMAGE_BYTES} bytes; region {} unchanged",
+                    id.0
+                )));
+                return;
+            }
         }
         if let Some(region) = self.scene.get_mut(id) {
             region.content = content;
@@ -540,13 +564,24 @@ impl NativeSession {
             self.session_id, id, MAX_SESSION_TEXT_BYTES
         );
         self.queue_protocol_error(NativeProtocolError::bad_request(format!(
-            "session text would exceed {MAX_SESSION_TEXT_BYTES} bytes; content of region {} unchanged",
+            "session text would exceed {MAX_SESSION_TEXT_BYTES} bytes; region {} unchanged",
+            id.0
+        )));
+    }
+
+    fn refuse_region_state(&mut self, request: &str, id: RegionId) {
+        self.queue_protocol_error(NativeProtocolError::bad_request(format!(
+            "{request}: region {} is one too many regions with such state",
             id.0
         )));
     }
 
     /// Handle SetRegionMetadata.
     fn handle_set_region_metadata(&mut self, id: RegionId, metadata: Vec<(String, String)>) {
+        if self.scene.get(id).is_some() && !self.admit_text(metadata_bytes(&metadata)) {
+            self.refuse_text_over_limit(id);
+            return;
+        }
         if let Some(region) = self.scene.get_mut(id) {
             region.metadata = metadata;
         } else {
@@ -558,6 +593,10 @@ impl NativeSession {
     /// Handle SetSemantics. Semantics do not change what is drawn, so the
     /// scene stays clean.
     fn handle_set_semantics(&mut self, id: RegionId, semantics: Semantics) {
+        if self.scene.get(id).is_some() && !self.admit_text(semantics_bytes(&semantics)) {
+            self.refuse_text_over_limit(id);
+            return;
+        }
         if let Some(region) = self.scene.get_mut(id) {
             region.set_semantics(semantics);
         } else {
