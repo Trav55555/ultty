@@ -12,6 +12,7 @@ use super::model::{PaneBases, SessionSnapshot};
 use super::transport::Server;
 use super::wire::{self, Command, ErrorCode, LayoutCommand, Reply};
 use crate::event_loop::TerminalEvent;
+use crate::platform::socket::{wait_ready, watch};
 use crate::runtime::SessionRuntime;
 use crate::terminal_manager::{progress_status, PaneArea, SplitDirection, TerminalId};
 
@@ -31,6 +32,16 @@ pub struct HostState {
 
 /// Publications whose bases a viewer may still continue from.
 const PUBLISHED_BASES: usize = 8;
+
+/// Longest the host sleeps with nothing due. Native keepalives, an in-band
+/// application exiting, unanchored surfaces and hung-up control waiters have
+/// no wakeup of their own and are serviced at this cadence.
+const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(1);
+/// Delay of the follow-up pass after terminal events, for input the PTY
+/// thread parsed while the previous pass was running.
+const SETTLE_INTERVAL: Duration = Duration::from_millis(10);
+/// Step length of native scroll and style animations.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(10);
 
 #[derive(PartialEq)]
 struct SnapshotStamp {
@@ -625,11 +636,12 @@ pub fn serve_until(
             server.disconnect(client);
         }
         let events = server.poll(now)?;
+        let mut answer_now = !events.requests.is_empty() || !events.disconnected.is_empty();
         for client in events.disconnected {
             authority.disconnect(client);
         }
         let observed = host.step(now, authority.authenticated_clients() != 0)?;
-        control.poll(&mut host, &observed)?;
+        answer_now |= control.poll(&mut host, &observed)?;
         host.runtime.cleanup_exited();
         for (client, request) in events.requests {
             if stopping.is_some() || !server.is_connected(client) {
@@ -666,12 +678,59 @@ pub fn serve_until(
         if stopping.is_some_and(|deadline| Instant::now() >= deadline) {
             return Ok(());
         }
-        if server.has_pending_output() {
-            server.wait_writable(Duration::from_millis(5));
+        let timeout = if answer_now {
+            Duration::ZERO
         } else {
-            host.runtime.wait(Duration::from_millis(10))?;
+            let period = if host.runtime.is_animating() {
+                ANIMATION_INTERVAL
+            } else if !observed.is_empty() {
+                SETTLE_INTERVAL
+            } else {
+                MAINTENANCE_INTERVAL
+            };
+            time_to_next(
+                Instant::now(),
+                period,
+                [
+                    stopping,
+                    authority.next_deadline(),
+                    server.next_deadline(),
+                    control.next_deadline(),
+                    host.runtime.next_deadline(),
+                ],
+            )
+        };
+        let mut sources = watched(&host, &server, &control);
+        if shutdown.load(Ordering::Acquire) {
+            return Ok(());
         }
+        wait_ready(&mut sources, timeout)?;
     }
+}
+
+/// Every descriptor whose readiness gives the serve loop work.
+fn watched(
+    host: &HostState,
+    server: &Server,
+    control: &super::control::HostControl,
+) -> Vec<libc::pollfd> {
+    let mut watched = vec![watch(control.poll_fd(), libc::POLLIN)];
+    server.watch(&mut watched);
+    host.runtime.watch(&mut watched);
+    watched
+}
+
+/// How long until the earliest of `deadlines`, at most `period`.
+fn time_to_next<const N: usize>(
+    now: Instant,
+    period: Duration,
+    deadlines: [Option<Instant>; N],
+) -> Duration {
+    deadlines
+        .into_iter()
+        .flatten()
+        .map(|deadline| deadline.saturating_duration_since(now))
+        .fold(period, Duration::min)
 }
 
 #[cfg(test)]
@@ -1108,5 +1167,93 @@ mod tests {
                 "PTY output did not invalidate cached snapshot"
             );
         }
+    }
+
+    #[test]
+    fn test_every_serve_loop_source_wakes_a_sleeping_host() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _turn = crate::attach::control::tests::host_socket_turn();
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut server = Server::bind_at(directory.path(), "wake").unwrap();
+        let owner = OwnerRef {
+            pid: std::process::id(),
+            epoch: "12".repeat(32),
+        };
+        let mut control = crate::attach::control::HostControl::new(owner.clone()).unwrap();
+        let native =
+            crate::protocol::server::ProtocolServer::new(directory.path().join("native")).unwrap();
+        let runtime =
+            SessionRuntime::new(TerminalManager::empty(80, 24), Some(native), (80, 24)).unwrap();
+        let mut host = HostState::new(runtime, owner, [80, 24]).unwrap();
+        let (pane, tab) = match host.execute(&Command::Spawn {
+            program: "/bin/cat".into(),
+            args: Vec::new(),
+            cwd: None,
+        }) {
+            Reply::Applied {
+                pane: Some(pane),
+                tab: Some(tab),
+                ..
+            } => (pane, tab),
+            other => panic!("unexpected spawn response: {other:?}"),
+        };
+
+        fn settle(host: &mut HostState, server: &mut Server, control: &mut HostControl) {
+            let started = Instant::now();
+            let mut quiet_since = Instant::now();
+            while quiet_since.elapsed() < Duration::from_millis(100) {
+                assert!(started.elapsed() < Duration::from_secs(30), "never quiet");
+                server.poll(Instant::now()).unwrap();
+                let events = host.step(Instant::now(), false).unwrap();
+                control.poll(host, &events).unwrap();
+                let mut sources = watched(host, server, control);
+                wait_ready(&mut sources, Duration::from_millis(10)).unwrap();
+                if sources.iter().any(|source| source.revents != 0) {
+                    quiet_since = Instant::now();
+                }
+            }
+        }
+        fn assert_wakes(host: &HostState, server: &Server, control: &HostControl, source: &str) {
+            let mut sources = watched(host, server, control);
+            wait_ready(&mut sources, Duration::from_secs(60)).unwrap();
+            assert!(
+                sources.iter().any(|source| source.revents != 0),
+                "{source} did not wake the host"
+            );
+        }
+        use crate::attach::control::HostControl;
+
+        settle(&mut host, &mut server, &mut control);
+        let mut viewer = UnixStream::connect(server.endpoint()).unwrap();
+        assert_wakes(&host, &server, &control, "an attachment connection");
+        settle(&mut host, &mut server, &mut control);
+        viewer.write_all(b"U").unwrap();
+        assert_wakes(&host, &server, &control, "attachment bytes");
+        settle(&mut host, &mut server, &mut control);
+        let _automation = UnixStream::connect(control.socket_path()).unwrap();
+        assert_wakes(&host, &server, &control, "a control connection");
+        settle(&mut host, &mut server, &mut control);
+        let tab = crate::terminal_manager::TabId::new(tab as usize);
+        let path = host
+            .runtime
+            .protocol
+            .as_ref()
+            .unwrap()
+            .tab_socket_path(tab)
+            .unwrap()
+            .to_path_buf();
+        let _application = UnixStream::connect(path).unwrap();
+        assert_wakes(&host, &server, &control, "a native connection");
+        settle(&mut host, &mut server, &mut control);
+        host.execute(&Command::Input {
+            pane,
+            data: b"echo\n".to_vec(),
+        });
+        assert_wakes(&host, &server, &control, "PTY output");
+        settle(&mut host, &mut server, &mut control);
+        host.runtime.waker()();
+        assert_wakes(&host, &server, &control, "the shutdown waker");
     }
 }

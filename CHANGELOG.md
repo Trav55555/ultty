@@ -73,6 +73,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   to its own active pane. `ulttyctl --through-multiplexer`, MCP
   `through_multiplexer`, or the request field `through_multiplexer: true`
   sends it anyway. Both refusals are recorded in the audit log.
+- `ultty-session host` sleeps until a socket, terminal output or a deadline
+  needs it instead of ticking every 10 ms: requests are answered as they
+  arrive, and an idle host wakes about once a second rather than ninety
+  times. An attached viewer asks for a snapshot right after sending input,
+  so an echo no longer waits for the 50 ms poll.
 - Selected text stays readable on every bundled theme. `colors.selection_foreground`
   (and the theme key of the same name) sets the text colour in a selection; the
   importer now carries each theme's own, and a selection too close to the

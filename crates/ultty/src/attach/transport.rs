@@ -16,7 +16,9 @@ use ultty_protocol::control::OwnerRef;
 
 use super::auth::ClientId;
 use super::wire::{self, Capability, Command, Reply, Request, Response, Token};
-use crate::platform::socket::{current_uid, ensure_private_dir, peer_uid, private_socket_dir};
+use crate::platform::socket::{
+    current_uid, ensure_private_dir, peer_uid, private_socket_dir, watch,
+};
 
 /// Whole local request/reply deadline.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -330,36 +332,33 @@ impl Server {
         Ok(true)
     }
 
-    /// Whether any connected peer still has queued outbound bytes to flush.
-    pub fn has_pending_output(&self) -> bool {
-        self.peers.values().any(|peer| !peer.output.is_empty())
-    }
-
-    /// Wait up to `timeout` for any peer with queued output to become writable
-    /// (or any connected/listening socket to become readable).
-    pub fn wait_writable(&self, timeout: Duration) {
-        use std::os::fd::AsRawFd;
-
-        let mut fds: Vec<libc::pollfd> = Vec::with_capacity(self.peers.len() + 1);
-        fds.push(libc::pollfd {
-            fd: self.listener.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for peer in self.peers.values() {
+    /// Add the listener and every peer, watching for room where output waits.
+    pub(super) fn watch(&self, watched: &mut Vec<libc::pollfd>) {
+        watched.push(watch(self.listener.as_raw_fd(), libc::POLLIN));
+        watched.extend(self.peers.values().map(|peer| {
             let mut events = libc::POLLIN;
             if !peer.output.is_empty() {
                 events |= libc::POLLOUT;
             }
-            fds.push(libc::pollfd {
-                fd: peer.stream.as_raw_fd(),
-                events,
-                revents: 0,
-            });
-        }
-        let timeout_ms = timeout.as_millis().min(i32::MAX as u128) as libc::c_int;
-        // SAFETY: `fds` holds open socket descriptors owned by `self` during `poll`.
-        let _ = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+            watch(peer.stream.as_raw_fd(), events)
+        }));
+    }
+
+    /// The earliest instant at which [`Self::poll`] drops a silent, half-sent
+    /// or stalled peer.
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.peers
+            .values()
+            .flat_map(|peer| {
+                [
+                    (!peer.first_received).then_some(peer.created),
+                    peer.partial_since,
+                    (!peer.output.is_empty()).then_some(peer.last_progress),
+                ]
+            })
+            .flatten()
+            .min()
+            .map(|since| since + DEFAULT_TIMEOUT)
     }
 }
 impl Drop for Server {
@@ -1223,6 +1222,35 @@ mod tests {
             "stalled peers must not disconnect the responsive one"
         );
         drop(readers);
+    }
+
+    #[test]
+    fn test_next_deadline_follows_each_peer_timeout() {
+        let directory = private_directory();
+        let mut server = Server::bind_at(directory.path(), "main").unwrap();
+        assert_eq!(server.next_deadline(), None);
+        let mut peer = UnixStream::connect(server.endpoint()).unwrap();
+        let accepted = Instant::now();
+        server.poll(accepted).unwrap();
+        assert_eq!(server.next_deadline(), Some(accepted + DEFAULT_TIMEOUT));
+        let hello = Request {
+            id: 0,
+            owner: None,
+            grant_id: None,
+            command: Command::Hello {
+                version: wire::VERSION,
+                session: "main".into(),
+                token: Token::new("1.fixture"),
+                controller: false,
+            },
+        };
+        wire::write(&mut peer, &hello, wire::MAX_REQUEST_BYTES).unwrap();
+        server.poll(accepted + Duration::from_secs(1)).unwrap();
+        assert_eq!(server.next_deadline(), None);
+        peer.write_all(b"U").unwrap();
+        let started = accepted + Duration::from_secs(2);
+        server.poll(started).unwrap();
+        assert_eq!(server.next_deadline(), Some(started + DEFAULT_TIMEOUT));
     }
 
     #[test]

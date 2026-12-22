@@ -147,6 +147,10 @@ impl Authority {
             self.controller = None;
         }
     }
+    /// When the next grant expires.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        self.grants.values().filter_map(|grant| grant.expires).min()
+    }
     /// Expire grants and return connections that the transport must close.
     pub fn expire(&mut self, now: Instant) -> Vec<ClientId> {
         self.expire_grants(now);
@@ -588,6 +592,20 @@ fn secret_matches(expected: &[u8; 32], supplied: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn test_next_deadline_is_the_earliest_grant_expiry() {
+        let now = Instant::now();
+        let mut auth = authority();
+        let admin = auth.admin_token();
+        hello(&mut auth, 1, admin, false, now);
+        assert_eq!(auth.next_deadline(), None);
+        granted(&mut auth, 1, vec![Capability::Read], 90, now);
+        granted(&mut auth, 2, vec![Capability::Read], 60, now);
+        assert_eq!(auth.next_deadline(), Some(now + Duration::from_secs(60)));
+        auth.expire(now + Duration::from_secs(60));
+        assert_eq!(auth.next_deadline(), Some(now + Duration::from_secs(90)));
+    }
+
     #[test]
     fn test_split_requires_both_layout_and_spawn_including_default_shell() {
         let now = Instant::now();

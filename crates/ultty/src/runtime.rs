@@ -4,13 +4,14 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use polling::{Events, Poller};
 
 use crate::event_loop::{TerminalEvent, Waker};
-use crate::platform::socket::process_group;
+use crate::platform::socket::{process_group, watch};
 use crate::protocol::server::ProtocolServer;
 use crate::terminal_manager::{TerminalId, TerminalManager};
 
@@ -148,6 +149,41 @@ impl SessionRuntime {
         }
     }
 
+    /// A handle that wakes a thread sleeping on this runtime's descriptors.
+    pub fn waker(&self) -> Waker {
+        Arc::clone(&self.runtime_waker)
+    }
+
+    /// Add the descriptors that become ready once [`Self::step`] has work.
+    pub(crate) fn watch(&self, watched: &mut Vec<libc::pollfd>) {
+        if let Some(server) = self.protocol.as_ref() {
+            watched.push(watch(server.poll_fd(), libc::POLLIN));
+            watched.extend(
+                server
+                    .writable_fds()
+                    .into_iter()
+                    .map(|fd| watch(fd, libc::POLLOUT)),
+            );
+        }
+        if let Some(poller) = self.fallback_poller.as_ref() {
+            watched.push(watch(poller.as_raw_fd(), libc::POLLIN));
+        }
+    }
+
+    /// When an anchor no surface claimed is next due to be released.
+    pub(crate) fn next_deadline(&self) -> Option<Instant> {
+        self.protocol
+            .as_ref()
+            .and_then(ProtocolServer::next_pairing_deadline)
+    }
+
+    /// Whether a native scroll or style animation still needs stepping.
+    pub(crate) fn is_animating(&self) -> bool {
+        self.protocol
+            .as_ref()
+            .is_some_and(ProtocolServer::is_animating)
+    }
+
     /// Close listeners for removed tabs and synchronize the active viewer.
     pub fn sync_tabs(&mut self) {
         let Some(server) = self.protocol.as_mut() else {
@@ -179,6 +215,9 @@ impl SessionRuntime {
     /// Returns whether animation or a visible scene needs drawing.
     pub fn poll_native(&mut self) -> io::Result<bool> {
         self.sync_tabs();
+        if let Some(poller) = self.fallback_poller.as_ref() {
+            poller.wait(&mut Events::new(), Some(Duration::ZERO))?;
+        }
         let mut redraw = false;
         let mut bound = 0;
         if let Some(server) = self.protocol.as_mut() {

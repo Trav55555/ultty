@@ -5,9 +5,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::terminal_manager::TabId;
 
@@ -18,6 +19,31 @@ const PRIVATE_DIR_MODE: u32 = 0o700;
 pub fn current_uid() -> libc::uid_t {
     // SAFETY: getuid has no preconditions and cannot fail.
     unsafe { libc::getuid() }
+}
+
+/// A descriptor for [`wait_ready`] to watch for `events`.
+pub(crate) fn watch(fd: RawFd, events: libc::c_short) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+/// Sleep until a watched descriptor is ready, `timeout` passes (rounded up to
+/// whole milliseconds, so a deadline is reached on waking) or a signal
+/// arrives.
+pub(crate) fn wait_ready(watched: &mut [libc::pollfd], timeout: Duration) -> io::Result<()> {
+    let millis = timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as libc::c_int;
+    // SAFETY: `watched` is an initialized pollfd array of the length passed.
+    let ready = unsafe { libc::poll(watched.as_mut_ptr(), watched.len() as libc::nfds_t, millis) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Native protocol socket file name for one tab of this process.

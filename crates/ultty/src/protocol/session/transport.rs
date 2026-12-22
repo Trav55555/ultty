@@ -175,6 +175,7 @@ impl NativeSession {
         while !self.write_buf.is_empty() {
             match stream.write(&self.write_buf) {
                 Ok(0) => {
+                    self.write_buf.clear();
                     return Err(io::Error::new(
                         io::ErrorKind::WriteZero,
                         "failed to write to socket",
@@ -186,7 +187,11 @@ impl NativeSession {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     break;
                 }
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    self.write_buf.clear();
+                    return Err(e);
+                }
             }
         }
         Ok(())
@@ -218,6 +223,16 @@ mod tests {
         }
         assert!(refused, "a non-reading socket must reach the queue limit");
         assert!(!session.check_keepalive().unwrap());
+    }
+
+    #[test]
+    fn output_to_a_closed_peer_is_dropped_so_nothing_waits_to_be_written() {
+        let (stream, peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let mut session = NativeSession::new(stream, 1, TabId::new(0)).unwrap();
+        drop(peer);
+        session.send_message(&TerminalMessage::Ping).unwrap();
+        assert!(session.flush_writes().is_err());
+        assert!(!session.has_pending_writes());
     }
 
     #[test]

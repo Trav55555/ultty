@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ultty::attach::auth::{new_owner, Authority};
@@ -15,6 +15,7 @@ use ultty::attach::control::HostControl;
 use ultty::attach::host::{serve_until, HostState};
 use ultty::attach::transport::{self, AttachmentClient, Server};
 use ultty::attach::wire::{self, Capability, Command, Reply, Response};
+use ultty::event_loop::Waker;
 use ultty::platform::socket::{ensure_private_dir, private_socket_dir};
 use ultty::protocol::server::ProtocolServer;
 use ultty::runtime::SessionRuntime;
@@ -71,8 +72,13 @@ fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| ultty::config::Config::load().behavior.scoped_pane_tokens);
             let shutdown = Arc::new(AtomicBool::new(false));
             let signal_flag = Arc::clone(&shutdown);
+            let wake = Arc::new(OnceLock::<Waker>::new());
+            let signal_wake = Arc::clone(&wake);
             if let Err(error) = ultty::platform::shutdown::on_shutdown_signal(move || {
                 signal_flag.store(true, Ordering::Release);
+                if let Some(wake) = signal_wake.get() {
+                    wake();
+                }
             }) {
                 tracing::warn!(%error, "could not install shutdown signal handler");
             }
@@ -89,6 +95,9 @@ fn main() -> anyhow::Result<()> {
             let mut manager = TerminalManager::empty(80, 24);
             manager.set_pane_token_policy(scoped_policy, Some(control.capability_store()));
             let runtime = SessionRuntime::new(manager, Some(protocol), (80, 24))?;
+            if wake.set(runtime.waker()).is_err() {
+                anyhow::bail!("shutdown waker was already set");
+            }
             let mut host = HostState::new(runtime, owner, [80, 24])?;
             match host.execute(&Command::Spawn {
                 program,
