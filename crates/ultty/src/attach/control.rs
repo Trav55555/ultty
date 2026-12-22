@@ -48,6 +48,7 @@ const OPERATIONS: &[&str] = &[
     "last_command",
     "program_status",
     "regions",
+    "images",
     "search",
     "send_text",
     "send_raw",
@@ -1153,6 +1154,9 @@ pub(super) mod tests {
         assert!(supported_operations
             .iter()
             .any(|operation| operation == "invoke_action"));
+        assert!(supported_operations
+            .iter()
+            .any(|operation| operation == "images"));
         assert!(!supported_operations
             .iter()
             .any(|operation| operation == "screenshot"));
