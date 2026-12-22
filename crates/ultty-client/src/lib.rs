@@ -41,7 +41,8 @@ use bytes::{Buf, BytesMut};
 use ultty_protocol::{
     negotiate_protocol_version, AppMessage, Constraints, Content, Decode, Encode, FrameId,
     RegionId, Style, TerminalMessage, CAP_INLINE_SURFACES, CLIENT_DEFAULT_CAPABILITIES,
-    FRAME_MAGIC, MAX_SURFACE_ROWS, MIN_PROTOCOL_VERSION, MIN_SURFACE_ROWS, PROTOCOL_VERSION,
+    FRAME_MAGIC, MAX_PAYLOAD_LEN, MAX_SURFACE_ROWS, MIN_PROTOCOL_VERSION, MIN_SURFACE_ROWS,
+    PROTOCOL_VERSION,
 };
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -754,6 +755,12 @@ impl UlttyClient {
             self.read_buf[6],
             self.read_buf[7],
         ]) as usize;
+
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(Error::Protocol(format!(
+                "message of {payload_len} bytes is over the {MAX_PAYLOAD_LEN} byte limit"
+            )));
+        }
 
         let total = 8 + payload_len;
         if self.read_buf.len() < total {

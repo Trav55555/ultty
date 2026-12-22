@@ -45,7 +45,7 @@ const MAX_STRING_LEN: usize = 1024 * 1024;
 pub const MAX_REGION_COUNT: usize = 10_000;
 
 /// Maximum allowed payload length (16 MB) to prevent OOM attacks.
-const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
+pub const MAX_PAYLOAD_LEN: usize = 16 * 1024 * 1024;
 
 /// Maximum allowed grid track count to prevent OOM attacks.
 const MAX_TRACK_COUNT: usize = 1_000;
@@ -2210,7 +2210,9 @@ impl Encode for AppMessage {
 impl Decode for AppMessage {
     fn decode(buf: &mut impl Buf) -> Result<Self> {
         let header = decode_frame_header(buf, MAX_PAYLOAD_LEN)?;
-        let expected_remaining = buf.remaining() - header.payload_len;
+        // Later frames may follow in `buf`; optional trailing fields are found
+        // by what remains, so the payload decoders must see this one alone.
+        let buf = &mut buf.take(header.payload_len);
 
         let result = match header.type_code {
             msg_type::CLIENT_HELLO => {
@@ -2448,19 +2450,7 @@ impl Decode for AppMessage {
         };
 
         if result.is_ok() {
-            let actual_remaining = buf.remaining();
-            if actual_remaining < expected_remaining {
-                // Consumed more than declared - protocol violation
-                let over_read = expected_remaining - actual_remaining;
-                return Err(ProtocolError::InvalidData(format!(
-                    "payload overrun: consumed {} bytes beyond declared length {}",
-                    over_read, header.payload_len
-                )));
-            } else if actual_remaining > expected_remaining {
-                // Consumed less than declared - skip remaining bytes to stay in sync
-                let under_read = actual_remaining - expected_remaining;
-                buf.advance(under_read);
-            }
+            buf.advance(buf.remaining());
         }
 
         result
@@ -2571,7 +2561,9 @@ impl Encode for TerminalMessage {
 impl Decode for TerminalMessage {
     fn decode(buf: &mut impl Buf) -> Result<Self> {
         let header = decode_frame_header(buf, MAX_PAYLOAD_LEN)?;
-        let expected_remaining = buf.remaining() - header.payload_len;
+        // Later frames may follow in `buf`; optional trailing fields are found
+        // by what remains, so the payload decoders must see this one alone.
+        let buf = &mut buf.take(header.payload_len);
 
         let result = match header.type_code {
             msg_type::SERVER_HELLO => {
@@ -2715,19 +2707,7 @@ impl Decode for TerminalMessage {
         };
 
         if result.is_ok() {
-            let actual_remaining = buf.remaining();
-            if actual_remaining < expected_remaining {
-                // Consumed more than declared - protocol violation
-                let over_read = expected_remaining - actual_remaining;
-                return Err(ProtocolError::InvalidData(format!(
-                    "payload overrun: consumed {} bytes beyond declared length {}",
-                    over_read, header.payload_len
-                )));
-            } else if actual_remaining > expected_remaining {
-                // Consumed less than declared - skip remaining bytes to stay in sync
-                let under_read = actual_remaining - expected_remaining;
-                buf.advance(under_read);
-            }
+            buf.advance(buf.remaining());
         }
 
         result
@@ -2978,6 +2958,39 @@ mod tests {
         let mut cursor = buf.freeze();
         let decoded = Constraints::decode(&mut cursor).unwrap();
         assert_eq!(decoded, constraints);
+    }
+
+    #[test]
+    fn a_frame_without_its_optional_tail_ignores_the_next_frame() {
+        let input = TerminalMessage::Input(InputEvent {
+            region_id: RegionId(1),
+            event_type: InputType::MouseMove,
+            x: 1.0,
+            y: 2.0,
+            modifiers: Modifiers::NONE,
+        });
+        let mut short = input.encode_to_bytes().to_vec();
+        short.pop();
+        let len = (short.len() - 8) as u32;
+        short[4..8].copy_from_slice(&len.to_le_bytes());
+        short.extend_from_slice(&TerminalMessage::Ping.encode_to_bytes());
+
+        let mut cursor = short.as_slice();
+        assert_eq!(TerminalMessage::decode(&mut cursor).unwrap(), input);
+        assert_eq!(
+            TerminalMessage::decode(&mut cursor).unwrap(),
+            TerminalMessage::Ping
+        );
+        assert!(cursor.is_empty());
+    }
+
+    #[test]
+    fn a_payload_cannot_read_past_its_declared_length() {
+        let mut bytes = AppMessage::DeleteRegion { id: RegionId(7) }
+            .encode_to_bytes()
+            .to_vec();
+        bytes[4..8].copy_from_slice(&2u32.to_le_bytes());
+        assert!(AppMessage::decode(&mut bytes.as_slice()).is_err());
     }
 
     #[test]
