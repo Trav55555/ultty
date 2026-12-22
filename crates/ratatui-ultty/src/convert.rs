@@ -203,6 +203,23 @@ fn proto_mouse_button(button: MouseButton) -> CtMouseButton {
     }
 }
 
+/// The wheel event for a turn of `(delta_x, delta_y)`. A positive delta moves
+/// the content down or right, so it scrolls up or left. A turn on both axes
+/// is vertical.
+fn wheel_kind(delta_x: f32, delta_y: f32) -> Option<MouseEventKind> {
+    if delta_y > 0.0 {
+        Some(MouseEventKind::ScrollUp)
+    } else if delta_y < 0.0 {
+        Some(MouseEventKind::ScrollDown)
+    } else if delta_x > 0.0 {
+        Some(MouseEventKind::ScrollLeft)
+    } else if delta_x < 0.0 {
+        Some(MouseEventKind::ScrollRight)
+    } else {
+        None
+    }
+}
+
 fn input_event_to_crossterm(input: &InputEvent) -> Option<CtEvent> {
     let col = input.x.max(0.0) as u16;
     let row = input.y.max(0.0) as u16;
@@ -237,12 +254,8 @@ fn input_event_to_crossterm(input: &InputEvent) -> Option<CtEvent> {
             row,
             modifiers: base_mods,
         })),
-        InputType::MouseScroll { delta_y, .. } => {
-            let kind = if *delta_y < 0.0 {
-                MouseEventKind::ScrollUp
-            } else {
-                MouseEventKind::ScrollDown
-            };
+        InputType::MouseScroll { delta_x, delta_y } => {
+            let kind = wheel_kind(*delta_x, *delta_y)?;
             Some(CtEvent::Mouse(MouseEvent {
                 kind,
                 column: col,
@@ -304,6 +317,16 @@ mod tests {
                 KeyModifiers::CONTROL,
             ))]
         );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_way_it_is_turned() {
+        assert_eq!(wheel_kind(0.0, 1.0), Some(MouseEventKind::ScrollUp));
+        assert_eq!(wheel_kind(0.0, -1.0), Some(MouseEventKind::ScrollDown));
+        assert_eq!(wheel_kind(1.0, 0.0), Some(MouseEventKind::ScrollLeft));
+        assert_eq!(wheel_kind(-1.0, 0.0), Some(MouseEventKind::ScrollRight));
+        assert_eq!(wheel_kind(5.0, -1.0), Some(MouseEventKind::ScrollDown));
+        assert_eq!(wheel_kind(0.0, 0.0), None);
     }
 
     #[test]
