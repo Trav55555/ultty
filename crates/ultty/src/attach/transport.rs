@@ -17,7 +17,7 @@ use ultty_protocol::control::OwnerRef;
 use super::auth::ClientId;
 use super::wire::{self, Capability, Command, Reply, Request, Response, Token};
 use crate::platform::socket::{
-    current_uid, ensure_private_dir, peer_uid, private_socket_dir, watch,
+    current_uid, ensure_private_dir, peer_uid, private_socket_dir, watch, AcceptGate,
 };
 
 /// Whole local request/reply deadline.
@@ -143,6 +143,7 @@ pub struct Server {
     peers: HashMap<ClientId, Peer>,
     next_client: Option<ClientId>,
     disconnected: Vec<ClientId>,
+    accepts: AcceptGate,
 }
 impl Server {
     /// Bind one validated private named session, rejecting an existing owner.
@@ -210,6 +211,7 @@ impl Server {
             peers: HashMap::new(),
             next_client: Some(1),
             disconnected: Vec::new(),
+            accepts: AcceptGate::default(),
         })
     }
     /// Bound endpoint for discovery and fixtures.
@@ -256,20 +258,23 @@ impl Server {
     /// Nonblocking bounded accept/read/write pass; never waits for a viewer.
     pub fn poll(&mut self, now: Instant) -> io::Result<Events> {
         for _ in 0..MAX_CLIENTS {
-            let stream = match self.listener.accept() {
-                Ok((stream, _)) => stream,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(error),
+            let listener = &self.listener;
+            let Some(stream) = self
+                .accepts
+                .next(now, || listener.accept().map(|(stream, _)| stream))
+            else {
+                break;
             };
-            if self.peers.len() >= MAX_CLIENTS || peer_uid(&stream)? != current_uid() {
+            if self.peers.len() >= MAX_CLIENTS
+                || !peer_uid(&stream).is_ok_and(|uid| uid == current_uid())
+                || stream.set_nonblocking(true).is_err()
+            {
                 continue;
             }
             let Some(client) = self.next_client else {
                 continue;
             };
             self.next_client = client.checked_add(1);
-            stream.set_nonblocking(true)?;
             self.peers.insert(
                 client,
                 Peer {
@@ -334,7 +339,9 @@ impl Server {
 
     /// Add the listener and every peer, watching for room where output waits.
     pub(super) fn watch(&self, watched: &mut Vec<libc::pollfd>) {
-        watched.push(watch(self.listener.as_raw_fd(), libc::POLLIN));
+        if self.accepts.retry_at().is_none() {
+            watched.push(watch(self.listener.as_raw_fd(), libc::POLLIN));
+        }
         watched.extend(self.peers.values().map(|peer| {
             let mut events = libc::POLLIN;
             if !peer.output.is_empty() {
@@ -345,7 +352,7 @@ impl Server {
     }
 
     /// The earliest instant at which [`Self::poll`] drops a silent, half-sent
-    /// or stalled peer.
+    /// or stalled peer, or tries a failed `accept` again.
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         self.peers
             .values()
@@ -357,8 +364,9 @@ impl Server {
                 ]
             })
             .flatten()
-            .min()
             .map(|since| since + DEFAULT_TIMEOUT)
+            .chain(self.accepts.retry_at())
+            .min()
     }
 }
 impl Drop for Server {

@@ -22,6 +22,7 @@ use super::auth::{
     CAPABILITY_TOKEN_PREFIX,
 };
 use super::paths::{control_dir, ControlEndpoint};
+use crate::platform::socket::AcceptGate;
 
 const LISTENER_KEY: usize = 0;
 const CLIENT_KEY_BASE: usize = 100;
@@ -34,6 +35,12 @@ const CLIENT_KEY_BASE: usize = 100;
 pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 const READ_CHUNK: usize = 64 * 1024;
+
+/// Most control clients connected at once; one past that is closed.
+const MAX_CLIENTS: usize = 256;
+
+/// How long a client has to send its request.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Most event bytes kept for one subscriber that is not reading. A
 /// subscriber further behind than this is disconnected.
@@ -61,10 +68,12 @@ pub struct ControlServer {
     history_bytes: usize,
     transport: Transport,
     capabilities: SharedCapabilityStore,
+    accepts: AcceptGate,
 }
 
 struct ClientState {
     stream: UnixStream,
+    connected: Instant,
     /// Who connected, for the audit trail.
     peer: PeerIdentity,
     /// The audit trail has recorded who this client is.
@@ -229,6 +238,7 @@ impl ControlServer {
             poller,
             clients: HashMap::new(),
             next_key: CLIENT_KEY_BASE,
+            accepts: AcceptGate::default(),
             pending_requests: Vec::new(),
             owner,
             event_sequence: 0,
@@ -357,7 +367,9 @@ impl ControlServer {
     /// File descriptors that should wake the UI loop when readable.
     pub fn readiness_fds(&self) -> Vec<RawFd> {
         let mut fds = Vec::with_capacity(self.clients.len() + 1);
-        fds.push(self.listener.as_raw_fd());
+        if self.accepts.retry_at().is_none() {
+            fds.push(self.listener.as_raw_fd());
+        }
         // A client awaiting its answer stays readable (its EOF) and would
         // wake the loop on every pass.
         fds.extend(
@@ -401,6 +413,10 @@ impl ControlServer {
 
     pub fn poll(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.prune_disconnected_waiters()?;
+        self.prune_silent_clients(Instant::now());
+        if self.accepts.is_due(Instant::now()) {
+            self.accept_connections()?;
+        }
         let mut events = Events::new();
         self.poller.wait(&mut events, timeout)?;
 
@@ -469,48 +485,81 @@ impl ControlServer {
         Ok(())
     }
 
+    /// Accept every waiting client. One that cannot be served is dropped; the
+    /// listener keeps being watched, unless `accept` itself failed, when
+    /// [`Self::poll`] tries again later.
     fn accept_connections(&mut self) -> io::Result<()> {
         loop {
-            match self.listener.accept() {
-                Ok((stream, _addr)) => {
-                    stream.set_nonblocking(true)?;
-                    let key = self.next_key;
-                    self.next_key += 1;
-
-                    // SAFETY: stream fd is valid and stored in self.clients for its lifetime.
-                    unsafe {
-                        self.poller.add(&stream, Event::readable(key))?;
-                    }
-
-                    let peer = PeerIdentity::of(&stream);
-                    self.clients.insert(
-                        key,
-                        ClientState {
-                            stream,
-                            peer,
-                            announced: false,
-                            routine: false,
-                            output_format: OutputFormat::Text,
-                            authority: ClientAuthority::Unauthenticated,
-                            request: Vec::new(),
-                            oversized: false,
-                            awaiting_response: false,
-                            reply: Vec::new(),
-                            subscription: None,
-                            subscription_v2: false,
-                        },
-                    );
-                    debug!("Control client connected: {}", key);
-                }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) => return Err(e),
+            let now = Instant::now();
+            let listener = &self.listener;
+            let Some(stream) = self
+                .accepts
+                .next(now, || listener.accept().map(|(stream, _)| stream))
+            else {
+                break;
+            };
+            if self.clients.len() >= MAX_CLIENTS {
+                warn!("Refused a control client: {MAX_CLIENTS} are connected");
+                continue;
             }
+            let key = self.next_key;
+            self.next_key += 1;
+            let watched = stream.set_nonblocking(true).and_then(|()| {
+                // SAFETY: stream fd is valid and stored in self.clients for its lifetime.
+                unsafe { self.poller.add(&stream, Event::readable(key)) }
+            });
+            if let Err(error) = watched {
+                warn!(%error, "Dropped a control connection");
+                continue;
+            }
+
+            let peer = PeerIdentity::of(&stream);
+            self.clients.insert(
+                key,
+                ClientState {
+                    stream,
+                    peer,
+                    connected: now,
+                    announced: false,
+                    routine: false,
+                    output_format: OutputFormat::Text,
+                    authority: ClientAuthority::Unauthenticated,
+                    request: Vec::new(),
+                    oversized: false,
+                    awaiting_response: false,
+                    reply: Vec::new(),
+                    subscription: None,
+                    subscription_v2: false,
+                },
+            );
+            debug!("Control client connected: {}", key);
         }
 
-        self.poller
-            .modify(&self.listener, Event::readable(LISTENER_KEY))?;
-
+        if self.accepts.retry_at().is_none() {
+            self.poller
+                .modify(&self.listener, Event::readable(LISTENER_KEY))?;
+        }
         Ok(())
+    }
+
+    /// Drop clients that have not finished a request within
+    /// [`REQUEST_TIMEOUT`], so silent ones cannot hold every slot.
+    fn prune_silent_clients(&mut self, now: Instant) {
+        let silent: Vec<usize> = self
+            .clients
+            .iter()
+            .filter(|(_, client)| {
+                !client.awaiting_response
+                    && client.reply.is_empty()
+                    && client.subscription.is_none()
+                    && now.saturating_duration_since(client.connected) >= REQUEST_TIMEOUT
+            })
+            .map(|(&key, _)| key)
+            .collect();
+        for key in silent {
+            debug!("Control client {} sent no request in time", key);
+            self.remove_client(key);
+        }
     }
 
     fn handle_client_event(&mut self, key: usize) -> io::Result<()> {
@@ -1895,6 +1944,26 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn a_client_that_never_asks_is_dropped_and_the_count_is_capped() {
+        let mut server = test_server("silent");
+        let held: Vec<_> = (0..=MAX_CLIENTS)
+            .map(|_| {
+                let client = UnixStream::connect(server.socket_path()).unwrap();
+                server.poll(Some(Duration::ZERO)).unwrap();
+                client
+            })
+            .collect();
+        assert_eq!(server.clients.len(), MAX_CLIENTS);
+
+        let now = Instant::now();
+        server.prune_silent_clients(now);
+        assert_eq!(server.clients.len(), MAX_CLIENTS);
+        server.prune_silent_clients(now + REQUEST_TIMEOUT);
+        assert!(server.clients.is_empty());
+        drop(held);
     }
 
     #[test]

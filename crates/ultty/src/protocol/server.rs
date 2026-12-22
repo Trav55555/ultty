@@ -40,7 +40,7 @@ use tracing::{error, info, warn};
 use super::pairing::AnchorPairing;
 use super::session::{LiveChange, NativeSession};
 use crate::grid::Terminal;
-use crate::platform::socket::{peer_uid, set_cloexec, tab_socket_file_name};
+use crate::platform::socket::{peer_uid, set_cloexec, tab_socket_file_name, AcceptGate};
 use crate::terminal_manager::{TabId, TerminalId};
 use ultty_protocol::FRAME_MAGIC;
 
@@ -52,6 +52,10 @@ const CLIENT_HELLO_TYPE: u16 = 0x0001;
 
 /// Largest `ClientHello` payload accepted when opening an in-band session.
 const MAX_CLIENT_HELLO_PAYLOAD: usize = 64;
+
+/// Most native sessions one tab holds over its socket; a connection past
+/// that is closed.
+const MAX_TAB_SESSIONS: usize = 64;
 
 /// Permissions applied to each listening socket file: owner only.
 const SOCKET_FILE_MODE: u32 = 0o600;
@@ -94,6 +98,7 @@ pub struct ProtocolServer {
     /// Whether sessions keep text appended to live regions for a screen
     /// reader ([`ProtocolServer::set_live_announcements`]).
     live_announcements: bool,
+    accepts: AcceptGate,
 }
 
 /// Whether `bytes` are, or may become, a complete `ClientHello` frame.
@@ -151,6 +156,7 @@ impl ProtocolServer {
             sessions: HashMap::new(),
             orphaned_override_results: Vec::new(),
             next_key: 0,
+            accepts: AcceptGate::default(),
             viewport_width: 80.0,
             viewport_height: 24.0,
             active_tab: None,
@@ -492,7 +498,9 @@ impl ProtocolServer {
     /// File descriptors that should wake the UI loop when readable.
     pub fn readiness_fds(&self) -> Vec<RawFd> {
         let mut fds = Vec::with_capacity(self.listeners.len() + self.sessions.len());
-        fds.extend(self.listeners.values().map(|tab| tab.listener.as_raw_fd()));
+        if self.accepts.retry_at().is_none() {
+            fds.extend(self.listeners.values().map(|tab| tab.listener.as_raw_fd()));
+        }
         fds.extend(
             self.sessions
                 .values()
@@ -537,6 +545,12 @@ impl ProtocolServer {
 
         self.poller.wait(&mut events, timeout)?;
 
+        if self.accepts.is_due(Instant::now()) {
+            let keys: Vec<usize> = self.listeners.keys().copied().collect();
+            for key in keys {
+                self.accept_connections(key)?;
+            }
+        }
         for event in events.iter() {
             if self.listeners.contains_key(&event.key) {
                 self.accept_connections(event.key)?;
@@ -548,34 +562,50 @@ impl ProtocolServer {
         Ok(())
     }
 
+    /// Accept what waits on one tab's listener. A connection that cannot be
+    /// served is dropped; the listener keeps being watched, unless `accept`
+    /// itself failed, when [`Self::poll`] tries again later.
     fn accept_connections(&mut self, listener_key: usize) -> io::Result<()> {
+        let Some(tab) = self.listeners.get(&listener_key) else {
+            return Ok(());
+        };
+        let tab_id = tab.tab_id;
+        let mut open = self
+            .sessions
+            .values()
+            .filter(|session| session.tab_id() == tab_id && session.stream_fd().is_some())
+            .count();
         let mut accepted = Vec::new();
-        {
-            let Some(tab) = self.listeners.get(&listener_key) else {
-                return Ok(());
-            };
-            loop {
-                match tab.listener.accept() {
-                    Ok((stream, addr)) => {
-                        if !peer_is_authorized(&stream) {
-                            continue;
-                        }
-                        let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
-                        info!(
-                            "Accepted connection from {:?} on tab {}, session {}",
-                            addr,
-                            tab.tab_id.raw(),
-                            session_id
-                        );
-                        let mut session = NativeSession::new(stream, session_id, tab.tab_id)?;
-                        session.set_inline_surfaces(true);
-                        session.set_live_announcements(self.live_announcements);
-                        accepted.push(session);
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(e) => return Err(e),
-                }
+        while let Some(stream) = self.accepts.next(Instant::now(), || {
+            tab.listener.accept().map(|(stream, _)| stream)
+        }) {
+            if !peer_is_authorized(&stream) {
+                continue;
             }
+            if open >= MAX_TAB_SESSIONS {
+                warn!(
+                    "Refused a native session on tab {}: {MAX_TAB_SESSIONS} are open",
+                    tab_id.raw()
+                );
+                continue;
+            }
+            let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+            match NativeSession::new(stream, session_id, tab_id) {
+                Ok(mut session) => {
+                    info!(
+                        "Accepted connection on tab {}, session {}",
+                        tab_id.raw(),
+                        session_id
+                    );
+                    session.set_inline_surfaces(true);
+                    session.set_live_announcements(self.live_announcements);
+                    accepted.push(session);
+                    open += 1;
+                }
+                Err(error) => warn!(%error, "Dropped a native protocol connection"),
+            }
+        }
+        if self.accepts.retry_at().is_none() {
             self.poller
                 .modify(&tab.listener, Event::readable(listener_key))?;
         }
@@ -584,7 +614,10 @@ impl ProtocolServer {
             session.set_viewport(self.viewport_width, self.viewport_height);
             let key = self.allocate_key();
             self.sessions.insert(key, session);
-            self.register_session(key)?;
+            if let Err(error) = self.register_session(key) {
+                warn!(%error, "Dropped a native session that cannot be watched");
+                self.remove_session(key);
+            }
         }
 
         Ok(())
@@ -1577,6 +1610,23 @@ mod tests {
         let client = UnixStream::connect(path).expect("connect");
         server.poll(Some(Duration::from_millis(100))).unwrap();
         client
+    }
+
+    #[test]
+    fn a_tab_holds_a_bounded_number_of_sessions() {
+        let dir = TempDir::new();
+        let (mut server, path) = server_with_tab(&dir);
+        let held: Vec<_> = (0..MAX_TAB_SESSIONS + 3)
+            .map(|_| connect(&mut server, &path))
+            .collect();
+        assert_eq!(server.sessions.len(), MAX_TAB_SESSIONS);
+
+        drop(held);
+        for _ in 0..MAX_TAB_SESSIONS {
+            server.poll(Some(Duration::ZERO)).unwrap();
+        }
+        let _client = connect(&mut server, &path);
+        assert_eq!(server.sessions.len(), 1);
     }
 
     // ---------------------------------------------------------------

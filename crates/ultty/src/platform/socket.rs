@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::terminal_manager::TabId;
 
@@ -44,6 +44,58 @@ pub(crate) fn wait_ready(watched: &mut [libc::pollfd], timeout: Duration) -> io:
         }
     }
     Ok(())
+}
+
+/// How long a server leaves its listener alone after a failed `accept`.
+const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// Accepts connections for a server that must outlive a failed `accept`.
+///
+/// Out of file descriptors, `accept` fails while the connection stays queued
+/// and its listener stays readable. The gate then closes: the server stops
+/// watching the listener, so it does not spin, and tries again a little later.
+#[derive(Debug, Default)]
+pub(crate) struct AcceptGate {
+    retry_at: Option<Instant>,
+}
+
+impl AcceptGate {
+    /// The next waiting connection, or `None` when there is none, `accept`
+    /// failed, or the gate is still closed.
+    pub(crate) fn next(
+        &mut self,
+        now: Instant,
+        mut accept: impl FnMut() -> io::Result<UnixStream>,
+    ) -> Option<UnixStream> {
+        if self.retry_at.is_some_and(|at| now < at) {
+            return None;
+        }
+        self.retry_at = None;
+        loop {
+            match accept() {
+                Ok(stream) => return Some(stream),
+                Err(error) => match error.kind() {
+                    io::ErrorKind::WouldBlock => return None,
+                    io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted => {}
+                    _ => {
+                        tracing::warn!(%error, "Cannot accept a connection; trying again shortly");
+                        self.retry_at = Some(now + ACCEPT_RETRY);
+                        return None;
+                    }
+                },
+            }
+        }
+    }
+
+    /// When a closed gate opens again; `None` while it is open.
+    pub(crate) fn retry_at(&self) -> Option<Instant> {
+        self.retry_at
+    }
+
+    /// Whether the gate is closed but due to be tried again.
+    pub(crate) fn is_due(&self, now: Instant) -> bool {
+        self.retry_at.is_some_and(|at| now >= at)
+    }
 }
 
 /// Native protocol socket file name for one tab of this process.
@@ -269,6 +321,33 @@ pub fn is_cloexec(fd: &impl AsRawFd) -> io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_accept_closes_the_gate_until_the_retry() {
+        let now = Instant::now();
+        let mut gate = AcceptGate::default();
+        let mut calls = 0;
+        assert!(gate
+            .next(now, || {
+                calls += 1;
+                Err(match calls {
+                    1 => io::ErrorKind::Interrupted.into(),
+                    2 => io::ErrorKind::ConnectionAborted.into(),
+                    _ => io::Error::from_raw_os_error(libc::EMFILE),
+                })
+            })
+            .is_none());
+        assert_eq!(calls, 3);
+        assert!(gate.retry_at().is_some() && !gate.is_due(now));
+        assert!(gate.next(now, || panic!("the gate is closed")).is_none());
+
+        let later = now + ACCEPT_RETRY;
+        assert!(gate.is_due(later));
+        assert!(gate
+            .next(later, || UnixStream::pair().map(|(stream, _)| stream))
+            .is_some());
+        assert!(gate.retry_at().is_none());
+    }
 
     fn temp_dir_path(tag: &str) -> PathBuf {
         let unique = format!(
