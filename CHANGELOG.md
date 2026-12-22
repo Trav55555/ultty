@@ -235,6 +235,23 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Fixed
 
+- A scrolled-back split pane no longer draws its cursor over history.
+- An unsplit tab running a native app shows its tab titles again, and an idle
+  native app takes the colours of a new theme at once.
+- The Space key works in copy-mode search and reaches native apps in the
+  session viewer.
+- Turning the mouse wheel over a native app no longer scrolls the shell under
+  it too.
+- `ulttui`: a `ScrollView` scrolled back to the top moves there in native mode;
+  `RichText`, `Button`, `Badge` and headings are wide enough for CJK text and
+  emoji; `Inset`, and the root view under toasts, keep the wrapped view's
+  semantics, key, metadata and scroll offset.
+- Widgets in Lua scripts keep their built-in accessibility labels.
+- `ratatui-ultty`: all of a typed or pasted text arrives, not only its first
+  character. Text with a newline, tab or other control character arrives as
+  `Event::Paste`.
+- A malformed native message no longer holds back the valid ones behind it.
+- `ulttyctl describe` lists the `images` operation.
 - Saving a default `config.toml` that does not parse no longer resets a
   running Ultty to the defaults, which could also drop scrollback for good.
   The settings in use stay and a notification says what is wrong.
