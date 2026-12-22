@@ -1360,6 +1360,7 @@ mod tests {
     use super::*;
     use crate::scene::region::ComputedLayout;
     use std::os::unix::net::UnixStream;
+    use ultty_protocol::Encode as _;
 
     fn make_session() -> NativeSession {
         let (s1, _s2) = UnixStream::pair().unwrap();
@@ -1380,6 +1381,28 @@ mod tests {
                     | CAP_INLINE_SURFACES,
             })
             .unwrap();
+    }
+
+    /// Bytes that are no message are skipped at once: the valid message
+    /// behind them does not wait for the app to send something more.
+    #[test]
+    fn a_valid_message_is_not_held_back_by_garbage_before_it() {
+        let end_frame = |frame| AppMessage::EndFrame {
+            frame_id: FrameId(frame),
+        };
+        let mut undecodable = end_frame(1).encode_to_bytes().to_vec();
+        undecodable[2..4].fill(0xff);
+        for garbage in [&undecodable[..], b"not a protocol frame".as_slice()] {
+            let mut session = make_session();
+            session.read_buf.extend_from_slice(garbage);
+            session.read_buf.extend_from_slice(garbage);
+            session
+                .read_buf
+                .extend_from_slice(&end_frame(2).encode_to_bytes());
+            let (message, _) = session.try_decode_message().unwrap().expect("the message");
+            assert_eq!(message, end_frame(2));
+            assert!(session.try_decode_message().unwrap().is_none());
+        }
     }
 
     /// An app that asks for `CAP_OVERRIDE_PUSH` gets it, can be sent
