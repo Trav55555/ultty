@@ -442,6 +442,22 @@ impl View for FrameView {
     fn for_each_child(&self, visit: &mut dyn FnMut(&dyn View)) {
         self.root.for_each_child(visit)
     }
+
+    fn semantics(&self) -> ultty_protocol::Semantics {
+        self.root.semantics()
+    }
+
+    fn native_key(&self) -> Option<&str> {
+        self.root.native_key()
+    }
+
+    fn native_metadata(&self) -> Vec<(String, String)> {
+        self.root.native_metadata()
+    }
+
+    fn scroll_offset(&self) -> Option<(f32, f32)> {
+        self.root.scroll_offset()
+    }
 }
 
 #[cfg(test)]
