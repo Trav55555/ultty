@@ -711,6 +711,11 @@ impl Grid {
     /// Append `c` to the cluster at `(row, col)`, widening the cell to two
     /// columns when the sequence now has emoji presentation (VS16, flag
     /// pairs, ZWJ sequences) and there is room on the row.
+    ///
+    /// A mark that [keeps the width](cluster::keeps_width) is not measured:
+    /// a cell still narrow while the cursor and the row's room are what the
+    /// previous codepoint saw measures under two columns, or that codepoint
+    /// would have widened it.
     fn extend_cluster(&mut self, row: u16, col: u16, c: char) {
         // A codepoint past the cap is dropped, leaving the cluster's end as
         // it was.
@@ -729,6 +734,7 @@ impl Grid {
         };
         let widens = room
             && at_cursor
+            && !cluster::keeps_width(c)
             && r.get(col).is_some_and(|cell| {
                 let extra = r.grapheme_extra(col).unwrap_or_default();
                 let cluster = std::iter::once(cell.char()).chain(extra.iter().copied());

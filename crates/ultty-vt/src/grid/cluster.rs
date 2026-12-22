@@ -222,6 +222,17 @@ pub(super) fn joins_tail(tail: Tail, class: JoinClass) -> Option<bool> {
     }
 }
 
+/// Whether appending `c` to any cluster leaves its columns as they were,
+/// so that the cluster need not be measured again.
+///
+/// True of the Combining Diacritical Marks block: `unicode-width` measures
+/// a string from its end, and each of these adds no column and passes on
+/// no state to the codepoints before it.
+#[inline]
+pub(super) fn keeps_width(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36F}')
+}
+
 /// Whether `c` joins the cluster `base` + `extra`, when that follows from
 /// the classes above; `None` when only the segmenter can tell.
 pub(super) fn joins(base: char, extra: &[char], c: char) -> Option<bool> {
@@ -368,6 +379,57 @@ mod tests {
         '\u{200C}',  // ZWNJ
         '\u{BCD}',   // Tamil virama: extend, not a linker
     ];
+
+    /// What lets a cluster skip measuring after a mark: no codepoint,
+    /// alone or after the ones `unicode-width` treats as sequence parts,
+    /// changes width when the mark follows.
+    #[test]
+    fn keeps_width_marks_never_change_a_measured_width() {
+        use unicode_width::UnicodeWidthStr;
+        let marks: Vec<char> = all(keeps_width).collect();
+        assert_eq!(marks.len(), 0x70);
+        let tails = [
+            "",
+            "\u{200D}",
+            "\u{FE01}",
+            "\u{FE0E}",
+            "\u{FE0F}",
+            "\u{FE0F}\u{200D}",
+            "\u{1F3FD}",
+            "\u{1F1EF}",
+            "\u{1F600}\u{200D}",
+            "\u{20E3}",
+            "\u{E007F}",
+            "\u{338}",
+        ];
+        let mut cluster = String::new();
+        for first in all(|_| true) {
+            cluster.clear();
+            cluster.push(first);
+            let width = cluster.width();
+            for &mark in &marks {
+                cluster.push(mark);
+                assert_eq!(cluster.width(), width, "{cluster:?}");
+                cluster.pop();
+            }
+        }
+        for &first in SAMPLES {
+            for tail in tails {
+                for &second in SAMPLES {
+                    cluster.clear();
+                    cluster.push(first);
+                    cluster.push_str(tail);
+                    cluster.push(second);
+                    let width = cluster.width();
+                    for &mark in &marks {
+                        cluster.push(mark);
+                        assert_eq!(cluster.width(), width, "{cluster:?}");
+                        cluster.pop();
+                    }
+                }
+            }
+        }
+    }
 
     /// Every codepoint of a class `joins_tail` knows, ending clusters of
     /// each kind it can end: `joins_tail` agrees with the segmenter on

@@ -1822,22 +1822,24 @@ impl Buffer {
     #[inline(never)]
     fn write_char_slow(&mut self, c: char, width: Option<u16>) {
         // A codepoint that joins the previous grapheme cluster takes no new
-        // column, so it cannot scroll.
-        if width.is_none() {
-            self.grid.write_measured_char_slow(c, width);
-            return;
+        // column, and nor does a zero-width one, so neither can scroll.
+        match width {
+            Some(char_width @ 1..) => self.write_advancing_char(c, char_width),
+            _ => self.grid.write_measured_char_slow(c, width),
         }
+    }
 
+    /// [`Buffer::write_char_slow`] for a character `char_width` columns wide,
+    /// which may scroll. Out of line so that combining marks do not pay for
+    /// the frame it needs.
+    #[inline(never)]
+    fn write_advancing_char(&mut self, c: char, char_width: u16) {
         let cursor_col = self.grid.cursor().position.col;
         let cursor_row = self.grid.cursor().position.row;
         let wrap_pending = self.grid.cursor().wrap_pending;
         let auto_wrap = self.grid.auto_wrap();
         let scroll_bottom = self.grid.effective_scroll_region().bottom;
         let max_col = self.grid.dimensions().cols;
-        // A codepoint that joins the previous grapheme cluster takes no new
-        // column, so it can never wrap or scroll.
-        let char_width = width.unwrap_or(0);
-
         // Determine if this write will cause scrolling.
         // With pending wrap behavior:
         // - If wrap_pending is true, the next non-zero-width char triggers deferred wrap
@@ -1849,7 +1851,7 @@ impl Buffer {
         // written as a placeholder without wrapping, so it never scrolls.
         let wide_wraps =
             char_width > 1 && max_col >= char_width && cursor_col + char_width > max_col;
-        let will_scroll = if char_width == 0 || !auto_wrap {
+        let will_scroll = if !auto_wrap {
             false
         } else if wrap_pending || wide_wraps {
             cursor_row == scroll_bottom
@@ -1862,7 +1864,7 @@ impl Buffer {
         }
 
         // Saving rows leaves the grid as it was, so the width still holds.
-        self.grid.write_measured_char_slow(c, width);
+        self.grid.write_measured_char_slow(c, Some(char_width));
     }
 
     /// Write a contiguous printable ASCII span, saving scrolled rows to history.

@@ -53,6 +53,8 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Changed
 
+- The VT core does less work per character again: scrolling text takes 8%
+  fewer instructions, plain ASCII 5% and combining marks 22%.
 - **Breaking for scripts:** control input must name its pane (#241).
   `send_text`, `send_key`, `send_raw`, `run_command` and
   `run_command_and_wait` without a `target` are refused with code 16
