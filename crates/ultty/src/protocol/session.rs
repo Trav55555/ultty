@@ -187,6 +187,8 @@ pub struct NativeSession {
     scroll_offsets: HashMap<RegionId, (f32, f32)>,
     /// Animated scroll targets: region_id -> (target_x, target_y).
     scroll_targets: HashMap<RegionId, (f32, f32)>,
+    /// When animated scrolling last stepped; `None` while nothing scrolls.
+    scroll_stepped_at: Option<std::time::Instant>,
     /// Active content streams: region_id -> stream_id.
     active_streams: HashMap<RegionId, u32>,
     /// Pending clipboard get request.
@@ -359,6 +361,7 @@ impl NativeSession {
             focused_region: None,
             scroll_offsets: HashMap::new(),
             scroll_targets: HashMap::new(),
+            scroll_stepped_at: None,
             active_streams: HashMap::new(),
             pending_clipboard_get: false,
             pending_clipboard_set: None,
@@ -840,19 +843,30 @@ impl NativeSession {
         self.active_streams.contains_key(&region_id)
     }
 
-    /// Advance animated scroll positions toward their targets.
+    /// Advance animated scroll positions toward their targets by the time
+    /// since the last step.
     /// Returns `true` if any animations are still active (needs another frame).
-    pub fn update_scroll_animations(&mut self) -> bool {
-        let stepped = !self.scroll_targets.is_empty();
+    pub fn update_scroll_animations(&mut self, now: std::time::Instant) -> bool {
+        use crate::animation::{eased_fraction, REFERENCE_FRAME};
         const LERP_FACTOR: f32 = 0.15;
         const EPSILON: f32 = 0.5;
+
+        if self.scroll_targets.is_empty() {
+            self.scroll_stepped_at = None;
+            return false;
+        }
+        let elapsed = self
+            .scroll_stepped_at
+            .replace(now)
+            .map_or(REFERENCE_FRAME, |last| now.saturating_duration_since(last));
+        let fraction = eased_fraction(LERP_FACTOR, elapsed);
 
         let mut done = Vec::new();
         let mut notify = Vec::new();
         for (&id, &(tx, ty)) in &self.scroll_targets {
             let (cx, cy) = self.scroll_offsets.get(&id).copied().unwrap_or((0.0, 0.0));
-            let nx = cx + (tx - cx) * LERP_FACTOR;
-            let ny = cy + (ty - cy) * LERP_FACTOR;
+            let nx = cx + (tx - cx) * fraction;
+            let ny = cy + (ty - cy) * fraction;
             // Snap when close, and also when the value is not finite: a NaN
             // or infinite offset would otherwise never converge.
             let nx = if !nx.is_finite() || (nx - tx).abs() < EPSILON {
@@ -883,13 +897,11 @@ impl NativeSession {
         for (id, sx, sy) in notify {
             let _ = self.send_scroll_event(id, sx, sy);
         }
-        if !self.scroll_targets.is_empty() {
-            self.mark_scroll_animation_changed();
+        if self.scroll_targets.is_empty() {
+            self.scroll_stepped_at = None;
         }
-        if stepped {
-            // Offsets moved, and with them the regions' bounds.
-            self.mark_shown_changed();
-        }
+        self.mark_scroll_animation_changed();
+        self.mark_shown_changed();
         !self.scroll_targets.is_empty()
     }
 
@@ -970,11 +982,8 @@ impl NativeSession {
             self.style_animations.remove(&id);
         }
 
-        let active = !self.style_animations.is_empty();
-        if active {
-            self.mark_animation_visual_changed();
-        }
-        active
+        self.mark_animation_visual_changed();
+        !self.style_animations.is_empty()
     }
 
     /// Linearly interpolate between two u8 values.
@@ -1648,14 +1657,20 @@ mod tests {
         session.scroll_offsets.insert(id, (0.0, 0.0));
         session.scroll_targets.insert(id, (100.0, 200.0));
 
-        // Run animation until convergence
+        let mut now = std::time::Instant::now();
         let mut iterations = 0;
-        while session.update_scroll_animations() {
+        while session.update_scroll_animations(now) {
+            session.clear_render_dirty();
+            now += std::time::Duration::from_millis(4);
             iterations += 1;
             if iterations > 200 {
                 panic!("Scroll animation did not converge");
             }
         }
+        assert!(
+            session.is_render_dirty(),
+            "the step that reaches the target is drawn too"
+        );
 
         let (x, y) = session.scroll_offset(id);
         assert_eq!(x, 100.0);
@@ -1666,7 +1681,38 @@ mod tests {
     #[test]
     fn scroll_no_animation_when_no_targets() {
         let mut session = make_session();
-        assert!(!session.update_scroll_animations());
+        assert!(!session.update_scroll_animations(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn scrolling_covers_the_same_distance_at_any_frame_rate() {
+        let scrolled_after_100_ms = |step_ms: u64| {
+            let mut session = make_session();
+            let id = RegionId::new(1);
+            session.scroll_targets.insert(id, (0.0, 10_000.0));
+            let start = std::time::Instant::now();
+            for ms in (0..=96).step_by(step_ms as usize) {
+                session.update_scroll_animations(start + std::time::Duration::from_millis(ms));
+            }
+            session.scroll_offset(id).1
+        };
+        let (at_60_hz, at_240_hz) = (scrolled_after_100_ms(16), scrolled_after_100_ms(4));
+        assert!(at_60_hz > 1_000.0);
+        assert!((at_60_hz - at_240_hz).abs() < 5.0, "{at_60_hz} {at_240_hz}");
+    }
+
+    #[test]
+    fn a_new_scroll_does_not_count_the_idle_time_before_it() {
+        let mut session = make_session();
+        let id = RegionId::new(1);
+        let start = std::time::Instant::now();
+        session.scroll_targets.insert(id, (0.0, 0.1));
+        assert!(!session.update_scroll_animations(start));
+        assert!(!session.update_scroll_animations(start));
+
+        session.scroll_targets.insert(id, (0.0, 1_000.0));
+        assert!(session.update_scroll_animations(start + std::time::Duration::from_secs(9)));
+        assert!(session.scroll_offset(id).1 < 200.0);
     }
 
     #[test]
@@ -3751,7 +3797,7 @@ mod tests {
             })
             .unwrap();
         assert!(moved(&session), "a scroll");
-        session.update_scroll_animations();
+        session.update_scroll_animations(std::time::Instant::now());
         assert!(moved(&session), "a scroll animation step");
 
         run_frame(&mut session, 2, vec![create_surface(5, 2)]);

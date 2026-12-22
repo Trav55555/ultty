@@ -1,4 +1,7 @@
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
 use super::super::{DeferredImageRender, NativeResourceKey, Renderer, Vertex};
+use super::animation::{bounce_position, spinner_frame, EasedValue};
 
 impl Renderer {
     #[allow(clippy::too_many_arguments)]
@@ -28,36 +31,20 @@ impl Renderer {
                 // Compute the effective fill width
                 let target_value = progress.value.clamp(0.0, 1.0);
                 let display_value = if progress.indeterminate {
-                    self.has_animations = true;
-                    // Bouncing bar: time-based position
-                    let t = (std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as f32)
-                        / 1000.0;
-                    // Ping-pong between 0 and 1
-                    let phase = (t * 1.5) % 2.0;
-                    if phase < 1.0 {
-                        phase
-                    } else {
-                        2.0 - phase
-                    }
+                    self.schedule_progress_frame(Instant::now());
+                    let clock = SystemTime::now().duration_since(UNIX_EPOCH);
+                    bounce_position(clock.unwrap_or_default())
                 } else if progress.animated {
-                    self.has_animations = true;
-                    // Lerp stored value toward target
-                    let current = self
+                    let now = Instant::now();
+                    let value = self
                         .animated_progress
-                        .get(&resource)
-                        .copied()
-                        .unwrap_or(target_value);
-                    let lerped = current + (target_value - current) * 0.1;
-                    let lerped = if (lerped - target_value).abs() < 0.001 {
-                        target_value
-                    } else {
-                        lerped
-                    };
-                    self.animated_progress.insert(resource, lerped);
-                    lerped
+                        .entry(resource)
+                        .or_insert_with(|| EasedValue::settled(target_value));
+                    let shown = value.step(target_value, now);
+                    if value.is_moving() {
+                        self.schedule_progress_frame(now);
+                    }
+                    shown
                 } else {
                     target_value
                 };
@@ -213,14 +200,10 @@ impl Renderer {
                     ultty_protocol::SpinnerStyle::Line => LINE_FRAMES,
                     ultty_protocol::SpinnerStyle::Bounce => BOUNCE_FRAMES,
                 };
-                let frame_idx = (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    / 80) as usize
-                    % frames.len();
-                let spinner_char = frames[frame_idx];
-                self.has_animations = true;
+                let clock = SystemTime::now().duration_since(UNIX_EPOCH);
+                let (frame, wait) = spinner_frame(clock.unwrap_or_default(), frames.len());
+                let spinner_char = frames[frame];
+                self.schedule_native_animation(Instant::now(), wait);
 
                 let fg_color = region_style
                     .fg

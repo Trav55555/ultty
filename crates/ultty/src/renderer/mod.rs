@@ -302,10 +302,12 @@ pub struct Renderer {
     image_cache: image_cache::ImageCache<CachedImageTexture>,
     /// Cached image textures, scoped to their native application session.
     native_image_cache: std::collections::HashMap<NativeResourceKey, CachedImageTexture>,
-    /// Animated progress: region_id -> current displayed value (lerped toward target)
-    animated_progress: std::collections::HashMap<NativeResourceKey, f32>,
-    /// Whether active animations exist (spinners, animated progress)
-    has_animations: bool,
+    /// Animated progress bars' displayed values, easing toward their targets.
+    animated_progress:
+        std::collections::HashMap<NativeResourceKey, native_render::animation::EasedValue>,
+    /// When the native scene last built next looks different because of an
+    /// animated widget in it.
+    native_animation_due: Option<std::time::Instant>,
     /// Cached native session GPU buffers.
     cached_native_buffers: NativeBufferCache,
     /// The glyph atlas epoch those buffers' UVs belong to.
@@ -820,7 +822,7 @@ impl Renderer {
             image_cache: image_cache::ImageCache::new(),
             native_image_cache: std::collections::HashMap::new(),
             animated_progress: std::collections::HashMap::new(),
-            has_animations: false,
+            native_animation_due: None,
             cached_native_buffers: NativeBufferCache::default(),
             cached_native_atlas_epoch: 0,
             cached_native_surfaces: Vec::new(),
@@ -956,7 +958,7 @@ impl Renderer {
             image_cache: image_cache::ImageCache::new(),
             native_image_cache: std::collections::HashMap::new(),
             animated_progress: std::collections::HashMap::new(),
-            has_animations: false,
+            native_animation_due: None,
             cached_native_buffers: NativeBufferCache::default(),
             cached_native_atlas_epoch: 0,
             cached_native_surfaces: Vec::new(),
@@ -2358,24 +2360,25 @@ impl Renderer {
         indices.push(base_idx + 3);
     }
 
-    /// Check if there are active animations that require continuous redraw.
-    ///
-    /// Also true when the glyph atlas skipped a glyph this frame (it was
-    /// full and eviction is deferred to the next frame), so the caller
-    /// should draw another frame to fill it in.
-    pub fn has_active_animations(&self) -> bool {
-        self.has_animations || self.text_renderer.frame_incomplete()
-    }
-
     /// True when the last frame skipped at least one glyph because the atlas
     /// was full; the next frame will evict and draw it, so schedule one.
     pub fn frame_incomplete(&self) -> bool {
         self.text_renderer.frame_incomplete()
     }
 
-    /// Reset animation flags for this frame. Call at the start of each render.
-    pub fn reset_animation_flags(&mut self) {
-        self.has_animations = false;
+    /// When an animated widget (spinner, moving progress bar) in the native
+    /// scene last built needs its next frame, or `None` when nothing moves.
+    pub fn native_animation_due(&self) -> Option<std::time::Instant> {
+        self.native_animation_due
+    }
+
+    /// Have the next frame rebuild the native scene if an animated widget in
+    /// it is due by `now`. Call before each frame: the due time is spent even
+    /// if the frame no longer shows that widget.
+    pub fn expire_native_animation(&mut self, now: std::time::Instant) {
+        if self.native_animation_due.is_some_and(|due| due <= now) {
+            self.clear_cached_native_buffers();
+        }
     }
 }
 

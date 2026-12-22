@@ -549,6 +549,7 @@ impl Viewer {
             tab_bar: Some(&self.tab_bar),
             ..OverlayState::default()
         };
+        renderer.expire_native_animation(Instant::now());
         renderer.render_panes(&view, &panes, &overlay);
         if !panes.is_empty() {
             if let Some(path) = self.options.screenshot.take() {
@@ -1033,6 +1034,15 @@ impl Viewer {
     }
 }
 
+/// When the last frame needs another without any change from the host: to
+/// fill in glyphs it skipped, or for a widget the terminal animates.
+fn next_animated_frame(renderer: &Renderer) -> Option<Instant> {
+    if renderer.frame_incomplete() {
+        return Some(Instant::now());
+    }
+    renderer.native_animation_due()
+}
+
 impl ApplicationHandler<()> for Viewer {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.window.is_none() {
@@ -1052,12 +1062,8 @@ impl ApplicationHandler<()> for Viewer {
             events.exit();
             return;
         }
-        if self
-            .renderer
-            .as_ref()
-            .is_some_and(Renderer::has_active_animations)
-        {
-            let tick = self.last_draw + Duration::from_millis(16);
+        if let Some(due) = self.renderer.as_ref().and_then(next_animated_frame) {
+            let tick = due.max(self.last_draw + Duration::from_millis(16));
             let tick = if now >= tick {
                 if let Some(window) = &self.window {
                     window.request_redraw();

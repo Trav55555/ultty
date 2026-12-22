@@ -263,7 +263,7 @@ Current dated reports:
 | Input latency | < 10ms (3.6 ms keypress to pixel on a Tesla T4 under X11, idle) |
 | Memory (terminal) | < 50MB |
 
-A keystroke's echo is drawn without waiting for the 16 ms frame interval. Key
+A keystroke's echo is drawn without waiting for the frame interval. Key
 press to pixels on screen was measured on a Tesla T4 under X11 (XTest
 injection, then polling the window's pixels): 3.6 ms median idle, level with
 Alacritty, 5.5 ms under 10 MiB/s of output and 22 ms under maximum output

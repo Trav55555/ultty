@@ -7,6 +7,7 @@ use super::{DeferredImageRender, Renderer, Vertex};
 use crate::scene::geometry;
 use crate::scene::text_layout::{next_display_width_chunk_end, wrap_line};
 
+pub(super) mod animation;
 mod borders;
 mod cache;
 mod images;

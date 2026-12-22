@@ -40,6 +40,7 @@ compile_error!(
 #[cfg(feature = "gui")]
 pub mod a11y;
 pub mod action;
+mod animation;
 pub mod command_palette;
 pub mod config;
 #[cfg(feature = "gui")]
