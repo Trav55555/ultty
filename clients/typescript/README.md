@@ -5,7 +5,7 @@ Zero-dependency TypeScript client, binary v1 wire codec, and Ink-style declarati
 ## Features
 
 - **Binary protocol v1 codec (`src/codec.ts`)** — byte-for-byte compatible with `crates/ultty-protocol`, verified against every vector in [`crates/ultty-protocol/tests/conformance/v1.json`](../../crates/ultty-protocol/tests/conformance/v1.json).
-- **Async Unix socket client (`src/client.ts`)** — connects via `ULTTY_SOCKET`, negotiates protocol version and capabilities, batches atomic frames (`beginFrame` / `endFrame`), answers keepalive `Ping`s automatically, and emits terminal events.
+- **Async Unix socket client (`src/client.ts`)** — connects via `ULTTY_SOCKET`, negotiates protocol version and capabilities, batches atomic frames (`beginFrame` / `endFrame`), answers keepalive `Ping`s automatically, and emits terminal events. The terminal's `Error` replies arrive as `"message"`, and as `"error"` when you listen for it.
 - **Ink-style declarative tree (`src/ink.ts`)** — build flex UIs with `Box` and `Text` that render natively inside Ultty and fall back to styled ANSI output in every other terminal (or inside `tmux`/`screen`).
 
 ## Usage

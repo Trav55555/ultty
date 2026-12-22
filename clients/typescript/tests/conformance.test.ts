@@ -520,3 +520,51 @@ describe("UlttyClient and Ink-style renderer", () => {
     assert.ok(renderAnsi(node, 40).includes("╰"));
   });
 });
+
+describe("terminal Error messages", () => {
+  it("do not end a process that has no error listener", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ultty-ts-error-"));
+    const sockPath = path.join(tmpDir, "ultty.sock");
+    let peer: net.Socket | undefined;
+    const server = net.createServer((conn) => {
+      peer = conn;
+      conn.once("data", () => {
+        conn.write(
+          Buffer.concat([
+            encodeTerminalMessage({
+              type: "server_hello",
+              version: PROTOCOL_VERSION,
+              capabilities: 0,
+            }),
+            encodeTerminalMessage({
+              type: "session_ready",
+              sessionId: 1n,
+              rootRegion: ROOT_REGION,
+              width: 80,
+              height: 24,
+            }),
+          ]),
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    try {
+      const client = await UlttyClient.connect({ socketPath: sockPath });
+      const refusal = { type: "error", code: 404, message: "no region" } as const;
+      const next = (event: string) =>
+        new Promise((resolve) => client.once(event, resolve));
+
+      const message = next("message");
+      peer!.write(encodeTerminalMessage(refusal));
+      assert.deepEqual(await message, refusal);
+
+      const error = next("error");
+      peer!.write(encodeTerminalMessage(refusal));
+      assert.deepEqual(await error, refusal);
+      client.close();
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
