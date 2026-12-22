@@ -44,14 +44,14 @@ impl AnsiParser {
                 if self.osc_discard {
                     return;
                 }
-                if self.osc_buffer.starts_with(b"7501;")
-                    && self.osc_buffer.len() + 1 + 3 > crate::program_status::MAX_SEQUENCE_BYTES
-                {
+                let too_long = self.osc_buffer.len() >= MAX_STRING_BUFFER
+                    || (self.osc_buffer.starts_with(b"7501;")
+                        && self.osc_buffer.len() + 1 + 3
+                            > crate::program_status::MAX_SEQUENCE_BYTES);
+                if too_long {
                     self.osc_discard = true;
-                } else if self.osc_buffer.len() < MAX_STRING_BUFFER {
-                    self.osc_buffer.push(byte);
                 } else {
-                    self.reset();
+                    self.osc_buffer.push(byte);
                 }
             }
         }
@@ -69,7 +69,7 @@ impl AnsiParser {
                 self.reset();
             }
             _ if self.osc_discard => {
-                // An oversized report stays discarded through embedded
+                // An oversized string stays discarded through embedded
                 // escapes until its terminator, rather than printing its tail.
                 self.state = if byte == 0x1b {
                     State::OscStringEsc

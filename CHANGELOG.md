@@ -235,6 +235,28 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 
 ### Fixed
 
+- Saving a default `config.toml` that does not parse no longer resets a
+  running Ultty to the defaults, which could also drop scrollback for good.
+  The settings in use stay and a notification says what is wrong.
+- Pasting in the attach viewer strips escape and C1 controls as the app does,
+  so clipboard text cannot end a bracketed paste early and run a command.
+- Running out of file descriptors no longer ends `ultty-session` and its
+  programs, or leaves the control or native socket deaf. A tab takes at most
+  64 native sessions and the control socket 256 clients, which have 30 s to
+  send their request.
+- Memory a program can make Ultty hold is bounded in three more places:
+  replies to queries it never reads (keys still get through), native images
+  (256 MiB per session), and native labels, metadata and semantics, which
+  count toward the 64 MiB text limit.
+- An OSC string over 64 KiB is dropped whole instead of printing its tail.
+- A native message without its optional last field is no longer misread when
+  another follows it, and a broken in-band string ending in `ESC ESC \` no
+  longer swallows the messages after it.
+- Luau apps: a child list that contains itself is an error instead of a
+  crash, a long linked list in the state survives a reload, and an `app`
+  table's metatable cannot run code outside the time limit.
+- TypeScript client: an `Error` from the terminal no longer ends a process
+  that does not listen for `"error"`.
 - Native spinners and moving progress bars animate in the main window. They
   were drawn once and stood still until something else changed the scene. The
   indeterminate bar's highlight also moves now: its clock was too coarse to

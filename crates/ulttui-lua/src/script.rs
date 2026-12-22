@@ -350,8 +350,7 @@ impl Script {
             Some(init) => {
                 // A copy, so an init that changes `prev` and then fails (or
                 // whose view fails) leaves the running version's state alone.
-                let prev = deep_copy(&self.lua, &self.state, &mut HashMap::new())
-                    .map_err(|e| e.to_string())?;
+                let prev = deep_copy(&self.lua, &self.state).map_err(|e| e.to_string())?;
                 let (state, cmds): (Value, Value) = self
                     .guarded(|| init.call(prev))
                     .map_err(|e| format!("init: {}", describe_error(&e)))?;
@@ -473,27 +472,33 @@ impl Script {
     }
 }
 
-/// Copy tables recursively (sharing and cycles preserved; metatables and
-/// non-table values are shared).
-fn deep_copy(
-    lua: &Lua,
-    value: &Value,
-    seen: &mut HashMap<*const std::ffi::c_void, Table>,
-) -> mlua::Result<Value> {
-    let Value::Table(table) = value else {
-        return Ok(value.clone());
+/// Copy a table and the tables in it (sharing and cycles preserved;
+/// metatables and non-table values are shared). Tables wait in a list
+/// rather than on the stack, so a long linked list cannot exhaust it.
+fn deep_copy(lua: &Lua, value: &Value) -> mlua::Result<Value> {
+    let mut seen: HashMap<*const std::ffi::c_void, Table> = HashMap::new();
+    let mut pending: Vec<(Table, Table)> = Vec::new();
+    let mut copy_of = |value: Value, pending: &mut Vec<(Table, Table)>| {
+        let Value::Table(table) = value else {
+            return Ok(value);
+        };
+        if let Some(copy) = seen.get(&table.to_pointer()) {
+            return Ok(Value::Table(copy.clone()));
+        }
+        let copy = lua.create_table()?;
+        seen.insert(table.to_pointer(), copy.clone());
+        pending.push((table, copy.clone()));
+        mlua::Result::Ok(Value::Table(copy))
     };
-    if let Some(copy) = seen.get(&table.to_pointer()) {
-        return Ok(Value::Table(copy.clone()));
+    let root = copy_of(value.clone(), &mut pending)?;
+    while let Some((table, copy)) = pending.pop() {
+        for pair in table.pairs::<Value, Value>() {
+            let (k, v) = pair?;
+            copy.raw_set(copy_of(k, &mut pending)?, copy_of(v, &mut pending)?)?;
+        }
+        copy.set_metatable(table.metatable())?;
     }
-    let copy = lua.create_table()?;
-    seen.insert(table.to_pointer(), copy.clone());
-    for pair in table.pairs::<Value, Value>() {
-        let (k, v) = pair?;
-        copy.raw_set(deep_copy(lua, &k, seen)?, deep_copy(lua, &v, seen)?)?;
-    }
-    copy.set_metatable(table.metatable())?;
-    Ok(Value::Table(copy))
+    Ok(root)
 }
 
 fn app_fns(value: Value) -> Result<AppFns, String> {
@@ -505,7 +510,7 @@ fn app_fns(value: Value) -> Result<AppFns, String> {
     };
     check_app_table(&table)?;
     let function = |name: &str| -> Result<Option<Function>, String> {
-        match table.get::<Value>(name).map_err(|e| e.to_string())? {
+        match table.raw_get::<Value>(name).map_err(|e| e.to_string())? {
             Value::Nil => Ok(None),
             Value::Function(f) => Ok(Some(f)),
             other => Err(format!(
@@ -516,7 +521,7 @@ fn app_fns(value: Value) -> Result<AppFns, String> {
     };
     let view = function("view")?.ok_or("the app has no `view` function")?;
     let mut every = Vec::new();
-    match table.get::<Value>("every").map_err(|e| e.to_string())? {
+    match table.raw_get::<Value>("every").map_err(|e| e.to_string())? {
         Value::Nil => {}
         Value::Table(timers) => {
             for pair in timers.pairs::<Value, Value>() {
@@ -551,7 +556,7 @@ fn app_fns(value: Value) -> Result<AppFns, String> {
     }
     let mut actions = std::collections::HashSet::new();
     match table
-        .get::<Value>("actions")
+        .raw_get::<Value>("actions")
         .map_err(|error| error.to_string())?
     {
         Value::Nil => {}

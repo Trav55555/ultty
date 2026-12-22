@@ -64,6 +64,11 @@ const MAX_IN_BAND_PENDING: usize = 16 * 1024 * 1024;
 /// queue without bound.
 const MAX_OUTBOUND: usize = 16 * 1024 * 1024;
 
+/// Most bytes waiting for the PTY past which query replies are dropped. A
+/// program that keeps asking and never reads would otherwise grow the queue
+/// without bound; the rest of [`MAX_OUTBOUND`] stays free for the user's keys.
+const MAX_REPLY_BACKLOG: usize = MAX_OUTBOUND / 2;
+
 /// After the PTY closes, how often and how many times the I/O thread pokes
 /// the UI so it can reap the child once the kernel reports the exit.
 const EXIT_POKE_INTERVAL: Duration = Duration::from_millis(20);
@@ -261,6 +266,19 @@ impl State {
     /// Whether query replies must wait for the UI's in-band answer.
     fn holds_responses(&self) -> bool {
         self.in_band_open || self.in_band_broken || !self.in_band.is_empty()
+    }
+
+    /// Queue a query reply, or drop it past [`MAX_REPLY_BACKLOG`].
+    fn queue_reply(&mut self, reply: &[u8], hold: bool) {
+        let waiting = self.outbound.len() + self.held_responses.len();
+        if waiting + reply.len() > MAX_REPLY_BACKLOG {
+            return;
+        }
+        if hold {
+            self.held_responses.extend_from_slice(reply);
+        } else {
+            self.outbound.extend_from_slice(reply);
+        }
     }
 
     fn has_in_band(&self) -> bool {
@@ -1233,11 +1251,7 @@ fn read_and_parse(
     }
     let hold = state.holds_responses();
     for response in state.terminal.take_responses() {
-        if hold {
-            state.held_responses.extend_from_slice(&response);
-        } else {
-            state.outbound.extend_from_slice(&response);
-        }
+        state.queue_reply(&response, hold);
     }
     let has_outbound = !state.outbound.is_empty();
     let urgent =
@@ -2027,6 +2041,25 @@ mod status_and_submission_tests {
         event_loop.send_input(b"editable").unwrap();
         assert!(event_loop.submit_shell_command("true").is_err());
         assert!(event_loop.shared.lock().shell_commands.pending.is_none());
+    }
+
+    #[test]
+    fn unread_query_replies_are_bounded_and_leave_room_for_keys() {
+        let mut event_loop = quiet();
+        let reply = [b'r'; 4096];
+        for hold in [false, true] {
+            for _ in 0..2 * MAX_OUTBOUND / reply.len() {
+                event_loop.shared.lock().queue_reply(&reply, hold);
+            }
+            let mut state = event_loop.shared.lock();
+            assert!(state.outbound.len() + state.held_responses.len() <= MAX_REPLY_BACKLOG);
+            state.outbound.clear();
+        }
+        assert_eq!(
+            event_loop.shared.lock().held_responses.len(),
+            MAX_REPLY_BACKLOG
+        );
+        event_loop.send_input(b"\x03").unwrap();
     }
 
     #[test]

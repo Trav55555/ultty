@@ -31,6 +31,7 @@ use crate::grid::{
     MouseButton as TerminalMouseButton, MouseModifiers, SelectionMode, SelectionPoint,
 };
 use crate::keys::{self, KeyAction, KeyInput, KeyModes, Mods};
+use crate::paste::paste_payload;
 use crate::renderer::{OverlayState, PaneDraw, PaneInfo, Renderer};
 use crate::scene::view::NativeRenderSource;
 use crate::tabs::{TabBarState, TitleButton};
@@ -602,8 +603,8 @@ impl Viewer {
                 },
             );
         } else {
-            let data = if paste && pane.terminal.modes().bracketed_paste {
-                format!("\x1b[200~{text}\x1b[201~").into_bytes()
+            let data = if paste {
+                paste_payload(&text, pane.terminal.modes().bracketed_paste)
             } else {
                 text.into_bytes()
             };

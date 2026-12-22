@@ -424,7 +424,12 @@ limits:
 - **Per session: 64 MiB.** A `SetContent` or `AppendContent` that would take
   the text of all the session's regions past 64 MiB is refused: the region
   keeps its content and the app gets `Error` 400. Deleting regions or
-  replacing their content frees room.
+  replacing their content frees room. Widget labels, region metadata and the
+  strings in semantics count as text.
+- **Images, per session: 256 MiB** of image data, refused the same way.
+- **Per-region state.** `Subscribe`, `StreamStart` and `Scroll` may name a
+  region before it exists, for at most `MAX_REGION_COUNT` regions each; one
+  more is `Error` 400.
 
 ### 8.3 Rich Text Content
 

@@ -120,6 +120,8 @@ pub struct NativeSession {
     /// Upper bound on the bytes of text in `scene`; see
     /// [`NativeSession::admit_text`].
     text_bytes_bound: usize,
+    /// The same for image data; see [`NativeSession::admit_image`].
+    image_bytes_bound: usize,
     /// Layout engine.
     layout: LayoutEngine,
     /// Last computed layout, reused on content/style/scroll-only frames when neither
@@ -329,6 +331,7 @@ impl NativeSession {
             pane: None,
             scene,
             text_bytes_bound: 0,
+            image_bytes_bound: 0,
             layout: LayoutEngine::new(),
             cached_layout: None,
             link,
@@ -3193,6 +3196,79 @@ mod tests {
 
         assert_eq!(region_text_len(&session, RegionId::new(count as u32)), 0);
         assert_eq!(session.recent_protocol_errors().count(), 1);
+    }
+
+    #[test]
+    fn session_images_and_labels_are_capped() {
+        let mut session = make_session();
+        negotiate_all_test_capabilities(&mut session);
+        let side = 1024;
+        let bytes = (side * side * 4) as usize;
+        let fits = content_limits::MAX_SESSION_IMAGE_BYTES / bytes;
+        for n in 1..=fits + 1 {
+            let id = RegionId::new(n as u32);
+            create_text_region(&mut session, id);
+            session
+                .handle_message(AppMessage::SetContent {
+                    id,
+                    content: Content::Widget(ultty_protocol::WidgetContent::Image(
+                        ultty_protocol::ImageWidget {
+                            data: vec![0; bytes],
+                            width: side,
+                            height: side,
+                            scale: ultty_protocol::ImageScale::Fit,
+                        },
+                    )),
+                })
+                .unwrap();
+        }
+        let held: usize = session
+            .scene
+            .iter_all()
+            .map(|region| content_limits::image_bytes(&region.content))
+            .sum();
+        assert_eq!(held, fits * bytes);
+        assert_eq!(session.recent_protocol_errors().count(), 1);
+
+        let id = RegionId::new(1);
+        let limit = content_limits::MAX_SESSION_TEXT_BYTES;
+        assert!(session.admit_text(limit - 10));
+        session.scene.get_mut(id).unwrap().metadata = vec![("k".into(), "v".repeat(limit - 11))];
+        session
+            .handle_message(AppMessage::SetContent {
+                id,
+                content: Content::Widget(ultty_protocol::WidgetContent::Button(
+                    ultty_protocol::ButtonWidget::new("a label too long to fit"),
+                )),
+            })
+            .unwrap();
+        assert_eq!(session.recent_protocol_errors().count(), 2);
+    }
+
+    #[test]
+    fn state_for_regions_that_do_not_exist_is_bounded() {
+        let mut session = make_session();
+        negotiate_all_test_capabilities(&mut session);
+        let max = ultty_protocol::MAX_REGION_COUNT;
+        for n in 1..=max as u32 + 5 {
+            let id = RegionId::new(n);
+            for message in [
+                AppMessage::Subscribe { id, events: 1 },
+                AppMessage::StreamStart { id, stream_id: 1 },
+                AppMessage::Scroll {
+                    id,
+                    x: 0.0,
+                    y: 1.0,
+                    animate: true,
+                },
+            ] {
+                let _ = session.handle_message(message);
+            }
+        }
+        assert!(session.subscriptions.len() <= max);
+        assert!(session.active_streams.len() <= max);
+        assert!(session.scroll_offsets.len() <= max);
+        assert!(session.scroll_targets.len() <= max);
     }
 
     // ── Inline surfaces (ADR 0020 slice 2) ──────────────────────────

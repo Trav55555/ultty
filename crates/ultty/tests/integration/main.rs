@@ -6,6 +6,7 @@ mod tmux_server;
 mod app_compat;
 mod app_tests;
 mod config_reload;
+mod fd_exhaustion;
 mod prompt_sp;
 mod proptest_ansi;
 mod self_check;

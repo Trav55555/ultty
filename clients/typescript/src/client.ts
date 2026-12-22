@@ -143,8 +143,7 @@ export class UlttyClient extends EventEmitter {
       client.viewportHeight = ready.height;
       client.handshakeComplete = true;
       for (const queued of client.handshakeQueue.splice(0)) {
-        client.emit("message", queued);
-        client.emit(queued.type, queued);
+        client.dispatch(queued);
       }
       return client;
     } catch (err) {
@@ -354,10 +353,20 @@ export class UlttyClient extends EventEmitter {
       } else if (!this.handshakeComplete) {
         this.handshakeQueue.push(msg);
       } else {
-        this.emit("message", msg);
-        this.emit(msg.type, msg);
+        this.dispatch(msg);
       }
     }
+  }
+
+  /**
+   * Emit a message as `"message"` and under its type. Node throws for an
+   * `"error"` event nobody listens to, and the terminal's `Error` answers an
+   * ordinary mistake, so that one is only emitted when someone listens.
+   */
+  private dispatch(msg: TerminalMessage): void {
+    this.emit("message", msg);
+    if (msg.type === "error" && this.listenerCount("error") === 0) return;
+    this.emit(msg.type, msg);
   }
 
   private onClose(): void {

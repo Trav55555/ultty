@@ -154,13 +154,14 @@ impl App {
 
     /// Reload configuration from disk and apply it across every open window.
     pub(super) fn reload_config(&mut self) {
-        let mut new_config = match Config::load_with_options(
+        let mut new_config = match Config::reload(
             self.shared.config_path.as_deref(),
             &self.shared.config_overrides,
         ) {
             Ok(config) => config,
             Err(err) => {
                 tracing::warn!("Failed to reload configuration: {err}");
+                Self::show_notification("Configuration not reloaded", &err.to_string());
                 return;
             }
         };

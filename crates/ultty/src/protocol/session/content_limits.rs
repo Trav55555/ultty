@@ -1,4 +1,4 @@
-//! Bounds on the text a session keeps in its scene.
+//! Bounds on what a session keeps in its scene.
 //!
 //! Each message is size-limited by the codec, but `AppendContent` adds up:
 //! without these bounds an app (or, in-band, a `cat`ed file or a remote
@@ -6,9 +6,12 @@
 //! a ring like scrollback, and a session's text as a whole has a ceiling
 //! (spec §8.2).
 
-use ultty_protocol::{Content, WidgetContent};
+use std::collections::HashMap;
+
+use ultty_protocol::{Content, RegionId, Semantics, WidgetContent};
 
 use super::NativeSession;
+use crate::scene::tree::MAX_REGIONS;
 
 /// A region whose text passes this many bytes drops its oldest text.
 pub(super) const MAX_REGION_TEXT_BYTES: usize = 4 * 1024 * 1024;
@@ -20,6 +23,10 @@ pub(super) const TRIMMED_REGION_TEXT_BYTES: usize = MAX_REGION_TEXT_BYTES / 4 * 
 /// Text across all of a session's regions. `SetContent` or `AppendContent`
 /// that would pass it is refused with a protocol error.
 pub(super) const MAX_SESSION_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Image data across all of a session's regions. `SetContent` that would
+/// pass it is refused with a protocol error.
+pub(super) const MAX_SESSION_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// How far past the cut a trim looks for a line break to cut after instead.
 const LINE_SEARCH_BYTES: usize = 64 * 1024;
@@ -33,8 +40,42 @@ pub(super) fn text_bytes(content: &Content) -> usize {
         Content::Widget(WidgetContent::Markdown(md)) => md.source.len(),
         Content::Widget(WidgetContent::Code(code)) => code.source.len(),
         Content::Widget(WidgetContent::Input(input)) => input.value.len() + input.placeholder.len(),
-        Content::Widget(_) => 0,
+        Content::Widget(WidgetContent::Progress(progress)) => string_bytes(&progress.label),
+        Content::Widget(WidgetContent::Spinner(spinner)) => string_bytes(&spinner.label),
+        Content::Widget(WidgetContent::Button(button)) => button.label.len(),
+        Content::Widget(WidgetContent::Image(_)) => 0,
     }
+}
+
+/// Bytes of image data `content` holds.
+pub(super) fn image_bytes(content: &Content) -> usize {
+    match content {
+        Content::Widget(WidgetContent::Image(image)) => image.data.len(),
+        _ => 0,
+    }
+}
+
+/// Bytes of region metadata, which count as text.
+pub(super) fn metadata_bytes(metadata: &[(String, String)]) -> usize {
+    metadata.iter().map(|(k, v)| k.len() + v.len()).sum()
+}
+
+/// Bytes of the strings in `semantics`, which count as text.
+pub(super) fn semantics_bytes(semantics: &Semantics) -> usize {
+    string_bytes(&semantics.label)
+        + string_bytes(&semantics.description)
+        + string_bytes(&semantics.value_text)
+}
+
+fn string_bytes(text: &Option<String>) -> usize {
+    text.as_ref().map_or(0, String::len)
+}
+
+/// Whether `map` holds state for as many regions as a scene may have, and
+/// none yet for `id`. Such state may be set before its region exists, so the
+/// count is what bounds it.
+pub(super) fn is_full_for<V>(map: &HashMap<RegionId, V>, id: RegionId) -> bool {
+    map.len() >= MAX_REGIONS && !map.contains_key(&id)
 }
 
 /// Drop the oldest text of an appendable region once it passes
@@ -108,13 +149,34 @@ impl NativeSession {
             self.text_bytes_bound = self
                 .scene
                 .iter_all()
-                .map(|region| text_bytes(&region.content))
+                .map(|region| {
+                    text_bytes(&region.content)
+                        + metadata_bytes(&region.metadata)
+                        + semantics_bytes(region.semantics())
+                })
                 .sum();
         }
         if self.text_bytes_bound + added > MAX_SESSION_TEXT_BYTES {
             return false;
         }
         self.text_bytes_bound += added;
+        true
+    }
+
+    /// As [`Self::admit_text`], for image data and
+    /// [`MAX_SESSION_IMAGE_BYTES`].
+    pub(super) fn admit_image(&mut self, added: usize) -> bool {
+        if self.image_bytes_bound + added > MAX_SESSION_IMAGE_BYTES {
+            self.image_bytes_bound = self
+                .scene
+                .iter_all()
+                .map(|region| image_bytes(&region.content))
+                .sum();
+        }
+        if self.image_bytes_bound + added > MAX_SESSION_IMAGE_BYTES {
+            return false;
+        }
+        self.image_bytes_bound += added;
         true
     }
 }

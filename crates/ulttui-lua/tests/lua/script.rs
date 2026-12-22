@@ -185,6 +185,68 @@ fn app_rejects_unknown_fields_at_the_call() {
     );
 }
 
+#[test]
+fn a_child_list_that_contains_itself_is_an_error() {
+    let path = write(
+        "cyclic-children",
+        "return app { view = function() local t = {}; t[1] = t; return column { t } end }",
+    );
+    let mut script = Script::new(&path, ScriptOptions::default()).unwrap();
+    script.reload();
+    let error = script.error().unwrap();
+    assert!(error.contains("does a list contain itself?"), "{error}");
+}
+
+#[test]
+fn an_app_table_metatable_cannot_run_code_outside_the_time_limit() {
+    let path = write(
+        "looping-index",
+        "local t = { view = function() return text('x') end }
+         return setmetatable(t, { __index = function() while true do end end })",
+    );
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut script = Script::new(&path, ScriptOptions::default()).unwrap();
+        script.reload();
+        done.send(script.error()).unwrap();
+    });
+    let error = wait
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("loading the script ended");
+    assert_eq!(error, None);
+}
+
+#[test]
+fn a_long_linked_list_in_the_state_survives_a_reload() {
+    let source = |tag: &str| {
+        format!(
+            "return app {{
+               init = function(prev)
+                 if prev then return prev end
+                 local head = {{ last = true }}
+                 for _ = 1, 50000 do head = {{ next = head }} end
+                 head.self = head
+                 return head
+               end,
+               view = function(s)
+                 local n, at = 0, s
+                 while at.next do n += 1; at = at.next end
+                 return text('{tag} ' .. n .. ' ' .. tostring(s.self == s))
+               end }}"
+        )
+    };
+    let mut script = load("linked-state", &source("one"), ScriptOptions::default());
+    write("linked-state", &source("two"));
+    let outcome = script.reload();
+    assert!(
+        matches!(outcome, ulttui_lua::Reload::Loaded(_)),
+        "{:?}",
+        script.error()
+    );
+    let text = script.view().unwrap().text.clone();
+    assert_eq!(text.as_deref(), Some("two 50000 true"));
+}
+
 const RUNNER: &str = r#"
 return app {
   init = function() return { n = 0 } end,

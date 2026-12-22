@@ -1345,3 +1345,14 @@ fn printable_ascii_prefix_stops_at_the_first_other_byte() {
     assert_eq!(printable_ascii_prefix(b""), 0);
     assert_eq!(printable_ascii_prefix(b"~ !"), 3);
 }
+
+#[test]
+fn an_oversized_osc_is_dropped_whole_not_printed() {
+    for end in [&b"\x07"[..], b"\x1b\\"] {
+        let mut input = b"\x1b]52;c;".to_vec();
+        input.resize(200_000, b'A');
+        input.extend_from_slice(end);
+        input.push(b'z');
+        assert_eq!(parse(&input), vec![Action::Print('z')]);
+    }
+}

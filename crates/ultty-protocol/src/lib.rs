@@ -61,8 +61,8 @@ pub use actions::{
     REGION_ACTIONS_METADATA_KEY, REGION_WIDGET_ID_METADATA_KEY,
 };
 pub use codec::{
-    Decode, Encode, MAX_REGION_COUNT, MAX_SEMANTICS_STRING_LEN, MAX_SEMANTICS_TOTAL_BYTES,
-    MAX_SPAN_COUNT,
+    Decode, Encode, MAX_PAYLOAD_LEN, MAX_REGION_COUNT, MAX_SEMANTICS_STRING_LEN,
+    MAX_SEMANTICS_TOTAL_BYTES, MAX_SPAN_COUNT,
 };
 pub use content::{
     ButtonStyle, ButtonWidget, CodeWidget, Content, ImageScale, ImageWidget, InputWidget,

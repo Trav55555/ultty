@@ -207,11 +207,13 @@ impl Splitter {
                     }
                 }
                 SplitState::DiscardingEsc => {
-                    self.state = if b == b'\\' {
-                        other_start = i + 1;
-                        SplitState::Ground
-                    } else {
-                        SplitState::Discarding
+                    self.state = match b {
+                        b'\\' => {
+                            other_start = i + 1;
+                            SplitState::Ground
+                        }
+                        0x1b => SplitState::DiscardingEsc,
+                        _ => SplitState::Discarding,
                     };
                 }
             }
@@ -291,6 +293,16 @@ mod tests {
                 "split {split}"
             );
         }
+    }
+
+    #[test]
+    fn splitter_ends_a_broken_string_at_a_doubled_escape() {
+        let mut wire = [START, b"abc\x1bx\x1b\x1b\\"].concat();
+        wire.extend(encode_to_vec(b"next frame"));
+        wire.extend_from_slice(b"text");
+        let (payloads, other) = split_all(&[&wire]);
+        assert_eq!(payloads, vec![b"next frame".to_vec()]);
+        assert_eq!(other, b"text");
     }
 
     #[test]
