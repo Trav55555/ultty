@@ -119,6 +119,29 @@ impl Config {
         Self::from_table(raw, user_themes.as_deref())
     }
 
+    /// Load the configuration again for an app that is already running.
+    ///
+    /// Unlike [`Config::load_with_options`], a default config file that
+    /// cannot be read or parsed is an error, so the caller keeps what it
+    /// has: falling back to the defaults would undo the user's settings and
+    /// drop scrollback past the default limit. A file that does not exist
+    /// still gives the defaults.
+    pub fn reload(
+        config_path: Option<&std::path::Path>,
+        overrides: &[String],
+    ) -> Result<Self, ConfigError> {
+        Self::reload_from(config_path, Self::config_path(), overrides)
+    }
+
+    fn reload_from(
+        config_path: Option<&std::path::Path>,
+        default_path: Option<PathBuf>,
+        overrides: &[String],
+    ) -> Result<Self, ConfigError> {
+        let default_path = default_path.filter(|path| path.exists());
+        Self::load_with_options(config_path.or(default_path.as_deref()), overrides)
+    }
+
     fn from_table(
         raw: toml::Table,
         user_themes: Option<&std::path::Path>,
@@ -2562,6 +2585,27 @@ hotkey = "ctrl+grave"
             center.compute_geometry((0, 0), (1200, 800), 1.0),
             ((300, 200), (600, 400))
         );
+    }
+
+    #[test]
+    fn reload_refuses_a_broken_default_file_instead_of_using_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[behavior]\nscrollback_lines = 200000\n").unwrap();
+        let config = Config::reload_from(None, Some(path.clone()), &[]).unwrap();
+        assert_eq!(config.behavior.scrollback_lines, 200_000);
+
+        std::fs::write(&path, "[behavior]\nscrollback_lines = \"200000\n").unwrap();
+        assert!(matches!(
+            Config::reload_from(None, Some(path.clone()), &[]),
+            Err(ConfigError::Parse(_))
+        ));
+
+        std::fs::write(&path, b"\xff\xfe").unwrap();
+        assert!(matches!(
+            Config::reload_from(None, Some(path), &[]),
+            Err(ConfigError::Io(_))
+        ));
     }
 
     #[test]
