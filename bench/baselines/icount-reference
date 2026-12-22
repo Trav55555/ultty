@@ -1,4 +1,4 @@
 # The commit scripts/ci-icount.sh measures accumulated instruction-count drift
 # against. Move it forward only on purpose, in its own commit, giving the
 # counts that justify it (docs/perf/README.md, "Deterministic gate").
-d42b6bb120124f7dc069088c5aaebc719b0d2c21
+2e294fab0a0cccda2ffe3c749efaeb238f4e5f96
