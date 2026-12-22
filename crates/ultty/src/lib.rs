@@ -65,6 +65,7 @@ pub mod keys;
 pub mod local_time;
 pub mod logging;
 pub mod pane_layout;
+pub mod paste;
 #[cfg(feature = "gui")]
 pub mod renderer;
 pub mod scene;
