@@ -36,9 +36,9 @@ mod tests {
         assert_eq!(payload, b"\x1b[200~x[201~;touch PWNED\n\x1b[201~");
     }
 
+    /// ESC[200~, a raw ESC, and the 8-bit CSI (U+009B) followed by 201~.
     #[test]
     fn bracketed_paste_strips_escape_and_c1_controls() {
-        // ESC[200~, a raw ESC, and the 8-bit CSI (U+009B) followed by 201~.
         let payload = paste_payload("a\x1b[200~b\x1bc\u{9b}201~d\u{85}é\tz", true);
         assert_eq!(payload, "\x1b[200~a[200~bc201~dé\tz\x1b[201~".as_bytes());
     }
