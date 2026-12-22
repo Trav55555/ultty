@@ -1899,9 +1899,7 @@ impl ProcessState {
         client_key: usize,
         request: &ultty_protocol::control::ControlRequest,
     ) -> Option<ultty_protocol::control::ControlResponse> {
-        use ultty_protocol::control::{
-            ControlData, ControlRequest, ControlResponse, WaitCondition,
-        };
+        use ultty_protocol::control::{ControlRequest, ControlResponse, WaitCondition};
 
         let ControlRequest::WaitFor {
             pattern,
@@ -1936,13 +1934,6 @@ impl ProcessState {
                     Ok(matcher) => matcher,
                     Err(message) => return Some(ControlResponse::Error { code: 4, message }),
                 };
-                let initial_scan = self.find_wait_match_from(pane, &matcher, 0);
-                if let Some((line, col)) = initial_scan.matched {
-                    return Some(ControlResponse::Data(ControlData::WaitMatched {
-                        line,
-                        col,
-                    }));
-                }
                 let mut wait = PendingControlWait::new(
                     client_key,
                     pane,
@@ -1950,8 +1941,8 @@ impl ProcessState {
                     Duration::from_millis(*timeout_ms),
                     now,
                 );
-                if let Some((gen, top, cols, rewrites)) = initial_scan.state {
-                    wait.record_text_scan(gen, top, cols, rewrites);
+                if let Some(response) = self.wait_text_response(&mut wait) {
+                    return Some(response);
                 }
                 self.pending_control_waits.push(wait);
                 return None;
@@ -2044,52 +2035,15 @@ impl ProcessState {
             }
         }
 
-        let Some(terminal) = self.runtime.manager.terminal(wait.pane()) else {
+        if self.runtime.manager.terminal(wait.pane()).is_none() {
             return Some(ControlResponse::Error {
                 code: PANE_NOT_FOUND,
                 message: format!("Pane {} closed while waiting", wait.pane().raw()),
             });
-        };
+        }
 
-        if let Some(matcher) = wait.matcher() {
-            let generation = terminal.event_loop.snapshot_generation();
-            if wait.should_scan_text(generation) {
-                let scan = {
-                    let term = terminal.event_loop.terminal();
-                    let buffer = term.buffer();
-                    let screen_top_line = buffer.screen_top_line();
-                    let history_len = buffer.history_len();
-                    let cols = term.dimensions().cols;
-                    let rewrite_count = buffer.rewrite_count();
-                    let start_row =
-                        wait.text_scan_start(screen_top_line, history_len, cols, rewrite_count);
-                    let total_lines = buffer.total_lines();
-                    let mut matched = None;
-                    for row in start_row..total_lines {
-                        let Some(grid_row) = buffer.row_at(row) else {
-                            continue;
-                        };
-                        let text = grid_row.text_trimmed();
-                        if let Some(col) = matcher.find_in(&text) {
-                            matched = Some((row, col));
-                            break;
-                        }
-                    }
-                    WaitScanOutcome {
-                        matched,
-                        state: Some((generation, screen_top_line, cols, rewrite_count)),
-                    }
-                };
-                if let Some((line, col)) = scan.matched {
-                    return Some(ControlResponse::Data(ControlData::WaitMatched {
-                        line,
-                        col,
-                    }));
-                }
-                if let Some((gen, top, cols, rewrites)) = scan.state {
-                    wait.record_text_scan(gen, top, cols, rewrites);
-                }
-            }
+        if let Some(response) = self.wait_text_response(wait) {
+            return Some(response);
         }
 
         let now = Instant::now();
@@ -2247,50 +2201,21 @@ impl ProcessState {
         }
     }
 
-    fn find_wait_match_from(
+    /// The answer to a wait on text that is now in its pane.
+    fn wait_text_response(
         &self,
-        pane: TerminalId,
-        matcher: &WaitMatcher,
-        start_row: usize,
-    ) -> WaitScanOutcome {
-        let Some(terminal) = self.runtime.manager.terminal(pane) else {
-            return WaitScanOutcome {
-                matched: None,
-                state: None,
-            };
-        };
-        let generation = terminal.event_loop.snapshot_generation();
-        let term = terminal.event_loop.terminal();
-        let buffer = term.buffer();
-        let screen_top_line = buffer.screen_top_line();
-        let cols = term.dimensions().cols;
-        let rewrite_count = buffer.rewrite_count();
-        let total_lines = buffer.total_lines();
+        wait: &mut PendingControlWait,
+    ) -> Option<ultty_protocol::control::ControlResponse> {
+        use ultty_protocol::control::{ControlData, ControlResponse};
 
-        for row in start_row..total_lines {
-            let Some(grid_row) = buffer.row_at(row) else {
-                continue;
-            };
-            let text = grid_row.text_trimmed();
-
-            if let Some(col) = matcher.find_in(&text) {
-                return WaitScanOutcome {
-                    matched: Some((row, col)),
-                    state: Some((generation, screen_top_line, cols, rewrite_count)),
-                };
-            }
-        }
-
-        WaitScanOutcome {
-            matched: None,
-            state: Some((generation, screen_top_line, cols, rewrite_count)),
-        }
+        let terminal = self.runtime.manager.terminal(wait.pane())?;
+        let terminal = terminal.event_loop.terminal();
+        let (line, col) = wait.scan_text(terminal.snapshot_generation(), &terminal)?;
+        Some(ControlResponse::Data(ControlData::WaitMatched {
+            line,
+            col,
+        }))
     }
-}
-
-struct WaitScanOutcome {
-    matched: Option<(usize, usize)>,
-    state: Option<(u64, usize, u16, u64)>,
 }
 
 /// Error code for a `target` that names no open pane.
