@@ -117,8 +117,9 @@ fn inherited_clip_rect(
         );
 
         if clips_x || clips_y {
-            let ancestor_rect = region_rect(
-                ancestor,
+            let ancestor_rect = cell_rect(
+                ancestor.clip_box(),
+                ancestor.id,
                 cell_width,
                 cell_height,
                 origin,
@@ -144,18 +145,35 @@ fn region_rect(
     region: &crate::scene::region::Region,
     cell_width: f32,
     cell_height: f32,
-    (origin_x, origin_y): (f32, f32),
+    origin: (f32, f32),
     scroll_adjustments: &ScrollAdjustments,
 ) -> (f32, f32, f32, f32) {
     let layout = &region.computed;
-    let (scroll_x, scroll_y) = scroll_adjustments
-        .get(&region.id)
-        .copied()
-        .unwrap_or((0.0, 0.0));
-    let x = ((layout.x - scroll_x) * cell_width + origin_x).round();
-    let y = ((layout.y - scroll_y) * cell_height + origin_y).round();
-    let width = (layout.width * cell_width).round();
-    let height = (layout.height * cell_height).round();
+    cell_rect(
+        (layout.x, layout.y, layout.width, layout.height),
+        region.id,
+        cell_width,
+        cell_height,
+        origin,
+        scroll_adjustments,
+    )
+}
+
+/// The pixel rect of `(x, y, width, height)`, cells of region `id`'s
+/// layout, where the region is drawn.
+fn cell_rect(
+    (x, y, width, height): (f32, f32, f32, f32),
+    id: RegionId,
+    cell_width: f32,
+    cell_height: f32,
+    (origin_x, origin_y): (f32, f32),
+    scroll_adjustments: &ScrollAdjustments,
+) -> (f32, f32, f32, f32) {
+    let (scroll_x, scroll_y) = scroll_adjustments.get(&id).copied().unwrap_or((0.0, 0.0));
+    let x = ((x - scroll_x) * cell_width + origin_x).round();
+    let y = ((y - scroll_y) * cell_height + origin_y).round();
+    let width = (width * cell_width).round();
+    let height = (height * cell_height).round();
 
     (x, y, x + width, y + height)
 }
@@ -164,7 +182,7 @@ fn region_rect(
 mod tests {
     use std::collections::HashMap;
 
-    use ultty_protocol::{Constraints, Overflow, OverflowAxis, RegionId};
+    use ultty_protocol::{BorderEdges, BorderStyle, Constraints, Overflow, OverflowAxis, RegionId};
 
     use super::{rebuild_scroll_geometry, ClipRects, ScrollAdjustments};
     use crate::scene::region::{ComputedLayout, Region};
@@ -240,6 +258,79 @@ mod tests {
         assert_eq!(scroll_adjustments.get(&child_id), Some(&(0.0, 2.0)));
         assert_eq!(scroll_adjustments.get(&scroll_id), None);
         assert_eq!(clip_rects.get(&child_id), Some(&(20.0, 125.0, 80.0, 165.0)));
+    }
+
+    /// A border lies in the outermost cells, in the padding: rows scrolled
+    /// out of a bordered region stop short of it on every edge that has one.
+    /// Without padding the children are laid out on it and are not cut.
+    #[test]
+    fn scrolled_children_are_clipped_inside_the_border() {
+        let clip_of_child = |padding: f32, edges: BorderEdges| {
+            let mut scene = SceneTree::new();
+            let mut list = region(
+                RegionId::new(1),
+                RegionId::ROOT,
+                ComputedLayout {
+                    x: 2.0,
+                    y: 3.0,
+                    width: 10.0,
+                    height: 5.0,
+                    content_x: 2.0 + padding,
+                    content_y: 3.0 + padding,
+                    content_width: 10.0 - 2.0 * padding,
+                    content_height: 5.0 - 2.0 * padding,
+                },
+                Overflow {
+                    x: OverflowAxis::Hidden,
+                    y: OverflowAxis::Scroll,
+                },
+            );
+            list.style.border = BorderStyle {
+                edges,
+                ..BorderStyle::thin()
+            };
+            scene.insert(list);
+            scene.insert(region(
+                RegionId::new(2),
+                RegionId::new(1),
+                ComputedLayout {
+                    width: 40.0,
+                    height: 40.0,
+                    ..Default::default()
+                },
+                Overflow::default(),
+            ));
+            let mut clip_rects = ClipRects::new();
+            rebuild_scroll_geometry(
+                &scene,
+                RegionId::ROOT,
+                |_| (0.0, 0.0),
+                10.0,
+                20.0,
+                (0.0, 0.0),
+                None,
+                &mut ScrollAdjustments::new(),
+                &mut clip_rects,
+            );
+            clip_rects[&RegionId::new(2)]
+        };
+        let outer = (20.0, 60.0, 120.0, 160.0);
+        assert_eq!(
+            clip_of_child(1.0, BorderEdges::ALL),
+            (30.0, 80.0, 110.0, 140.0)
+        );
+        assert_eq!(
+            clip_of_child(2.0, BorderEdges::ALL),
+            (30.0, 80.0, 110.0, 140.0),
+            "only the border's own cells are kept clear"
+        );
+        assert_eq!(clip_of_child(0.0, BorderEdges::ALL), outer);
+        assert_eq!(clip_of_child(1.0, BorderEdges::NONE), outer);
+        let top = BorderEdges {
+            top: true,
+            ..BorderEdges::NONE
+        };
+        assert_eq!(clip_of_child(1.0, top), (20.0, 80.0, 120.0, 160.0));
     }
 
     /// Surfaces are not drawn by the full-scene pass (ADR 0020 slice 3

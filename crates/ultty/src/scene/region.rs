@@ -1,6 +1,6 @@
 //! Region node in the scene graph.
 
-use ultty_protocol::{Constraints, Content, RegionId, Semantics, Style};
+use ultty_protocol::{BorderType, Constraints, Content, RegionId, Semantics, Style};
 
 /// A region in the scene graph.
 pub struct Region {
@@ -50,6 +50,39 @@ pub struct ComputedLayout {
 }
 
 impl Region {
+    /// The box a region with `overflow` other than `Visible` clips its
+    /// children to, as `(x, y, width, height)` in its layout's cells
+    /// (spec section 5.7).
+    ///
+    /// A border is drawn in the outermost cells and takes no room in the
+    /// layout, so on each edge with one the box stops short of it, by a
+    /// cell or by the padding if that is less: children scrolled past the
+    /// edge do not cover the border, and those laid out on it are shown.
+    pub(crate) fn clip_box(&self) -> (f32, f32, f32, f32) {
+        let layout = &self.computed;
+        let border = &self.style.border;
+        let inset = |drawn: bool, padding: f32| {
+            if drawn && border.style != BorderType::None {
+                padding.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let edges = &border.edges;
+        let left = layout.content_x - layout.x;
+        let top = layout.content_y - layout.y;
+        let right = layout.width - layout.content_width - left;
+        let bottom = layout.height - layout.content_height - top;
+        let left = inset(edges.left, left);
+        let top = inset(edges.top, top);
+        (
+            layout.x + left,
+            layout.y + top,
+            (layout.width - left - inset(edges.right, right)).max(0.0),
+            (layout.height - top - inset(edges.bottom, bottom)).max(0.0),
+        )
+    }
+
     /// Create a new region.
     pub fn new(id: RegionId) -> Self {
         Self {

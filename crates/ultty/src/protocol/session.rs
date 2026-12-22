@@ -1602,6 +1602,43 @@ mod tests {
         assert_eq!(session.hit_test(3.0, 7.0).0, RegionId::ROOT);
     }
 
+    /// A row scrolled up under the border is not drawn there, so the mouse
+    /// does not reach it there either.
+    #[test]
+    fn hit_test_reaches_the_border_over_a_row_scrolled_under_it() {
+        let mut session = make_session();
+        let mut list = Region::new(RegionId::new(1));
+        list.parent = Some(RegionId::ROOT);
+        list.computed = ComputedLayout {
+            width: 10.0,
+            height: 5.0,
+            content_x: 1.0,
+            content_y: 1.0,
+            content_width: 8.0,
+            content_height: 3.0,
+            ..Default::default()
+        };
+        list.style.border = ultty_protocol::BorderStyle::thin();
+        list.constraints.overflow.y = ultty_protocol::OverflowAxis::Scroll;
+        session.scene.insert(list);
+        let mut rows = Region::new(RegionId::new(2));
+        rows.parent = Some(RegionId::new(1));
+        rows.computed = ComputedLayout {
+            x: 1.0,
+            y: 1.0,
+            width: 8.0,
+            height: 9.0,
+            ..Default::default()
+        };
+        session.scene.insert(rows);
+        session.scroll_offsets.insert(RegionId::new(1), (0.0, 2.0));
+        let hit = |y: f32| session.hit_test(3.0, y).0;
+        assert_eq!(hit(0.5), RegionId::new(1), "top border");
+        assert_eq!(hit(1.5), RegionId::new(2));
+        assert_eq!(hit(3.5), RegionId::new(2));
+        assert_eq!(hit(4.5), RegionId::new(1), "bottom border");
+    }
+
     #[test]
     fn hit_test_overlapping_siblings_prefers_later_rendered_child() {
         let mut session = make_session();

@@ -348,6 +348,8 @@ Track vectors encode a `u32` count then items. A placement encodes `start` then 
 
 `Overflow` encodes X then Y. `OverflowAxis`: `Visible=0`, `Hidden=1`, `Scroll=2`, `Auto=3`.
 
+On an axis that is `Hidden` or `Scroll`, a region clips its descendants, for drawing and for the mouse, to its box. A border takes no room in the layout and is drawn in the outermost cells, so on an edge with a border the box stops one cell short, or short by the padding on that edge if it is less: rows scrolled out of a bordered, padded region do not cover its border.
+
 ---
 
 ## 6. Computed Layout
@@ -581,7 +583,7 @@ Roles form a closed set. Each maps to an AccessKit role when the terminal expose
 | 18 | `TreeItem` | `TreeItem`, with `expanded`, `level` and `selected` |
 | 19 | `Image` | `Image`; the label is the alt text |
 | 20 | `Link` | `Link` |
-| 21 | `Table` | `Table`, with its row and column counts: its `Row` children, and the most `Cell` and `ColumnHeader` children of one of them |
+| 21 | `Table` | `Table`, with its row and column counts: its `Row` children, directly or in a `Group`, and the most `Cell` and `ColumnHeader` children of one of them |
 | 22 | `Row` | `Row`; `position` is its row index (header rows count), and `selected` marks the selected row |
 | 23 | `Cell` | `Cell`; `position` is its column index |
 | 24 | `ColumnHeader` | `ColumnHeader`; `position` is its column index |

@@ -104,19 +104,22 @@ pub fn hit_test(source: &dyn NativeRenderSource, x: f32, y: f32) -> (RegionId, f
             let mut child_clip = clip;
             let mut child_offset = offset;
             let scroll = self.source.scroll_offset(id);
+            let (clip_x, clip_y, clip_width, clip_height) = region.clip_box();
+            let clip_left = clip_x - offset.0;
+            let clip_top = clip_y - offset.1;
             if matches!(
                 region.constraints.overflow.x,
                 OverflowAxis::Scroll | OverflowAxis::Hidden
             ) {
-                child_clip[0] = clip[0].max(left);
-                child_clip[2] = clip[2].min(right);
+                child_clip[0] = clip[0].max(clip_left);
+                child_clip[2] = clip[2].min(clip_left + clip_width);
             }
             if matches!(
                 region.constraints.overflow.y,
                 OverflowAxis::Scroll | OverflowAxis::Hidden
             ) {
-                child_clip[1] = clip[1].max(top);
-                child_clip[3] = clip[3].min(bottom);
+                child_clip[1] = clip[1].max(clip_top);
+                child_clip[3] = clip[3].min(clip_top + clip_height);
             }
             if region.constraints.overflow.x == OverflowAxis::Scroll {
                 child_offset.0 += scroll.0;
