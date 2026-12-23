@@ -4,7 +4,7 @@ use ulttui::widgets::View;
 use ulttui_lua::node::{build, CONSTRUCTORS, LAYOUT_PROPS};
 use ultty_protocol::{
     AlignItems, AppMessage, BorderType, Color, Content, Dimension, JustifyContent, NamedColor,
-    WidgetContent,
+    OverflowAxis, WidgetContent,
 };
 
 use crate::common::{ansi, messages, texts, view_of};
@@ -305,4 +305,25 @@ fn a_view_renders_in_ansi_mode_too() {
         "{screen}"
     );
     assert!(screen.starts_with('┌'), "{screen}");
+}
+
+/// `grow` on a box fills the space left and no more, as in Rust, so a long
+/// list inside it scrolls; a row's children are as tall as the row.
+#[test]
+fn a_growing_box_gives_way_and_clips() {
+    let constraints = |source: &str| build(&view_of("growing-box", source).unwrap()).constraints();
+    for kind in ["row", "column"] {
+        let c = constraints(&format!("{kind} {{ grow = 1, \"x\" }}"));
+        assert!(c.flex_shrink > 1.0, "{kind}");
+        assert_eq!(c.overflow.y, OverflowAxis::Hidden, "{kind}");
+        let plain = constraints(&format!("{kind} {{ \"x\" }}"));
+        assert_eq!(plain.flex_shrink, 0.0, "{kind}");
+        assert_eq!(plain.overflow.y, OverflowAxis::Visible, "{kind}");
+    }
+    assert_eq!(
+        constraints("row { \"x\" }").align_items,
+        AlignItems::Stretch
+    );
+    let start = constraints("row { align = \"start\", \"x\" }");
+    assert_eq!(start.align_items, AlignItems::Start);
 }

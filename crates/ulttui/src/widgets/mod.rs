@@ -259,17 +259,17 @@ pub(crate) const BORDER_PADDING: ultty_protocol::Edges<ultty_protocol::Dimension
         left: ultty_protocol::Dimension::Cells(1.0),
     };
 
-/// The `flex_shrink` of a widget whose rows scroll. Shrinking is shared out
-/// by height, and one-line text shrinks at 1.0, so at 1.0 a long list would
-/// squeeze the text beside it to nothing; this much more, the list gives way
-/// first.
-pub(crate) const SCROLLING_ROWS_SHRINK: f32 = 1000.0;
+/// The `flex_shrink` of a widget that scrolls or fills the space left.
+/// Shrinking is shared out by size, and one-line text shrinks at 1.0, so at
+/// 1.0 a long list would squeeze the text beside it to nothing; this much
+/// more, the list gives way first.
+pub(crate) const GIVES_WAY_SHRINK: f32 = 1000.0;
 
 /// The constraints of a region whose rows scroll inside it: it shrinks to
 /// the height its parent has left instead of growing past it.
 pub(crate) fn scrolling_rows() -> ultty_protocol::Constraints {
     ultty_protocol::Constraints {
-        flex_shrink: SCROLLING_ROWS_SHRINK,
+        flex_shrink: GIVES_WAY_SHRINK,
         min_height: ultty_protocol::Dimension::Cells(0.0),
         overflow: ultty_protocol::Overflow {
             x: ultty_protocol::OverflowAxis::Hidden,

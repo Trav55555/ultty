@@ -45,7 +45,7 @@ impl Default for ScrollView {
             display: Display::Flex,
             flex_direction: FlexDirection::Column,
             flex_grow: 1.0,
-            flex_shrink: 1.0,
+            flex_shrink: super::GIVES_WAY_SHRINK,
             min_height: ultty_protocol::Dimension::Cells(0.0),
             width: ultty_protocol::Dimension::Percent(100.0),
             overflow: ultty_protocol::Overflow {
@@ -317,6 +317,8 @@ impl View for ScrollView {
         }
     }
 
+    /// The child keeps its full height, however readily it would shrink:
+    /// what does not fit is what there is to scroll.
     fn render_child_native(
         &self,
         index: usize,
@@ -325,13 +327,17 @@ impl View for ScrollView {
         next_id: &mut u32,
     ) -> crate::Result<Option<RegionId>> {
         match (index, &self.child) {
-            (0, Some(child)) => Ok(Some(super::render_view_to_native(
-                child.as_ref(),
-                send_message,
-                parent,
-                next_id,
-                None,
-            )?)),
+            (0, Some(child)) => {
+                let mut constraints = crate::overrides::constraints_of(child.as_ref());
+                constraints.flex_shrink = 0.0;
+                Ok(Some(super::render_view_to_native(
+                    child.as_ref(),
+                    send_message,
+                    parent,
+                    next_id,
+                    Some(constraints),
+                )?))
+            }
             _ => Ok(None),
         }
     }

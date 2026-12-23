@@ -213,6 +213,7 @@ Column::new()
 | `child(view)` | Add a child widget |
 | `padding(px)` | Set padding on all sides |
 | `gap(px)` | Set gap between children |
+| `flex_grow(n)` | Fill the space the parent has left and no more; content past it is cut off |
 
 ### Row
 
@@ -231,6 +232,8 @@ Row::new()
 | `child(view)` | Add a child widget |
 | `padding(px)` | Set padding on all sides |
 | `gap(px)` | Set gap between children |
+| `flex_grow(n)` | Fill the space the parent has left and no more; content past it is cut off |
+| `align_start()` | Keep children as tall as their content instead of as tall as the row |
 
 ### Stack
 

@@ -7,7 +7,8 @@ use super::{render_view_to_native, View};
 use crate::theme::to_ratatui_color;
 use ultty_protocol::{
     AppMessage, BorderStyle, BorderType, Color, Constraints, Dimension, Display, Edges,
-    FlexDirection, GridLine, GridPlacement, RegionId, Style as ProtoStyle, TrackSizingFunction,
+    FlexDirection, GridLine, GridPlacement, Overflow, OverflowAxis, RegionId, Style as ProtoStyle,
+    TrackSizingFunction,
 };
 
 /// Extract padding values as (top, right, bottom, left) in cell units.
@@ -81,6 +82,19 @@ fn render_style_block(style: &ProtoStyle, frame: &mut Frame, area: Rect) -> Rect
     let inner = block.inner(area);
     frame.render_widget(block, area);
     inner
+}
+
+/// Grow into the space left, and give way before the widgets beside this
+/// one when there is none, clipping what does not fit.
+fn fill_space_left(constraints: &mut Constraints, grow: f32) {
+    constraints.flex_grow = grow;
+    if grow > 0.0 {
+        constraints.flex_shrink = super::GIVES_WAY_SHRINK;
+        constraints.overflow = Overflow {
+            x: OverflowAxis::Hidden,
+            y: OverflowAxis::Hidden,
+        };
+    }
 }
 
 /// Vertical flex container.
@@ -195,8 +209,11 @@ impl Column {
         self
     }
 
+    /// Fill the space the parent has left, shared with its other growing
+    /// children by `grow`: that space and no more, so content past it is cut
+    /// off and a list or scroll view inside scrolls.
     pub fn flex_grow(mut self, grow: f32) -> Self {
-        self.constraints.flex_grow = grow;
+        fill_space_left(&mut self.constraints, grow);
         self
     }
 
@@ -330,7 +347,8 @@ impl View for Column {
     }
 }
 
-/// Horizontal flex container.
+/// Horizontal flex container. Its children are as tall as it is, unless
+/// they set a height or [`Row::align_start`] or [`Row::align_center`] is used.
 pub struct Row {
     id: Option<String>,
     constraints: Constraints,
@@ -371,6 +389,7 @@ impl Row {
                 display: Display::Flex,
                 flex_direction: FlexDirection::Row,
                 width: Dimension::Percent(100.0),
+                align_items: ultty_protocol::AlignItems::Stretch,
                 ..Default::default()
             },
             style: ProtoStyle::default(),
@@ -405,13 +424,22 @@ impl Row {
         self
     }
 
+    /// Leave children without a height as tall as their content.
+    pub fn align_start(mut self) -> Self {
+        self.constraints.align_items = ultty_protocol::AlignItems::Start;
+        self
+    }
+
     pub fn align_center(mut self) -> Self {
         self.constraints.align_items = ultty_protocol::AlignItems::Center;
         self
     }
 
+    /// Fill the space the parent has left, shared with its other growing
+    /// children by `grow`: that space and no more, so content past it is cut
+    /// off and a list or scroll view inside scrolls.
     pub fn flex_grow(mut self, grow: f32) -> Self {
-        self.constraints.flex_grow = grow;
+        fill_space_left(&mut self.constraints, grow);
         self
     }
 
@@ -462,6 +490,8 @@ impl View for Row {
         self.children.len()
     }
 
+    /// A child that gives way first does so in height; in width it shrinks
+    /// as text does.
     fn render_child_native(
         &self,
         index: usize,
@@ -470,12 +500,16 @@ impl View for Row {
         next_id: &mut u32,
     ) -> crate::Result<Option<RegionId>> {
         if let Some(child) = self.children.get(index) {
+            let mut constraints = crate::overrides::constraints_of(child.as_ref());
+            if constraints.flex_shrink == super::GIVES_WAY_SHRINK {
+                constraints.flex_shrink = 1.0;
+            }
             Ok(Some(render_view_to_native(
                 child.as_ref(),
                 send_message,
                 parent,
                 next_id,
-                None,
+                Some(constraints),
             )?))
         } else {
             Ok(None)

@@ -251,6 +251,12 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   height its parent has left and scrolls to keep the selected row on screen;
   a table's header stays in place. A click on a scrolled item reports where
   the item is drawn.
+- `ulttui`, native mode: a `Row` or `Column` with `flex_grow` takes the space
+  its parent has left and no more, clipping the rest, so a long list in a side
+  column scrolls and what is below stays on screen. A `Row`'s children are as
+  tall as the row, as in ANSI mode; `Row::align_start` keeps their own height.
+- `ulttui`: a long native `ScrollView` no longer squeezes the text beside it to
+  nothing, and content that would shrink to fit keeps its height and scrolls.
 - `ulttui`: a native `Table` shows its header and rows; only its border was
   drawn.
 - Rows scrolled out of a bordered native region no longer cover its border.

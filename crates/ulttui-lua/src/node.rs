@@ -96,7 +96,7 @@ pub const LAYOUT_PROPS: &[PropSpec] = &[
     prop("max_width", PropKind::Dim, "Maximum width"),
     prop("min_height", PropKind::Dim, "Minimum height"),
     prop("max_height", PropKind::Dim, "Maximum height"),
-    prop("grow", PropKind::Num, "Flex grow factor"),
+    prop("grow", PropKind::Num, "Share of the space left to fill"),
     prop("shrink", PropKind::Num, "Flex shrink factor"),
 ];
 
@@ -849,10 +849,11 @@ pub fn build(node: &Node) -> LuaView {
             }
             patch.align = node.str("align").map(align_items);
             patch.justify = node.str("justify").map(justify_content);
+            let grow = patch.grow.unwrap_or(0.0);
             if node.kind == "column" {
-                Box::new(build_box(node, Column::new(), padding))
+                Box::new(build_box(node, Column::new().flex_grow(grow), padding))
             } else {
-                Box::new(build_box(node, Row::new(), padding))
+                Box::new(build_box(node, Row::new().flex_grow(grow), padding))
             }
         }
         "card" => {
