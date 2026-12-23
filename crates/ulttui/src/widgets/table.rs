@@ -352,7 +352,7 @@ impl View for Table {
             flex_direction: FlexDirection::Column,
             width: Dimension::Percent(100.0),
             padding: super::BORDER_PADDING,
-            flex_shrink: super::SCROLLING_ROWS_SHRINK,
+            flex_shrink: super::GIVES_WAY_SHRINK,
             min_height: Dimension::Cells(0.0),
             ..Default::default()
         }

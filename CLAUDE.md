@@ -95,7 +95,8 @@ Same binary works in both modes. Widgets implement both `render_child_native()` 
 
 ## Layout Pitfalls
 
-- `AlignItems::Start` in a Row means children keep natural height (won't stretch to fill). Use `AlignItems::Stretch` when children should fill the cross axis.
+- The protocol default `AlignItems::Start` in a row means children keep natural height (won't stretch to fill). The `ulttui` `Row` uses `Stretch`, so its children are as tall as it is.
+- `flex_grow` on an `ulttui` `Row` or `Column` fills the space left and no more: it shrinks first and clips. Lists and scroll views only scroll inside a chain of bounded parents, so give each container on the way down `flex_grow` or a height.
 - Content area = region size minus padding AND border.
 - ScrollView defaults: `flex_grow: 1.0`, `overflow_y: Scroll`, `flex_direction: Column`.
 - Unicode block characters (▁▂▃▄▅▆▇█) render poorly in the GPU renderer — use ASCII alternatives.
