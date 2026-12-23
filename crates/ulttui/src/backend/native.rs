@@ -1,6 +1,7 @@
 //! Native protocol backend for Ultty terminal.
 
 mod actions;
+mod keep_in_view;
 mod transport;
 
 use std::collections::{HashMap, VecDeque};
@@ -101,6 +102,9 @@ pub struct NativeBackend {
     write_buf: BytesMut,
     next_frame_id: u32,
     region_layouts: HashMap<RegionId, ComputedRegionLayout>,
+    /// How far down this backend has scrolled each region that holds a row
+    /// to keep in view; a region not in it is at the top.
+    kept_scroll: HashMap<RegionId, f32>,
     /// Regions the terminal retains from the last frame, with stable ids.
     retained: RetainedTree,
     /// The region last reported to the terminal as focused.
@@ -133,6 +137,7 @@ impl NativeBackend {
             write_buf: BytesMut::with_capacity(4096),
             next_frame_id: 1,
             region_layouts: HashMap::new(),
+            kept_scroll: HashMap::new(),
             retained: RetainedTree::new(),
             reported_focus: None,
             pending_events: VecDeque::new(),
@@ -301,6 +306,13 @@ impl NativeBackend {
         if self.supports_capability(CAP_REGION_METADATA) {
             update_region_metadata(&mut optimized_messages, &self.retained, &next_tree);
         }
+        let kept_scroll =
+            keep_in_view::offsets(&next_tree, &self.region_layouts, &self.kept_scroll);
+        optimized_messages.extend(keep_in_view::scrolls(
+            &next_tree,
+            &self.kept_scroll,
+            &kept_scroll,
+        ));
         let supports_actions = self.supports_capability(CAP_SEMANTIC_ACTIONS)
             && self.supports_capability(CAP_REGION_METADATA);
         let next_targets = if supports_actions {
@@ -329,6 +341,9 @@ impl NativeBackend {
             self.presented_frame = Some(frame_id);
         }
 
+        self.region_layouts
+            .retain(|id, _| next_tree.regions.contains_key(id));
+        self.kept_scroll = kept_scroll;
         self.retained = next_tree;
         self.action_targets = next_targets;
         Ok(())
@@ -589,13 +604,16 @@ impl NativeBackend {
         }
 
         let outcome = self.read_available(Duration::ZERO)?;
+        let mut laid_out = false;
 
         while let Some(msg) = self.next_decoded_message()? {
             match msg {
                 TerminalMessage::LayoutComputed { regions, .. } => {
-                    for layout in regions {
-                        self.region_layouts.insert(layout.id, layout);
-                    }
+                    self.region_layouts = regions
+                        .into_iter()
+                        .map(|layout| (layout.id, layout))
+                        .collect();
+                    laid_out = true;
                 }
                 TerminalMessage::Resize(resize) => {
                     self.viewport_width = resize.width;
@@ -652,16 +670,37 @@ impl NativeBackend {
             self.action_targets.clear();
             self.presented_frame = None;
             self.pending_events.push_back(Event::TransportClosed);
+        } else if laid_out {
+            self.scroll_kept_rows_into_view()?;
         }
 
         Ok(())
     }
 
+    /// Scroll the rows to keep in view onto the screen after a new layout:
+    /// the first one, which the frame could not know, or a resize.
+    fn scroll_kept_rows_into_view(&mut self) -> crate::Result<()> {
+        let next = keep_in_view::offsets(&self.retained, &self.region_layouts, &self.kept_scroll);
+        for scroll in keep_in_view::scrolls(&self.retained, &self.kept_scroll, &next) {
+            match self.send_message(&scroll) {
+                Err(crate::Error::Io(err)) if terminal_gone(&err) => {}
+                other => other?,
+            }
+        }
+        self.kept_scroll = next;
+        Ok(())
+    }
+
+    /// Where a point in a region is in the viewport. Layouts are unscrolled,
+    /// so what the region's ancestors are scrolled by is taken off.
     fn viewport_coords(&self, region_id: RegionId, local_x: f32, local_y: f32) -> (u16, u16) {
         let (ox, oy) = self
             .region_layouts
             .get(&region_id)
             .map_or((0.0, 0.0), |layout| (layout.x, layout.y));
+        let (sx, sy) =
+            keep_in_view::scrolled_by_ancestors(&self.retained, &self.kept_scroll, region_id);
+        let (ox, oy) = (ox - sx, oy - sy);
         let x = (ox + local_x).max(0.0).min(f32::from(u16::MAX)) as u16;
         let y = (oy + local_y).max(0.0).min(f32::from(u16::MAX)) as u16;
         (x, y)
@@ -811,10 +850,13 @@ impl Default for NativeBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
 
-    use ultty_protocol::{AppMessage, Content, Decode, RegionId, WidgetContent};
+    use bytes::BytesMut;
+    use ultty_protocol::{
+        AppMessage, ComputedRegionLayout, Content, Decode, Encode, RegionId, WidgetContent,
+    };
 
     use super::NativeBackend;
     use crate::widgets::{Button, Column};
@@ -1278,5 +1320,133 @@ mod tests {
             }))
         ));
         assert!(backend.pending_events.is_empty());
+    }
+
+    /// The layout the terminal would report for the list `backend` shows, at
+    /// `height` rows: its items one below the other inside its border.
+    fn list_layout(backend: &NativeBackend, height: f32) -> TerminalMessage {
+        let list = backend.retained.children_of(backend.root_region)[0];
+        let place = |id, y, height, pad| ComputedRegionLayout {
+            id,
+            x: pad,
+            y,
+            width: 20.0,
+            height,
+            content_x: 1.0,
+            content_y: y + 1.0 - pad,
+            content_width: 18.0,
+            content_height: height - 2.0 * (1.0 - pad),
+            visible: true,
+        };
+        let items = backend.retained.children_of(list).iter().enumerate();
+        let mut regions = vec![place(list, 0.0, height, 0.0)];
+        regions.extend(items.map(|(i, &id)| place(id, 1.0 + i as f32, 1.0, 1.0)));
+        TerminalMessage::LayoutComputed {
+            frame_id: None,
+            trigger: ultty_protocol::LayoutTrigger::Resize,
+            regions,
+        }
+    }
+
+    /// Send the backend the layout of its list and let it read it.
+    fn lay_out(backend: &mut NativeBackend, terminal: &mut UnixStream, height: f32) {
+        let mut buf = BytesMut::new();
+        list_layout(backend, height).encode(&mut buf);
+        terminal.write_all(&buf).unwrap();
+        backend.process_pending_messages().unwrap();
+    }
+
+    fn scrolls_sent(terminal: &mut UnixStream) -> Vec<f32> {
+        drain_messages(terminal)
+            .iter()
+            .filter_map(|message| match message {
+                AppMessage::Scroll { y, .. } => Some(*y),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn numbered(items: usize, selected: usize) -> crate::widgets::List<String> {
+        crate::widgets::List::new()
+            .items((0..items).map(|n| format!("item {n}")).collect())
+            .selected(selected)
+    }
+
+    /// 20 items in a list that shows 5: it scrolls once its layout is known,
+    /// then in the frame that moves the selection, only as far as it must.
+    #[test]
+    fn a_list_scrolls_to_keep_its_selected_item_on_screen() {
+        let (mut backend, mut terminal) = backend_over_pair();
+        backend.render(&numbered(20, 9)).unwrap();
+        assert_eq!(scrolls_sent(&mut terminal), [], "not laid out yet");
+        lay_out(&mut backend, &mut terminal, 7.0);
+        assert_eq!(
+            scrolls_sent(&mut terminal),
+            [5.0],
+            "item 9 is the last shown"
+        );
+        lay_out(&mut backend, &mut terminal, 7.0);
+        assert_eq!(scrolls_sent(&mut terminal), [], "nothing moved");
+
+        let mut select = |selected| {
+            backend.render(&numbered(20, selected)).unwrap();
+            scrolls_sent(&mut terminal)
+        };
+        assert_eq!(select(10), [6.0]);
+        assert_eq!(select(6), [], "still on screen");
+        assert_eq!(select(5), [5.0]);
+        assert_eq!(select(19), [15.0]);
+        assert_eq!(select(0), [0.0]);
+    }
+
+    #[test]
+    fn a_resized_or_shorter_list_shows_its_selection_and_no_empty_rows() {
+        let (mut backend, mut terminal) = backend_over_pair();
+        backend.render(&numbered(20, 9)).unwrap();
+        lay_out(&mut backend, &mut terminal, 7.0);
+        lay_out(&mut backend, &mut terminal, 5.0);
+        assert_eq!(scrolls_sent(&mut terminal), [5.0, 7.0], "a smaller window");
+        lay_out(&mut backend, &mut terminal, 2.0);
+        assert_eq!(scrolls_sent(&mut terminal), [], "no room for any item");
+        lay_out(&mut backend, &mut terminal, 17.0);
+        assert_eq!(scrolls_sent(&mut terminal), [5.0], "the last items fill it");
+
+        lay_out(&mut backend, &mut terminal, 7.0);
+        backend.render(&numbered(7, 5)).unwrap();
+        assert_eq!(scrolls_sent(&mut terminal), [2.0], "7 items, 5 shown");
+        assert_eq!(
+            backend.region_layouts.len(),
+            8,
+            "gone regions are forgotten"
+        );
+        backend.render(&numbered(0, 0)).unwrap();
+        assert_eq!(scrolls_sent(&mut terminal), [0.0]);
+    }
+
+    /// A scroll view that takes the list's region starts where it says, and
+    /// its own scroll is left alone.
+    #[test]
+    fn a_view_that_sets_its_own_scroll_keeps_it() {
+        let (mut backend, mut terminal) = backend_over_pair();
+        backend.render(&numbered(20, 9)).unwrap();
+        lay_out(&mut backend, &mut terminal, 7.0);
+        assert_eq!(scrolls_sent(&mut terminal), [5.0]);
+        let mut scroll = crate::widgets::ScrollView::new().child(buttons(&["a", "b"]));
+        scroll.set_content_height(20.0);
+        scroll.scroll_to(3.0);
+        backend.render(&scroll).unwrap();
+        assert_eq!(scrolls_sent(&mut terminal), [3.0]);
+        assert!(backend.kept_scroll.is_empty());
+    }
+
+    #[test]
+    fn the_mouse_over_a_scrolled_item_is_where_the_item_is_drawn() {
+        let (mut backend, mut terminal) = backend_over_pair();
+        backend.render(&numbered(20, 9)).unwrap();
+        lay_out(&mut backend, &mut terminal, 7.0);
+        let list = backend.retained.children_of(backend.root_region)[0];
+        let ninth = backend.retained.children_of(list)[9];
+        assert_eq!(backend.viewport_coords(ninth, 2.0, 0.0), (3, 5));
+        assert_eq!(backend.viewport_coords(list, 2.0, 0.0), (2, 0));
     }
 }

@@ -125,7 +125,7 @@ Role vocabulary, closed, each with the AccessKit role it maps to and the
 | Image | `Image` | `Image` (label is the alt text) |
 | Link | `Link` | OSC 8 style links in rich text, later |
 | Table (21) | `Table` + row and column counts | `Table` |
-| Row | `Row` + row index, `selected` | `Table` rows, the header row first |
+| Row | `Row` + row index, `selected` | `Table` rows, the header row first, the data rows in a `Group` |
 | Cell | `Cell` + column index | `Table` cells |
 | ColumnHeader | `ColumnHeader` + column index | `Table` header cells |
 | ComboBox | `ComboBox` + `value`, `expanded` | `Select` |

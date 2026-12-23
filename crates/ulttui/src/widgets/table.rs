@@ -15,6 +15,10 @@ use ultty_protocol::{
 };
 
 /// A table with headers and selectable rows.
+///
+/// With more rows than fit, the rows scroll under the header to keep the
+/// selected one on screen; as with [`List`](super::List), in native mode
+/// that takes a parent that bounds the table's height.
 #[derive(Default)]
 pub struct Table {
     id: Option<String>,
@@ -133,6 +137,11 @@ impl Table {
                 .enumerate()
                 .map(|(col, text)| TableCell {
                     text,
+                    style: ProtoStyle {
+                        fg: style.fg,
+                        bold: style.bold,
+                        ..ProtoStyle::default()
+                    },
                     width: self.column_width(col),
                     role: cell_role,
                     position: set_position(col, columns),
@@ -181,7 +190,53 @@ fn to_ratatui_style(style: &ProtoStyle) -> Style {
     out
 }
 
-/// One native table row: a flex row of `TableCell`s, a `Row` with its
+/// The native region a table's data rows scroll in, under its header row.
+/// Without content or semantics, it is a `Group` to assistive technology.
+struct TableBody<'a> {
+    table: &'a Table,
+}
+
+impl View for TableBody<'_> {
+    fn constraints(&self) -> Constraints {
+        Constraints {
+            display: Display::Flex,
+            flex_direction: FlexDirection::Column,
+            width: Dimension::Percent(100.0),
+            ..super::scrolling_rows()
+        }
+    }
+
+    fn children_count(&self) -> usize {
+        self.table.rows.len()
+    }
+
+    fn render_child_native(
+        &self,
+        index: usize,
+        send_message: &mut dyn FnMut(&AppMessage) -> crate::Result<()>,
+        parent: RegionId,
+        next_id: &mut u32,
+    ) -> crate::Result<Option<RegionId>> {
+        let Some(cells) = self.table.rows.get(index) else {
+            return Ok(None);
+        };
+        let selected = index == self.table.selected;
+        let style = if selected {
+            selected_row_style(&Theme::current())
+        } else {
+            ProtoStyle::default()
+        };
+        let row = self.table.row_view(index + 1, cells, style, selected);
+        let id = super::render_view_to_native(&row, send_message, parent, next_id, None)?;
+        if selected {
+            crate::backend::native_diff::record_keep_in_view(id);
+        }
+        Ok(Some(id))
+    }
+}
+
+/// One native table row, a line high (the terminal does not size a region
+/// to its text): a flex row of `TableCell`s, a `Row` with its
 /// place among the table's rows (the header row first) and whether it is
 /// the selected row.
 struct TableRow<'a> {
@@ -197,6 +252,7 @@ impl View for TableRow<'_> {
             display: Display::Flex,
             flex_direction: FlexDirection::Row,
             width: Dimension::Percent(100.0),
+            height: Dimension::Cells(1.0),
             ..Default::default()
         }
     }
@@ -239,9 +295,11 @@ impl View for TableRow<'_> {
 }
 
 /// One native table cell: fixed width when the column has one, else flex.
-/// A `Cell`, or a `ColumnHeader` in the header row, with its column.
+/// A `Cell`, or a `ColumnHeader` in the header row, with its column. It has
+/// its row's text style, which regions do not inherit.
 struct TableCell<'a> {
     text: &'a str,
+    style: ProtoStyle,
     width: Option<f32>,
     role: Role,
     position: SetPosition,
@@ -253,15 +311,21 @@ impl View for TableCell<'_> {
             Some(width) => Constraints {
                 display: Display::Flex,
                 width: Dimension::Cells(width),
+                height: Dimension::Cells(1.0),
                 flex_shrink: 0.0,
                 ..Default::default()
             },
             None => Constraints {
                 display: Display::Flex,
+                height: Dimension::Cells(1.0),
                 flex_grow: 1.0,
                 ..Default::default()
             },
         }
+    }
+
+    fn style(&self) -> ProtoStyle {
+        self.style.clone()
     }
 
     fn content(&self) -> ultty_protocol::Content {
@@ -288,6 +352,8 @@ impl View for Table {
             flex_direction: FlexDirection::Column,
             width: Dimension::Percent(100.0),
             padding: super::BORDER_PADDING,
+            flex_shrink: super::SCROLLING_ROWS_SHRINK,
+            min_height: Dimension::Cells(0.0),
             ..Default::default()
         }
     }
@@ -303,9 +369,9 @@ impl View for Table {
         }
     }
 
+    /// The header row, and the region the data rows scroll in.
     fn children_count(&self) -> usize {
-        // header row + data rows
-        1 + self.rows.len()
+        1 + usize::from(!self.rows.is_empty())
     }
 
     fn render_child_native(
@@ -315,29 +381,19 @@ impl View for Table {
         parent: RegionId,
         next_id: &mut u32,
     ) -> crate::Result<Option<RegionId>> {
-        let theme = Theme::current();
-        let row = if index == 0 {
-            self.row_view(0, &self.headers, header_style(&theme), false)
-        } else {
-            let row_idx = index - 1;
-            let Some(cells) = self.rows.get(row_idx) else {
-                return Ok(None);
-            };
-            let selected = row_idx == self.selected;
-            let style = if selected {
-                selected_row_style(&theme)
-            } else {
-                ProtoStyle::default()
-            };
-            self.row_view(index, cells, style, selected)
-        };
-        Ok(Some(super::render_view_to_native(
-            &row,
-            send_message,
-            parent,
-            next_id,
-            None,
-        )?))
+        match index {
+            0 => {
+                let style = header_style(&Theme::current());
+                let header = self.row_view(0, &self.headers, style, false);
+                super::render_view_to_native(&header, send_message, parent, next_id, None)
+            }
+            1 if !self.rows.is_empty() => {
+                let body = TableBody { table: self };
+                super::render_view_to_native(&body, send_message, parent, next_id, None)
+            }
+            _ => return Ok(None),
+        }
+        .map(Some)
     }
 
     fn render_ansi(&self, frame: &mut Frame, area: Rect) {
@@ -530,15 +586,13 @@ mod tests {
         assert_eq!(header_cells[2].width, Dimension::Auto);
         assert_eq!(header_cells[2].flex_grow, 1.0);
 
+        let row_group = RegionId::new(6);
         let data_row_id = messages
             .iter()
-            .filter_map(|m| match m {
-                AppMessage::CreateRegion { id, parent, .. } if *parent == RegionId::new(1) => {
-                    Some(*id)
-                }
+            .find_map(|m| match m {
+                AppMessage::CreateRegion { id, parent, .. } if *parent == row_group => Some(*id),
                 _ => None,
             })
-            .nth(1)
             .expect("data row region");
         let data_cells = created_constraints(&messages, data_row_id);
         assert_eq!(data_cells.len(), 3);
@@ -546,6 +600,7 @@ mod tests {
         assert_eq!(data_cells[2].flex_grow, 1.0);
     }
 
+    /// Region 5, the group of data rows, leaves its role to the terminal.
     #[test]
     fn native_table_is_rows_of_cells_under_column_headers() {
         let mut table = Table::new()
@@ -575,12 +630,12 @@ mod tests {
                 (2, Role::Row, Some((1, 3)), false),
                 (3, Role::ColumnHeader, Some((1, 2)), false),
                 (4, Role::ColumnHeader, Some((2, 2)), false),
-                (5, Role::Row, Some((2, 3)), false),
-                (6, Role::Cell, Some((1, 2)), false),
-                (7, Role::Cell, Some((2, 2)), false),
-                (8, Role::Row, Some((3, 3)), true),
-                (9, Role::Cell, Some((1, 2)), false),
-                (10, Role::Cell, Some((2, 2)), false),
+                (6, Role::Row, Some((2, 3)), false),
+                (7, Role::Cell, Some((1, 2)), false),
+                (8, Role::Cell, Some((2, 2)), false),
+                (9, Role::Row, Some((3, 3)), true),
+                (10, Role::Cell, Some((1, 2)), false),
+                (11, Role::Cell, Some((2, 2)), false),
             ]
         );
     }
@@ -603,6 +658,39 @@ mod tests {
             .expect("header row region");
         assert_eq!(header_style.fg, Some(theme.primary));
         assert!(header_style.bold);
+    }
+
+    /// The terminal draws a region's text in the region's own style, so a
+    /// row's colours have to be on its cells.
+    #[test]
+    fn native_cells_have_the_text_style_of_their_row() {
+        let theme = Theme::dark();
+        Theme::set_current(theme.clone());
+        let table = Table::new()
+            .headers(vec!["A"])
+            .rows(vec![vec!["1"], vec!["2"]]);
+        let messages = native_messages(&table);
+        let cell_style = |text: &str| {
+            let cell = messages.iter().find_map(|m| match m {
+                AppMessage::SetContent {
+                    id,
+                    content: ultty_protocol::Content::Text(content),
+                } if content.text == text => Some(*id),
+                _ => None,
+            });
+            messages
+                .iter()
+                .find_map(|m| match m {
+                    AppMessage::CreateRegion { id, style, .. } if Some(*id) == cell => {
+                        Some((style.fg, style.bold))
+                    }
+                    _ => None,
+                })
+                .expect("cell region")
+        };
+        assert_eq!(cell_style("A"), (Some(theme.primary), true));
+        assert_eq!(cell_style("1"), (Some(theme.selection.fg), true));
+        assert_eq!(cell_style("2"), (None, false));
     }
 
     #[test]
@@ -696,11 +784,11 @@ mod tests {
     }
 
     #[test]
-    fn table_children_count_header_plus_rows() {
+    fn table_children_are_the_header_and_the_group_of_rows() {
         let table = Table::new()
             .headers(vec!["A"])
             .rows(vec![vec!["1"], vec!["2"], vec!["3"]]);
-        assert_eq!(<Table as View>::children_count(&table), 4);
+        assert_eq!(<Table as View>::children_count(&table), 2);
     }
 
     #[test]

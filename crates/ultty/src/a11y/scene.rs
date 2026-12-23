@@ -339,7 +339,7 @@ impl SceneSnapshot {
     /// each new or renamed one (a line, a growing child) would be spoken
     /// besides, and faster than, the region's announcements.
     /// `in_row_table` says whether its parent is a table one of whose rows
-    /// is selected.
+    /// is selected, or a group of such a table's rows.
     #[allow(clippy::too_many_arguments)]
     fn emit_region(
         &self,
@@ -437,7 +437,7 @@ impl SceneSnapshot {
                     out,
                     budget,
                     in_live,
-                    set.selects_rows,
+                    set.selects_rows || (in_row_table && region.semantics.role == Role::Group),
                 ) {
                     children.push(child);
                 }
@@ -523,7 +523,12 @@ impl SceneSnapshot {
             Role::Table => {
                 let mut rows = 0;
                 let mut columns = 0;
-                for row in children.filter(|child| child.semantics.role == Role::Row) {
+                let grouped = children.clone().filter(|c| c.semantics.role == Role::Group);
+                let grouped = grouped.flat_map(|group| self.children_of(group, by_id));
+                for row in children
+                    .chain(grouped)
+                    .filter(|child| child.semantics.role == Role::Row)
+                {
                     rows += 1;
                     facts.selects_rows |= row.semantics.selected;
                     let cells = self
@@ -556,8 +561,8 @@ struct SetFacts {
     /// `position` size among them, rows and cells (which are indexed
     /// instead) aside.
     size: Option<usize>,
-    /// A `Table`'s rows and columns: its `Row` children, and the most
-    /// `Cell`s and `ColumnHeader`s in one of them.
+    /// A `Table`'s rows and columns: its `Row` children, directly or in a
+    /// `Group`, and the most `Cell`s and `ColumnHeader`s in one of them.
     table_size: Option<(usize, usize)>,
     /// A `Table` one of whose rows is selected, so that its other rows
     /// are selectable, as list items are.
@@ -1654,6 +1659,38 @@ mod tests {
         let cell = region(&update, 9);
         assert_eq!(cell.role(), AkRole::Cell);
         assert_eq!((cell.label(), cell.column_index()), (Some("Bob"), Some(0)));
+        consume(update);
+    }
+
+    /// A table whose data rows scroll under its header has them in a group:
+    /// they count, and are selectable, as if they were its own children.
+    #[test]
+    fn a_table_counts_the_rows_in_its_groups() {
+        let mut scene = Scene::new();
+        let mut add = |id, parent, role, selected| {
+            scene
+                .add(id, parent, Content::None)
+                .set_semantics(Semantics {
+                    selected,
+                    ..semantics(role)
+                });
+        };
+        add(1, 0, Role::Table, false);
+        add(2, 1, Role::Row, false);
+        add(3, 2, Role::ColumnHeader, false);
+        add(4, 1, Role::Auto, false);
+        add(5, 4, Role::Row, false);
+        add(6, 5, Role::Cell, false);
+        add(7, 5, Role::Cell, false);
+        add(8, 4, Role::Row, true);
+        let update = full_scene(&scene);
+        let table = region(&update, 1);
+        assert_eq!(
+            (table.row_count(), table.column_count()),
+            (Some(3), Some(2))
+        );
+        let selected = [2, 5, 8].map(|id| region(&update, id).is_selected());
+        assert_eq!(selected, [Some(false), Some(false), Some(true)]);
         consume(update);
     }
 

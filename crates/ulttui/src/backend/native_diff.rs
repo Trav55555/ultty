@@ -36,6 +36,9 @@ pub(super) struct RegionSnapshot {
     /// The text of a live region announced so far (sent as
     /// `AppendContent`), in the form it has now; empty when not live.
     pub(super) announced: String,
+    /// The backend scrolls the nearest scrolling ancestor so this region
+    /// shows ([`record_keep_in_view`]).
+    pub(super) keep_in_view: bool,
 }
 
 /// Regions the terminal currently retains: stable ids plus sibling order.
@@ -171,6 +174,8 @@ pub(crate) struct FrameNotes {
     /// Live regions with bytes of their text drawn but not said: a task
     /// list item's checkbox, which its semantics give as `toggled`.
     pub(crate) unspoken: HashMap<RegionId, Range<usize>>,
+    /// Regions to keep on screen: the selected row of a list or table.
+    pub(crate) keep_in_view: HashSet<RegionId>,
 }
 
 thread_local! {
@@ -235,6 +240,17 @@ pub(crate) fn record_unspoken(id: RegionId, range: Range<usize>) {
     });
 }
 
+/// Record that region `id` is to stay on screen: the native backend scrolls
+/// the nearest ancestor with `overflow.y` of `Scroll` as little as it takes,
+/// unless the view sets that ancestor's scroll itself.
+pub(crate) fn record_keep_in_view(id: RegionId) {
+    NOTES_RECORDER.with(|recorder| {
+        if let Some(notes) = recorder.borrow_mut().as_mut() {
+            notes.keep_in_view.insert(id);
+        }
+    });
+}
+
 pub(crate) fn begin_frame_notes() {
     NOTES_RECORDER.with(|recorder| *recorder.borrow_mut() = Some(FrameNotes::default()));
 }
@@ -252,6 +268,7 @@ struct ProvisionalNode {
     content: Content,
     scroll: Option<(f32, f32, bool)>,
     semantics: Option<Semantics>,
+    keep_in_view: bool,
 }
 
 /// What the terminal agreed to, as far as the diff cares.
@@ -570,6 +587,7 @@ fn parse_provisional_tree(
                         content: Content::None,
                         scroll: None,
                         semantics: None,
+                        keep_in_view: notes.keep_in_view.contains(id),
                     },
                 );
                 order.entry(*parent).or_default().push(*id);
@@ -686,6 +704,7 @@ fn reconcile_children(
                 scroll: node.scroll,
                 semantics: node.semantics.clone(),
                 announced: String::new(),
+                keep_in_view: node.keep_in_view,
             },
         );
         new_order.push(stable);
@@ -1293,6 +1312,7 @@ mod tests {
                 scroll: None,
                 semantics: None,
                 announced: String::new(),
+                keep_in_view: false,
             },
         );
         tree.children.insert(ROOT, vec![id]);
