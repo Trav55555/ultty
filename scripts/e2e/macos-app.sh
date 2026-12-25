@@ -20,6 +20,11 @@ fail() {
         "$ctl" --pid "$pid" -v --read-timeout 2 --json windows >&2 || true
         sample "$pid" 1 -mayDie 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -80 >&2 || true
     fi
+    echo "-- Ultty's output" >&2
+    tail -40 "$helper/ultty.log" >&2 || true
+    sleep 3
+    find ~/Library/Logs/DiagnosticReports -name 'ultty*' -newer "$helper/onscreen" \
+        -exec head -c 6000 {} \; >&2 2>/dev/null || true
     [ -z "$shot" ] || capture
     exit 1
 }
@@ -62,7 +67,7 @@ expect_windows() {
     fail "$2: Ultty lists ${listed:-no answer}, the screen shows $shown, expected $1"
 }
 
-open "$app"
+open --stdout "$helper/ultty.log" --stderr "$helper/ultty.log" --env RUST_BACKTRACE=1 "$app"
 for _ in $(seq 60); do
     pid=$(pgrep -f "$exe" | head -1 || true)
     [ -n "$pid" ] && break
