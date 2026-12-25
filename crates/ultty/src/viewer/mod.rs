@@ -1045,6 +1045,8 @@ fn next_animated_frame(renderer: &Renderer) -> Option<Instant> {
 impl ApplicationHandler<()> for Viewer {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.window.is_none() {
+            #[cfg(target_os = "macos")]
+            crate::platform::macos_app::set_dock_icon();
             if let Err(error) = self.create(events) {
                 self.failure = Some(error.to_string());
                 events.exit();

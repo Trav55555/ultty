@@ -3,6 +3,7 @@ set -euo pipefail
 
 EXPECTED_VERSION=""
 RUN_BINARIES=0
+MACOS_APP=0
 TARBALLS=()
 DEBS=()
 RPMS=()
@@ -25,6 +26,7 @@ OPTIONS:
   --homebrew-rendered <path>   Verify a rendered formula: metadata plus no
                                leftover VERSION/SHA256_ placeholders and
                                64-hex-character sha256 values
+  --macos-app                  Expect Ultty.app, with its icon, in the tarballs
   --run-binaries               Run all three extracted executables with --version
   -h, --help                   Show this help
 USAGE
@@ -55,6 +57,10 @@ while [[ $# -gt 0 ]]; do
     --homebrew-rendered)
       RENDERED_FORMULAS+=("${2:?missing value for --homebrew-rendered}")
       shift 2
+      ;;
+    --macos-app)
+      MACOS_APP=1
+      shift
       ;;
     --run-binaries)
       RUN_BINARIES=1
@@ -141,6 +147,11 @@ verify_tarball() {
   require_list_entry "$list" "dist/terminfo/ultty.terminfo" "$label"
   require_list_entry "$list" "dist/shell-integration/ultty.bash" "$label"
   require_list_entry "$list" "dist/shell-integration/ultty.zsh" "$label"
+  if [[ "$MACOS_APP" -eq 1 ]]; then
+    require_list_entry "$list" "Ultty.app/Contents/Info.plist" "$label"
+    require_list_entry "$list" "Ultty.app/Contents/MacOS/ultty" "$label"
+    require_list_entry "$list" "Ultty.app/Contents/Resources/ultty.icns" "$label"
+  fi
 
   if [[ "$RUN_BINARIES" -eq 1 ]]; then
     local unpack_dir

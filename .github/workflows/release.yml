@@ -99,6 +99,9 @@ jobs:
           cp -R ../../../dist/icons package/dist/
           cp -R ../../../dist/terminfo package/dist/
           cp -R ../../../dist/shell-integration package/dist/
+          case "${{ matrix.target }}" in
+            *-apple-darwin) ../../../scripts/macos-app-bundle.sh ultty package ;;
+          esac
           tar czf ../../../ultty-${{ env.RELEASE_TAG }}-${{ matrix.target }}.tar.gz -C package .
 
       - name: Smoke tarball contents

@@ -3284,6 +3284,8 @@ impl ApplicationHandler<AppEvent> for AppHandler {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        ultty::platform::macos_app::set_dock_icon();
         let config = self.config.take().unwrap_or_else(Config::load);
         let options = self.options.take().unwrap_or_default();
         match App::new(

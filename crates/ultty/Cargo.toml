@@ -125,6 +125,7 @@ xkeysym = "0.2.1"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSApplication",
+    "NSImage",
     "NSResponder",
     "NSRunningApplication",
     "NSView",
@@ -133,6 +134,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "bitflags",
     "libc",
 ] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSData", "std"] }
 
 [dev-dependencies]
 criterion = { workspace = true }

@@ -51,6 +51,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   directory (OSC 7), and there is a fish script. Login bash, other shells and
   ssh are not injected.
 
+- macOS: `Ultty.app`, with an icon for Finder, Spotlight and the Dock, in the
+  macOS tarballs (`scripts/macos-app-bundle.sh` makes it from a build). It
+  opens login shells in the home directory. `ultty` started from a shell shows
+  the icon in the Dock too.
+
 ### Changed
 
 - Frames follow the monitor's refresh rate instead of stopping at about 60 a

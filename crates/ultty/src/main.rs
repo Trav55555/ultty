@@ -17,6 +17,7 @@ use app::{LaunchOptions, StartupCommand};
 static GLOBAL: ultty::heap_stats::Counting = ultty::heap_stats::Counting;
 
 fn main() -> Result<ExitCode> {
+    ultty::platform::macos_app::leave_root_directory();
     let (command, new_process, quick, config_path, config_overrides, working_dir) =
         match invocation(std::env::args().skip(1)) {
             Ok(Invocation::Attach { args }) => {

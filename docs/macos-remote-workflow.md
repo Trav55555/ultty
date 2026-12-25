@@ -110,6 +110,18 @@ tic -x unpacked/dist/terminfo/ultty.terminfo
 xattr -dr com.apple.quarantine ~/.local/bin/ultty ~/.local/bin/ulttyctl ~/.local/bin/ultty-session
 ```
 
+The tarball also holds `Ultty.app`, the same terminal as an app with its icon for Finder, Spotlight and the Dock:
+
+```sh
+mkdir -p ~/Applications
+rm -rf ~/Applications/Ultty.app
+cp -R unpacked/Ultty.app ~/Applications/
+xattr -dr com.apple.quarantine ~/Applications/Ultty.app
+open ~/Applications/Ultty.app
+```
+
+Built from source, make it with `scripts/macos-app-bundle.sh target/release/ultty ~/Applications`. Shells opened by the app are login shells and start in your home directory. `ultty` started from a shell shows the same icon in the Dock while it runs.
+
 Make sure `~/.local/bin` is on your `PATH` (for example `export PATH="$HOME/.local/bin:$PATH"` in `~/.zshrc`), then check:
 
 ```sh
