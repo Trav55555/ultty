@@ -243,6 +243,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 - Split panes show the copy-mode cursor and selection, underlined links while
   Ctrl is held, and the visual bell. So does an unsplit tab with a native app
   connected that is not covering the grid.
+- Closing the first window takes it off the screen while Ultty keeps running.
+  Its frame used to stay, so on macOS the close button seemed to do nothing.
+- macOS: with every window closed, a click on the Dock icon opens one.
+- `ultty --attach` takes its window down at once when closed, also while the
+  host does not answer.
 - `behavior.opacity` applies to unsplit tabs too, not only to split ones.
 - Images placed under cell backgrounds (kitty `z` below -1073741824) show in
   unsplit tabs.

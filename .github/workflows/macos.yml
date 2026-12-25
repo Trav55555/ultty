@@ -90,3 +90,14 @@ jobs:
             ultty-*-aarch64-apple-darwin.tar.gz
             ultty-*-aarch64-apple-darwin.tar.gz.sha256
           retention-days: 14
+      - name: Open, close and reopen Ultty.app
+        if: github.event_name == 'push' || inputs.package == true
+        timeout-minutes: 5
+        run: scripts/e2e/macos-app.sh target/release/package/Ultty.app target/release/ulttyctl ultty-app.png
+      - name: Upload macOS app screenshot
+        if: always() && hashFiles('ultty-app.png') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ultty-app-screenshot
+          path: ultty-app.png
+          retention-days: 14

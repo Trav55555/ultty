@@ -3,6 +3,9 @@
 //! `scripts/macos-app-bundle.sh` makes `Ultty.app`, whose icon macOS reads
 //! from the bundle. Started as a bare binary from a shell there is no bundle,
 //! so the running app sets its own icon ([`set_dock_icon`]).
+//!
+//! The app stays in the Dock when its last window closes; [`on_reopen`] hears
+//! the click on its icon that asks for a window again.
 
 use std::path::Path;
 
@@ -60,6 +63,71 @@ pub fn set_dock_icon() {
     };
     // SAFETY: called on the main thread, as `main_thread` shows, with an image that is alive for the call and that AppKit retains.
     unsafe { NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&icon)) };
+}
+
+#[cfg(target_os = "macos")]
+thread_local! {
+    static REOPEN: std::cell::OnceCell<Box<dyn Fn()>> = const { std::cell::OnceCell::new() };
+}
+
+/// The app delegate's `applicationShouldHandleReopen:hasVisibleWindows:`.
+#[cfg(target_os = "macos")]
+extern "C-unwind" fn should_handle_reopen(
+    _delegate: *mut objc2::runtime::AnyObject,
+    _selector: objc2::runtime::Sel,
+    _app: *mut objc2::runtime::AnyObject,
+    has_visible_windows: objc2::runtime::Bool,
+) -> objc2::runtime::Bool {
+    if !has_visible_windows.as_bool() {
+        REOPEN.with(|reopen| {
+            if let Some(reopen) = reopen.get() {
+                reopen();
+            }
+        });
+    }
+    objc2::runtime::Bool::YES
+}
+
+/// Call `reopen` when the user opens the running app again, from the Dock,
+/// Finder or Spotlight, while it shows no window. winit's app delegate leaves
+/// that request out, so this adds the method to it. Call it once, on the main
+/// thread, between building the event loop and running it.
+#[cfg(target_os = "macos")]
+pub fn on_reopen(reopen: impl Fn() + 'static) {
+    use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+    use objc2::{ffi, sel, Encode, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+
+    let Some(main_thread) = MainThreadMarker::new() else {
+        return;
+    };
+    let Some(delegate) = NSApplication::sharedApplication(main_thread).delegate() else {
+        tracing::warn!("no app delegate: the Dock icon will not reopen a window");
+        return;
+    };
+    if REOPEN.with(|slot| slot.set(Box::new(reopen))).is_err() {
+        return;
+    }
+    let delegate: &AnyObject = (*delegate).as_ref();
+    let class: *const AnyClass = delegate.class();
+    let method: extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool =
+        should_handle_reopen;
+    let types = std::ffi::CString::new(format!("{0}@:@{0}", Bool::ENCODING)).unwrap_or_default();
+    // SAFETY: `class` is a registered class, and `method` has the receiver, selector and argument types that `types` and AppKit's declaration of this selector give; the runtime calls it with those.
+    let added = unsafe {
+        ffi::class_addMethod(
+            class.cast_mut(),
+            sel!(applicationShouldHandleReopen:hasVisibleWindows:),
+            std::mem::transmute::<
+                extern "C-unwind" fn(*mut AnyObject, Sel, *mut AnyObject, Bool) -> Bool,
+                Imp,
+            >(method),
+            types.as_ptr(),
+        )
+    };
+    if !added.as_bool() {
+        tracing::warn!("the app delegate already handles reopening");
+    }
 }
 
 #[cfg(test)]

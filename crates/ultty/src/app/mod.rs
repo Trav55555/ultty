@@ -154,6 +154,9 @@ enum AppEvent {
     Accessibility(accesskit_winit::Event),
     /// SIGTERM, SIGHUP or SIGINT: exit as if the window were closed.
     ShutdownSignal,
+    /// macOS: the running app was opened again while it shows no window.
+    #[cfg(target_os = "macos")]
+    Reopen,
     /// The GPU setup finished, or failed; see `gpu`.
     Renderer(gpu::Handoff),
     /// The GPU setup is about to configure the window's surface: drop its
@@ -737,6 +740,7 @@ impl WindowState {
         gpu::spawn_setup(
             key,
             window.clone(),
+            event_loop.owned_display_handle(),
             size,
             config.colors.clone(),
             fonts_receiver,
@@ -1596,7 +1600,7 @@ impl App {
 
     /// Close one window. Returns `true` when the application event loop should
     /// exit (last window closed on Linux, unless a quick terminal still exists;
-    /// macOS stays alive with zero windows).
+    /// macOS stays alive with zero windows, see [`AppEvent::Reopen`]).
     pub(super) fn close_window(&mut self, key: WindowKey) -> bool {
         let closing_quick = self.quick_window == Some(key);
         if !closing_quick && self.normal_window_count() <= 1 {
@@ -2235,6 +2239,13 @@ impl App {
                 "Failed to catch termination signals; one will kill Ultty without cleanup: {}",
                 e
             );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let proxy = event_loop.create_proxy();
+            ultty::platform::macos_app::on_reopen(move || {
+                let _ = proxy.send_event(AppEvent::Reopen);
+            });
         }
         let mut handler = AppHandler {
             proxy: event_loop.create_proxy(),
@@ -3276,12 +3287,7 @@ struct AppHandler {
 
 impl ApplicationHandler<AppEvent> for AppHandler {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(app) = self.app.as_mut() {
-            if cfg!(target_os = "macos") && app.windows.is_empty() && app.quick_window.is_none() {
-                if let Err(error) = app.open_new_window(event_loop) {
-                    tracing::warn!("Failed to reopen window: {error:#}");
-                }
-            }
+        if self.app.is_some() {
             return;
         }
         #[cfg(target_os = "macos")]
@@ -3340,6 +3346,15 @@ impl ApplicationHandler<AppEvent> for AppHandler {
                         app.with_window(key, |ctx| {
                             ctx.handle_accessibility_event(event.window_event);
                         });
+                    }
+                    app.update_and_schedule(event_loop);
+                }
+            }
+            #[cfg(target_os = "macos")]
+            AppEvent::Reopen => {
+                if let Some(app) = self.app.as_mut().filter(|app| app.windows.is_empty()) {
+                    if let Err(error) = app.open_new_window(event_loop) {
+                        tracing::warn!("Failed to reopen a window: {error:#}");
                     }
                     app.update_and_schedule(event_loop);
                 }
