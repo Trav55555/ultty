@@ -245,6 +245,8 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   connected that is not covering the grid.
 - Closing the first window takes it off the screen while Ultty keeps running.
   Its frame used to stay, so on macOS the close button seemed to do nothing.
+- macOS: Ultty starts as a local terminal again; since November only
+  `ultty --attach` did.
 - macOS: Ultty no longer keeps itself busy with its own window events, which
   slowed it down and could hold up clicks and drawing.
 - macOS: with every window closed, a click on the Dock icon opens one.

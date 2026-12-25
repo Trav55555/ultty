@@ -3,16 +3,25 @@
 # with the app still running, then open the app again (as a click on its Dock
 # icon does) and get a window back.
 #
-#   scripts/e2e/macos-app.sh ULTTY_APP ULTTYCTL [screenshot.png]
+# Then the same Close button in `ultty --attach`, which has to end it.
+# Both are clicked with the mouse, which the terminal running this needs
+# macOS's accessibility permission for.
+#
+#   scripts/e2e/macos-app.sh ULTTY_APP ULTTYCTL ULTTY_SESSION [screenshot.png]
 set -euo pipefail
 app=$(cd "$1" && pwd)
 ctl=$2
-shot=${3:-}
+session_host=$3
+shot=${4:-}
 exe="$app/Contents/MacOS/ultty"
 unset ULTTY_SOCKET ULTTY_AUTH_TOKEN ULTTY_PANE ULTTY_PID
 
 pid=""
-cleanup() { [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; }
+host_pid=""
+cleanup() {
+    [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
+    [ -z "$host_pid" ] || kill "$host_pid" 2>/dev/null || true
+}
 trap cleanup EXIT
 fail() {
     echo "FAIL: $*" >&2
@@ -49,7 +58,20 @@ cat >"$helper/onscreen.swift" <<'SWIFT'
 import CoreGraphics
 let pid = Int(CommandLine.arguments[1])!
 let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
-print(list.filter { $0["kCGWindowOwnerPID"] as? Int == pid && $0["kCGWindowLayer"] as? Int == 0 }.count)
+let windows = list.filter { $0["kCGWindowOwnerPID"] as? Int == pid && $0["kCGWindowLayer"] as? Int == 0 }
+if CommandLine.arguments.count < 3 {
+    print(windows.count)
+} else {
+    // Click the Close button at the right end of the window's title bar.
+    let bounds = CGRect(dictionaryRepresentation: windows[0]["kCGWindowBounds"] as! CFDictionary)!
+    let close = CGPoint(x: bounds.maxX - 24, y: bounds.minY + 22)
+    print("clicking \(close) of \(bounds)")
+    for type in [CGEventType.mouseMoved, .leftMouseDown, .leftMouseUp] {
+        CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: close, mouseButton: .left)!
+            .post(tap: .cghidEventTap)
+        usleep(150_000)
+    }
+}
 SWIFT
 swiftc -o "$helper/onscreen" "$helper/onscreen.swift"
 
@@ -67,7 +89,7 @@ expect_windows() {
     fail "$2: Ultty lists ${listed:-no answer}, the screen shows $shown, expected $1"
 }
 
-open --stdout "$helper/ultty.log" --stderr "$helper/ultty.log" --env RUST_BACKTRACE=1 "$app"
+open --stdout "$helper/ultty.log" --stderr "$helper/ultty.log" "$app"
 for _ in $(seq 60); do
     pid=$(pgrep -f "$exe" | head -1 || true)
     [ -n "$pid" ] && break
@@ -76,10 +98,34 @@ done
 [ -n "$pid" ] || fail "Ultty.app did not start"
 expect_windows 1 "after opening the app"
 [ -z "$shot" ] || { sleep 2; capture; }
-first=$("$ctl" --pid "$pid" --json windows |
-    python3 -c 'import json,sys; print(json.load(sys.stdin)["windows"][0]["id"])')
-"$ctl" --pid "$pid" close-window "$first"
+"$helper/onscreen" "$pid" close
 expect_windows 0 "after closing the only window"
 open "$app"
 expect_windows 1 "after opening the running app again"
+kill "$pid"
+pid=""
+
+# Wait for up to $1 seconds until the rest of the arguments succeed.
+within() {
+    local deadline=$((SECONDS + $1))
+    shift
+    until "$@"; do
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 0.3
+    done
+}
+name="macos-app-$$"
+"$session_host" host "$name" >"$helper/host.log" 2>&1 &
+host_pid=$!
+sleep 2
+"$exe" --attach "$name" >"$helper/ultty.log" 2>&1 &
+pid=$!
+shows_a_window() { [ "$("$helper/onscreen" "$pid")" = 1 ]; }
+has_ended() { ! kill -0 "$pid" 2>/dev/null; }
+within 30 shows_a_window || { cat "$helper/host.log" >&2; fail "ultty --attach shows no window"; }
+sleep 2
+"$helper/onscreen" "$pid" close
+within 5 has_ended || fail "the Close button did not end ultty --attach"
+pid=""
+echo "ok: the Close button ends ultty --attach"
 echo "macos-app: ok"

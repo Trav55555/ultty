@@ -93,7 +93,7 @@ jobs:
       - name: Open, close and reopen Ultty.app
         if: github.event_name == 'push' || inputs.package == true
         timeout-minutes: 5
-        run: scripts/e2e/macos-app.sh target/release/package/Ultty.app target/release/ulttyctl ultty-app.png
+        run: scripts/e2e/macos-app.sh target/release/package/Ultty.app target/release/ulttyctl target/release/ultty-session ultty-app.png
       - name: Upload macOS app screenshot
         if: always() && hashFiles('ultty-app.png') != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
