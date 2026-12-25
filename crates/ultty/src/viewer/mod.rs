@@ -1056,6 +1056,13 @@ impl ApplicationHandler<()> for Viewer {
     fn user_event(&mut self, _events: &ActiveEventLoop, _event: ()) {
         self.receive();
     }
+    /// Take the window down at once: the connection's thread can need seconds
+    /// to end when the host does not answer.
+    fn exiting(&mut self, _events: &ActiveEventLoop) {
+        self.renderer = None;
+        self.surface = None;
+        self.window = None;
+    }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();
         let mut deadline = self.options.exit_after.map(|limit| self.started + limit);
