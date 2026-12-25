@@ -16,8 +16,23 @@ cleanup() { [ -z "$pid" ] || kill "$pid" 2>/dev/null || true; }
 trap cleanup EXIT
 fail() {
     echo "FAIL: $*" >&2
-    [ -z "$pid" ] || "$ctl" --pid "$pid" --json windows >&2 || true
+    if [ -n "$pid" ]; then
+        "$ctl" --pid "$pid" -v --read-timeout 2 --json windows >&2 || true
+        sample "$pid" 1 -mayDie 2>/dev/null | sed -n '/Call graph/,/Total number/p' | head -80 >&2 || true
+    fi
+    [ -z "$shot" ] || capture
     exit 1
+}
+# Screen capture waits for ever if macOS asks for permission.
+capture() {
+    screencapture -x "$shot" &
+    local capture_pid=$!
+    for _ in $(seq 20); do
+        kill -0 "$capture_pid" 2>/dev/null || return 0
+        sleep 0.5
+    done
+    kill "$capture_pid" 2>/dev/null || true
+    echo "no screenshot: screencapture did not finish" >&2
 }
 if pgrep -f "$exe" >/dev/null; then
     echo "$app is already running; quit it first" >&2
@@ -35,12 +50,12 @@ swiftc -o "$helper/onscreen" "$helper/onscreen.swift"
 
 # Wait until Ultty lists $1 windows and the screen shows as many.
 expect_windows() {
-    local listed="" shown=""
-    for _ in $(seq 60); do
-        listed=$("$ctl" --pid "$pid" --json windows 2>/dev/null |
+    local listed="" shown="" deadline=$((SECONDS + 40))
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        listed=$("$ctl" --pid "$pid" --read-timeout 2 --json windows 2>/dev/null |
             python3 -c 'import json,sys; print(len(json.load(sys.stdin)["windows"]))' 2>/dev/null || true)
         shown=$("$helper/onscreen" "$pid")
-        [ "$listed" = "$1" ] && [ "$shown" = "$1" ] && return
+        [ "$listed" = "$1" ] && [ "$shown" = "$1" ] && { echo "ok: $2"; return; }
         kill -0 "$pid" 2>/dev/null || fail "Ultty exited: $2"
         sleep 0.5
     done
@@ -55,7 +70,7 @@ for _ in $(seq 60); do
 done
 [ -n "$pid" ] || fail "Ultty.app did not start"
 expect_windows 1 "after opening the app"
-[ -z "$shot" ] || { sleep 2; screencapture -x "$shot" || true; }
+[ -z "$shot" ] || { sleep 2; capture; }
 first=$("$ctl" --pid "$pid" --json windows |
     python3 -c 'import json,sys; print(json.load(sys.stdin)["windows"][0]["id"])')
 "$ctl" --pid "$pid" close-window "$first"

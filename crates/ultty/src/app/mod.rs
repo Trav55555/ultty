@@ -2981,6 +2981,10 @@ impl WindowCtx<'_> {
         self.win.needs_redraw = true;
     }
 
+    /// Runs on every move and resize. It must not ask whether the window is
+    /// maximized on macOS: winit changes the window's style to find out, which
+    /// moves and resizes it, so the app would do nothing else. Zoomed windows
+    /// have round corners there.
     pub(super) fn update_window_corner_radius(&mut self) {
         let size = self.win.window.inner_size();
         let monitor_size = self
@@ -2988,8 +2992,8 @@ impl WindowCtx<'_> {
             .window
             .current_monitor()
             .map(|monitor| monitor.size());
-        let square_corners =
-            window_should_use_square_corners(size, monitor_size, self.win.window.is_maximized());
+        let is_maximized = cfg!(not(target_os = "macos")) && self.win.window.is_maximized();
+        let square_corners = window_should_use_square_corners(size, monitor_size, is_maximized);
         self.win.square_corners = square_corners;
         let radius = if square_corners {
             0.0
