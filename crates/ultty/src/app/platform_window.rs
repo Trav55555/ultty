@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use winit::dpi::{PhysicalPosition, PhysicalSize, Position, Size};
 use winit::error::{ExternalError, NotSupportedError};
+use winit::event_loop::OwnedDisplayHandle;
 use winit::monitor::MonitorHandle;
 use winit::raw_window_handle::{
     DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
@@ -78,6 +79,19 @@ impl PlatformWindow {
         proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
         Self::WaylandLayer(Arc::new(WaylandLayerHandle::new(key, surface, proxy)))
+    }
+
+    /// The display handle for a GPU instance that will outlive this window.
+    /// A layer surface has its own Wayland connection, so it is its own.
+    pub(super) fn instance_display(
+        &self,
+        display: &OwnedDisplayHandle,
+    ) -> Box<dyn wgpu::wgt::WgpuHasDisplayHandle> {
+        match self {
+            Self::Winit(_) => Box::new(display.clone()),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            Self::WaylandLayer(_) => Box::new(self.clone()),
+        }
     }
 
     pub(super) fn as_winit(&self) -> Option<&Arc<Window>> {

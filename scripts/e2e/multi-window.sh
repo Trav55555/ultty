@@ -548,6 +548,24 @@ print(w2[0]["id"])
 "$ULTTYCTL" --pane "$si_win2_pane" wait-for --timeout 5000 "SLICE6_EXEC_OK" >/dev/null \
     || fail "single-instance -e window did not run command"
 
+# Closing the first window by its Close button takes it off the screen while
+# the others stay: the shared GPU instance must not keep it alive.
+first_win=$(xdotool_on search --onlyvisible --pid "$ultty_pid" | sort -n | head -1)
+xdotool_on windowmove "$first_win" 300 150
+xdotool_on windowraise "$first_win"
+xdotool_on windowfocus --sync "$first_win"
+xdotool_on mousemove --window "$first_win" 776 22
+xdotool_on click 1
+first_gone=0
+for _ in $(seq 50); do
+    if ! xdotool_on search --onlyvisible --pid "$ultty_pid" | grep -qx "$first_win"; then
+        first_gone=1
+        break
+    fi
+    sleep 0.1
+done
+[ "$first_gone" -eq 1 ] || fail "the first window stayed on screen after it was closed"
+
 # `ultty --new-process` bypasses single-instance and starts a second process.
 env -u WAYLAND_DISPLAY -u ULTTY_PID \
     DISPLAY="$display" \

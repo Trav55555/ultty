@@ -3955,12 +3955,19 @@ mod tests {
         assert!(moved(&session), "scrolled off the screen");
     }
 
+    /// The socket buffers are raised to hold the whole frame: macOS gives a
+    /// socket pair 8 KiB, and writing more than fits waits for a reader.
     #[test]
     fn poll_drains_frame_larger_than_4kib_in_one_call() {
+        use nix::sys::socket::{setsockopt, sockopt};
         use std::io::Write;
         use ultty_protocol::{Encode, TextContent};
 
         let (server, mut peer) = UnixStream::pair().unwrap();
+        setsockopt(&peer, sockopt::SndBuf, &(64 * 1024)).unwrap();
+        setsockopt(&server, sockopt::RcvBuf, &(64 * 1024)).unwrap();
+        peer.set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
         let mut session = NativeSession::new(server, 1, TabId::new(0)).unwrap();
         negotiate_all_test_capabilities(&mut session);
         run_frame(&mut session, 1, vec![create_region(1, 0)]);

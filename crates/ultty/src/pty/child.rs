@@ -57,15 +57,20 @@ impl Child {
     }
 
     /// Spawn `shell` with no arguments, plus whatever it needs to load the
-    /// shell integration.
+    /// shell integration. In a macOS app it is a login shell
+    /// ([`crate::platform::macos_app::runs_from_bundle`]).
     fn spawn_interactive_shell(
         shell: &str,
         working_dir: &Path,
         size: PtySize,
         env: &[(OsString, OsString)],
     ) -> Result<Self> {
-        let Some((args, env)) = shell_integration::spawn_plan(shell, &[shell], env) else {
-            return Self::spawn(shell, &[shell], working_dir, size, env);
+        let mut args = vec![shell];
+        if crate::platform::macos_app::runs_from_bundle() {
+            args.push("-l");
+        }
+        let Some((args, env)) = shell_integration::spawn_plan(shell, &args, env) else {
+            return Self::spawn(shell, &args, working_dir, size, env);
         };
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         Self::spawn(shell, &args, working_dir, size, &env)

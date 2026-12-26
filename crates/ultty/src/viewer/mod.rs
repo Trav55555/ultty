@@ -1045,6 +1045,8 @@ fn next_animated_frame(renderer: &Renderer) -> Option<Instant> {
 impl ApplicationHandler<()> for Viewer {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if self.window.is_none() {
+            #[cfg(target_os = "macos")]
+            crate::platform::macos_app::set_dock_icon();
             if let Err(error) = self.create(events) {
                 self.failure = Some(error.to_string());
                 events.exit();
@@ -1053,6 +1055,13 @@ impl ApplicationHandler<()> for Viewer {
     }
     fn user_event(&mut self, _events: &ActiveEventLoop, _event: ()) {
         self.receive();
+    }
+    /// Take the window down at once: the connection's thread can need seconds
+    /// to end when the host does not answer.
+    fn exiting(&mut self, _events: &ActiveEventLoop) {
+        self.renderer = None;
+        self.surface = None;
+        self.window = None;
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let now = Instant::now();

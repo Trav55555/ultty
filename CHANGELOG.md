@@ -51,6 +51,11 @@ versions may break the native protocol, the `ulttui` API, and config keys.
   directory (OSC 7), and there is a fish script. Login bash, other shells and
   ssh are not injected.
 
+- macOS: `Ultty.app`, with an icon for Finder, Spotlight and the Dock, in the
+  macOS tarballs (`scripts/macos-app-bundle.sh` makes it from a build). It
+  opens login shells in the home directory. `ultty` started from a shell shows
+  the icon in the Dock too.
+
 ### Changed
 
 - Frames follow the monitor's refresh rate instead of stopping at about 60 a
@@ -238,6 +243,15 @@ versions may break the native protocol, the `ulttui` API, and config keys.
 - Split panes show the copy-mode cursor and selection, underlined links while
   Ctrl is held, and the visual bell. So does an unsplit tab with a native app
   connected that is not covering the grid.
+- Closing the first window takes it off the screen while Ultty keeps running.
+  Its frame used to stay, so on macOS the close button seemed to do nothing.
+- macOS: Ultty starts as a local terminal again; since November only
+  `ultty --attach` did.
+- macOS: Ultty no longer keeps itself busy with its own window events, which
+  slowed it down and could hold up clicks and drawing.
+- macOS: with every window closed, a click on the Dock icon opens one.
+- `ultty --attach` takes its window down at once when closed, also while the
+  host does not answer.
 - `behavior.opacity` applies to unsplit tabs too, not only to split ones.
 - Images placed under cell backgrounds (kitty `z` below -1073741824) show in
   unsplit tabs.

@@ -72,10 +72,12 @@ jobs:
           cp -R dist/icons target/release/package/dist/
           cp -R dist/terminfo target/release/package/dist/
           cp -R dist/shell-integration target/release/package/dist/
+          scripts/macos-app-bundle.sh target/release/ultty target/release/package
           tarball="ultty-${short_sha}-aarch64-apple-darwin.tar.gz"
           tar czf "${tarball}" -C target/release/package .
           scripts/release-artifact-smoke.sh \
             --tarball "${tarball}" \
+            --macos-app \
             --run-binaries
           shasum -a 256 "${tarball}" > "${tarball}.sha256"
           cat "${tarball}.sha256"
@@ -87,4 +89,15 @@ jobs:
           path: |
             ultty-*-aarch64-apple-darwin.tar.gz
             ultty-*-aarch64-apple-darwin.tar.gz.sha256
+          retention-days: 14
+      - name: Open, close and reopen Ultty.app
+        if: github.event_name == 'push' || inputs.package == true
+        timeout-minutes: 5
+        run: scripts/e2e/macos-app.sh target/release/package/Ultty.app target/release/ulttyctl target/release/ultty-session ultty-app.png
+      - name: Upload macOS app screenshot
+        if: always() && hashFiles('ultty-app.png') != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ultty-app-screenshot
+          path: ultty-app.png
           retention-days: 14

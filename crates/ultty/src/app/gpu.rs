@@ -26,7 +26,7 @@ use ultty::renderer::{
 };
 use ultty::terminal_manager::WindowKey;
 use winit::dpi::PhysicalSize;
-use winit::event_loop::EventLoopProxy;
+use winit::event_loop::{EventLoopProxy, OwnedDisplayHandle};
 
 use super::platform_window::PlatformWindow;
 use super::{cpu_frames, AppEvent, WindowCtx};
@@ -358,10 +358,14 @@ pub(super) fn setup_with_shared(
 /// has before it configures the surface. Ultty asks for it on Wayland, where
 /// the CPU frames and the swapchain share the window's `wl_surface`; see
 /// [`cpu_frames::configure_after_retiring`].
+///
+/// On macOS the surface is made here, on the main thread, before the worker
+/// starts: AppKit gives out a window's view nowhere else.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn spawn_setup(
     window_key: WindowKey,
     window: PlatformWindow,
+    display: OwnedDisplayHandle,
     size: PhysicalSize<u32>,
     colors: ColorConfig,
     fonts: mpsc::Receiver<Fonts>,
@@ -369,6 +373,8 @@ pub(super) fn spawn_setup(
     retire_cpu_frames: bool,
     proxy: EventLoopProxy<AppEvent>,
 ) -> std::io::Result<()> {
+    let opened =
+        cfg!(target_os = "macos").then(|| open_surface(&window, &display, primary_backends()));
     std::thread::Builder::new()
         .name("ultty-gpu-setup".into())
         .spawn(move || {
@@ -383,6 +389,8 @@ pub(super) fn spawn_setup(
             });
             let result = setup(
                 window,
+                &display,
+                opened,
                 size,
                 &colors,
                 fonts,
@@ -394,20 +402,26 @@ pub(super) fn spawn_setup(
         .map(drop)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn setup(
     window: PlatformWindow,
+    display: &OwnedDisplayHandle,
+    opened: Option<Result<(wgpu::Instance, wgpu::Surface<'static>)>>,
     size: PhysicalSize<u32>,
     colors: &ColorConfig,
     fonts: mpsc::Receiver<Fonts>,
     paced_by_frame_callbacks: bool,
     retire_cpu_frames: Option<impl FnOnce(mpsc::Sender<()>)>,
 ) -> Result<Box<Gpu>> {
-    let primary = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY);
-    let (instance, surface, adapter) = match request_gpu(&window, primary) {
+    let primary = opened
+        .unwrap_or_else(|| open_surface(&window, display, primary_backends()))
+        .and_then(request_gpu);
+    let (instance, surface, adapter) = match primary {
         Ok(gpu) => gpu,
         Err(primary) => {
             tracing::info!("No primary GPU backend ({primary:#}); trying GL");
-            request_gpu(&window, wgpu::Backends::SECONDARY).map_err(|gl| {
+            let secondary = open_surface(&window, display, wgpu::Backends::SECONDARY);
+            secondary.and_then(request_gpu).map_err(|gl| {
                 if ultty::platform::vulkan_icd::narrowed_env() {
                     anyhow::anyhow!(
                         "{primary:#}; with GL: {gl:#} \
@@ -466,18 +480,33 @@ fn setup(
     }))
 }
 
-/// An instance, a surface for `window`, and an adapter that can draw to it,
-/// limited to `backends`.
-fn request_gpu(
+fn primary_backends() -> wgpu::Backends {
+    wgpu::Backends::from_env().unwrap_or(wgpu::Backends::PRIMARY)
+}
+
+/// An instance limited to `backends`, and a surface for `window`.
+///
+/// Every window shares the instance, and it keeps its display handle for the
+/// life of the process. That handle must not be the window itself, which
+/// would then stay on screen after it is closed.
+fn open_surface(
     window: &PlatformWindow,
+    display: &OwnedDisplayHandle,
     backends: wgpu::Backends,
-) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
+) -> Result<(wgpu::Instance, wgpu::Surface<'static>)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
-        display: Some(Box::new(window.clone())),
+        display: Some(window.instance_display(display)),
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
     let surface = instance.create_surface(window.clone())?;
+    Ok((instance, surface))
+}
+
+/// The instance and surface, with an adapter that can draw to the surface.
+fn request_gpu(
+    (instance, surface): (wgpu::Instance, wgpu::Surface<'static>),
+) -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter)> {
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
         power_preference: wgpu::PowerPreference::HighPerformance,
         compatible_surface: Some(&surface),

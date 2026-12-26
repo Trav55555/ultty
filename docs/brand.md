@@ -9,6 +9,9 @@ The Ultty logo and app icon are original project assets and follow the repositor
 - `dist/icons/hicolor/64x64/apps/ultty.png`: standard launcher export.
 - `dist/icons/hicolor/128x128/apps/ultty.png`: high-density launcher export.
 - `dist/icons/hicolor/256x256/apps/ultty.png`: release-page and high-density export.
+- `dist/macos/ultty.svg`: editable source of the macOS icon, the same mark on Apple's icon grid (an 824px tile in 1024px).
+- `dist/macos/ultty.icns`: icon of `Ultty.app`, exported from it at 16px to 1024px.
+- `dist/macos/ultty-512.png`: Dock icon Ultty sets when it runs outside the app.
 
 ## Usage
 
