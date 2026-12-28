@@ -76,11 +76,11 @@ Client implementation commits: `35a7ec7` and `eea306197082cdbeeac7c5c9b5f4272b6f
 
 Layout and initial capability graphical candidate SHA-256:
 `57761bf059938d2073fe2fd7f8e30d39031f30d15ac2bb543c3b5af92534bb12`.
-Screenshots: [exact-command approval](evidence/approval-y.png),
-[execution pending](evidence/execution-pending.png),
-[102 columns](evidence/width-102.png), [160 columns](evidence/width-160.png).
+Screenshots: [exact-command approval](https://github.com/Trav55555/ultty/blob/4016bed5f671133631239159bc6c6fc623a9117a/docs/research/usability-recovery-2026-11-13/evidence/approval-y.png),
+[execution pending](https://github.com/Trav55555/ultty/blob/4016bed5f671133631239159bc6c6fc623a9117a/docs/research/usability-recovery-2026-11-13/evidence/execution-pending.png),
+[102 columns](https://github.com/Trav55555/ultty/blob/4016bed5f671133631239159bc6c6fc623a9117a/docs/research/usability-recovery-2026-11-13/evidence/width-102.png), [160 columns](https://github.com/Trav55555/ultty/blob/4016bed5f671133631239159bc6c6fc623a9117a/docs/research/usability-recovery-2026-11-13/evidence/width-160.png).
 
-Compact receipts, region captures and test logs are retained in [evidence](evidence/).
+Compact receipts, region captures and test logs are retained in [evidence](https://github.com/Trav55555/ultty/tree/4016bed5f671133631239159bc6c6fc623a9117a/docs/research/usability-recovery-2026-11-13/evidence).
 Full local run artifacts are in this worktree's `target/verification-layout-final`
 and `target/verification-capability-final` directories.
 
