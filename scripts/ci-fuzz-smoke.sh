@@ -87,7 +87,7 @@ done
 # Pass the host target explicitly: prebuilt musl cargo-fuzz binaries (such as
 # from taiki-e/install-action on Linux) otherwise default --target to
 # x86_64-unknown-linux-musl, which fails under AddressSanitizer.
-FUZZ_TARGET_TRIPLE="${FUZZ_TARGET_TRIPLE:-$(rustc "+$TOOLCHAIN" -vV | awk '/^host: /{print $2; exit}')}"
+FUZZ_TARGET_TRIPLE="${FUZZ_TARGET_TRIPLE:-$(rustc "+$TOOLCHAIN" -vV | awk '/^host: /{print $2}')}"
 [ -n "$FUZZ_TARGET_TRIPLE" ] || { echo "ci-fuzz-smoke: could not determine rustc host triple for +$TOOLCHAIN" >&2; exit 1; }
 
 # Build all targets in one parallel Cargo invocation.
