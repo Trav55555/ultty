@@ -10,13 +10,15 @@ fi
 # held open by cosmic-text 0.19 / winit 0.30 (ttf-parser) or by notify-rust's
 # zbus 5 dependency.
 # Rationale per advisory lives in docs/security-audit.md. Vulnerability-class
-# advisories are never ignored here.
+# advisories are not ignored here, with one temporary exception:
+# RUSTSEC-2026-0724 (zbus 5), until accesskit_unix moves to zbus 6.
 cargo audit \
   --deny warnings \
   --ignore RUSTSEC-2026-0192 \
   --ignore RUSTSEC-2026-0370 \
   --ignore RUSTSEC-2026-0371 \
-  --ignore RUSTSEC-2026-0372
+  --ignore RUSTSEC-2026-0372 \
+  --ignore RUSTSEC-2026-0724
 
 if command -v cargo-deny >/dev/null 2>&1; then
   cargo deny check --hide-inclusion-graph licenses bans sources

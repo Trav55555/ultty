@@ -7,7 +7,7 @@ cargo install cargo-audit --version 0.22.1 --locked
 scripts/security-audit.sh
 ```
 
-The script runs `cargo audit --deny warnings` and ignores only the warning-class advisories listed below. Security vulnerabilities are not ignored.
+The script runs `cargo audit --deny warnings` and ignores only the warning-class advisories listed below. Security vulnerabilities are not ignored, apart from the one temporary exception below.
 
 ## Accepted Warning Advisories
 
@@ -18,7 +18,25 @@ The script runs `cargo audit --deny warnings` and ignores only the warning-class
 | `RUSTSEC-2026-0371` | `zbus_names` | Same as `RUSTSEC-2026-0370`: merged into `zbus` 6, reached through `notify-rust` → `zbus` 5. |
 | `RUSTSEC-2026-0372` | `zvariant_derive` | Same as `RUSTSEC-2026-0370`: merged into `zbus` 6, reached through `notify-rust` → `zbus` 5. |
 
-All of these advisories are held open by upstream dependencies that have no
+## Temporary vulnerability exception
+
+| Advisory | Crate | Reason |
+|----------|-------|--------|
+| `RUSTSEC-2026-0724` | `zbus` 5.19 | Medium, 5.5 (2026-12-26). A D-Bus message with an unknown header field makes the connection stop reading. Fixed only in `zbus` 6.9.0, and the latest `accesskit_unix` (0.24.2) needs `zbus` 5. Accepted on 2026-12-28. |
+
+What it means for Ultty on Linux: another program on the user's session bus,
+or on the accessibility bus, can cut off desktop notifications, screen reader
+support or the Wayland global hotkey until Ultty restarts. The hotkey code
+uses `zbus` directly. The advisory describes no code execution or disclosure.
+
+Remove the ignore when `accesskit_unix` releases on `zbus` 6: move Ultty's own
+`zbus` dependency to 6.9 or later and `notify-rust` to 4.19.1 or later (on
+`zbus` 6 already) in the same change. That also clears `RUSTSEC-2026-0370`,
+`-0371` and `-0372`.
+
+## Notes on the accepted warnings
+
+The warning advisories are held open by upstream dependencies that have no
 fixed release yet: `cosmic-text` and `winit` (`ttf-parser`) and `notify-rust`
 (`zbus` 5). The renderer and TUI stack is current (wgpu 30, winit 0.30,
 cosmic-text 0.19, taffy 0.15, ratatui 0.30), and the `paste`, `lru` and
@@ -74,4 +92,4 @@ input, as of the changes listed under Unreleased in
 These rules are in the code, not in configuration, except `clipboard_write`
 and `remote_url_forwarding`.
 
-When any ignored advisory becomes directly reachable in Ultty code, remove the ignore and update or replace the dependency instead.
+When any ignored advisory becomes directly reachable in Ultty code, remove the ignore and update or replace the dependency instead. `RUSTSEC-2026-0724` is the one exception, for the reason given above.
